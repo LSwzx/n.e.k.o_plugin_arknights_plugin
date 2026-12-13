@@ -185,7 +185,33 @@ _EXTRAS_PATH_KEY: Final[str] = "path"
 
 
 def resolve_connect_params(config: Mapping[str, Any]) -> tuple[str, dict[str, str] | None]:
-    """把**用户配置**翻译成 ``runtime.connect()`` 的 ``(config, extras)``。"""
+    """把**用户配置**翻译成 ``runtime.connect()`` 的 ``(config, extras)``。
+
+    两个键（都在配置白名单里，见 ``__init__._CONFIG_KEYS``）：
+
+    * ``adb_connect_config``：连接配置名。**不做白名单硬拒绝** —— MAA 上游会新增
+      模拟器（``MuMuEmulator12`` / ``LDPlayer`` / ``Waydroid`` …），我们在这里锁死
+      一份清单，等于把"上游支持了但我们拒了"变成常态。空串/非字符串只做两件事：
+      空串回落 ``"General"``、非字符串 ``str()`` 化（TOML 里写 ``123`` 的人，
+      想要的一定是 ``"123"`` 这个配置名，不是让它静默消失）。
+    * ``adb_connect_extras``：某个配置需要的额外参数。接受两种形态：
+
+      1. **JSON 对象字符串**：``'{"path": "D:/Program Files/Netease/MuMuPlayer-12.0"}'``
+         —— 上游新增键时不必改代码；
+      2. **纯路径字符串**：``"D:/Program Files/Netease/MuMuPlayer-12.0"``
+         —— 等价于 ``{"path": <它>}``，这是 MuMu12 唯一需要的形态，没必要逼用户手写 JSON。
+
+      也接受**已经是 Mapping** 的形态（宿主若把配置段解析成嵌套表就是这样）。
+
+    **坏值一律降级为空 extras + 一条 warning，绝不抛错**：这两个键只影响"连接走哪条
+    路径"，而配置是外部输入 —— 一处手滑（少个大括号、写成 TOML 数组）不该让整个插件
+    起不来。降级的后果是"连接退回 General 路径"，用户能从 ``arknights_status`` 的
+    ``data.connect_config`` 看到这件事。
+
+    为什么"看起来像 JSON 就必须是 JSON"：以 ``{`` 开头的串如果解析失败还硬当路径用，
+    MAA 会拿到一串半截 JSON 当安装目录 —— 那会表现成"连上了但截图很怪"，
+    比"没配 extras"难查得多。所以这里宁可丢，也不猜。
+    """
     name = _connect_config_name(config.get("adb_connect_config"))
     extras = _connection_extras(config.get("adb_connect_extras"), config_name=name)
     return name, extras
@@ -216,13 +242,20 @@ def _normalize_connect_mode(raw: Any) -> Literal["adb", "win32"]:
 
 
 def _normalize_hwnd(raw: Any) -> int:
+    """解析 ``win32_hwnd``：十进制整数（含前导零如 ``"010"`` 按十进制）或 ``0x`` 十六进制字符串。"""
     if raw is None or raw == "":
         return 0
     if isinstance(raw, bool):
         logger.warning("win32_hwnd=%r 为布尔值，回落 0", raw)
         return 0
     try:
-        val = int(raw, 0) if isinstance(raw, str) else int(raw)
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return 0
+            val = int(text, 16) if text.lower().startswith(("0x", "+0x", "-0x")) else int(text, 10)
+        else:
+            val = int(raw)
     except (TypeError, ValueError):
         logger.warning("win32_hwnd=%r 无法解析为整数，回落 0", raw)
         return 0

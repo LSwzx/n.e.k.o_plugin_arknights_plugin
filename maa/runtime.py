@@ -1923,8 +1923,21 @@ class MaaRuntime:
             if self._connect_mode == "win32":
                 pc_parent = parent / "resource" / "platform_diff" / "PC"
                 if (pc_parent / "resource").is_dir():
-                    self._require_wrapper().load_resource(pc_parent)
+                    try:
+                        self._require_wrapper().load_resource(pc_parent)
+                    except MaaCallError as exc:
+                        raise ResourceLoadRejected(
+                            resource_parent=pc_parent,
+                            load_ok=False,
+                            user_dir_ok=True,
+                            user_dir=layout.user_dir,
+                        ) from exc
                     self._pc_resource_loaded = True
+                else:
+                    logger.warning(
+                        "win32 mode enabled but PC platform_diff resource is missing; "
+                        "continuing with base resource only"
+                    )
         if not self._handle:
             self.create_instance()
 
@@ -1942,7 +1955,43 @@ class MaaRuntime:
         mode: str | None = None,
         win32: Win32ConnectParams | None = None,
     ) -> DeviceProfile:
-        """连接设备（ADB 或 Win32 PC 端附着）。成功 ``LOADED/READY → READY``；失败**留在 LOADED**（可重试）。"""
+        """连接设备（ADB 或 Win32 PC 端附着）。成功 ``LOADED/READY → READY``；失败**留在 LOADED**（可重试）。
+
+        Args:
+            address: ``host:port``。空串直接 ``AdbAddressMissing``（adapter 判）。
+            adb_path: adb 可执行文件路径；空串表示"用 MAA 自带的推断"。
+            config: **连接配置名**，原样传给 ``AsstAsyncConnect`` 的第 4 个参数。
+                官方的取值是 ``General`` / ``MuMuEmulator12`` / ``LDPlayer`` /
+                ``BlueStacks`` / ``Nox`` / ``MEmu`` / ``Waydroid`` 等 ——
+                不同模拟器要走的连接参数完全不同，写死 ``General`` 会让
+                MuMu12 这类必须走 extras 的模拟器"能连但截图慢/不稳"。
+            extras: 某个 config 需要的额外参数（如 ``{"path": "...\\MuMuPlayer-12.0"}``）。
+                非空时先 ``AsstSetConnectionExtras(config, json)`` 再连 ——
+                **顺序不能反**：C 侧是在 ``connect`` 里读这张表的，连完再设等于没设。
+            force: **只影响"是否复用已有会话"，不影响任何校验**（见下）。``True`` 时
+                跳过幂等短路、无条件真重连（仍走互斥锁、仍由 adapter 重置会话）。
+                用于"用户显式点了重连"这种场景：设备可能"假活"（``READY`` 但截图一直
+                超时、没有 ``Disconnect`` 事件），这时短路会让按钮看起来没反应。
+            mode: 连接模式（``"adb"`` / ``"win32"``）；省略（``None``）视为旧版窄接口的
+                ``"adb"`` 调用，便于在不破坏窄接口 ``RuntimePort`` 的前提下拦住 ``win32 → adb`` 热切。
+            win32: ``mode="win32"`` 时的窗口附着参数。
+
+        ``config`` / ``extras`` 必须是**调用方传进来的**，不能在这里根据
+        address 猜模拟器：端口 16384 既可能是 MuMu 也可能是别人转发的，
+        猜错比不猜更糟（会静默走错连接路径，表现成"偶发截图失败"）。
+
+        **幂等**：已经在 ``READY``、且这次请求的参数与上次成功连接**完全一致**时，
+        直接返回缓存下来的 :class:`DeviceProfile`，不发任何 C 调用、不重置会话
+        （细节与理由见 :meth:`_connect_serialized`）。参数变了 = 用户要换设备，正常重连。
+        ``force=True`` 是唯一"明知参数没变也要重连"的入口 —— 它**不放松**任何前置校验：
+        状态不对照样 ``EngineNotReady``、地址为空照样 ``AdbAddressMissing``、并发照样排队。
+
+        Raises:
+            AdbAddressMissing, AdbConnectTimeout, AdbDisconnected, EngineNotReady,
+            Win32Unsupported, Win32ControlUnitMissing, Win32WindowNotFound,
+            Win32WindowMinimized, Win32ElevationMismatch, Win32AttachFailed,
+            Win32AttachTimeout, Win32ModeRequiresReload
+        """
         # 互斥：并发 Connect 会让后一个的 ``_reset_session()`` 把前一个正在等的
         # 分辨率/uuid 清空（状态被冲掉，然后两个一起超时）。
         async with self._connect_lock:
@@ -1966,7 +2015,16 @@ class MaaRuntime:
         mode: str | None = None,
         win32: Win32ConnectParams | None = None,
     ) -> DeviceProfile:
-        """``connect(..., force=True)`` 的**可选**入口，供上层"显式重连"用。"""
+        """``connect(..., force=True)`` 的**可选**入口，供上层"显式重连"用。
+
+        为什么要多一个方法而不是把 ``force`` 塞进 ``RuntimePort.connect``：
+        业务层的窄接口（``companion/service.py::RuntimePort``）故意只有
+        ``address`` / ``adb_path``（+ 两个可选连接参数），给它加形参会让每一个只实现
+        窄接口的端口实现（含用例替身）收到不认识的 keyword，把"用户没配"变成
+        ``TypeError``。所以可选能力走**能力探测**（``getattr(port, "connect_forced", None)``，
+        与 ``handle_engine_repair`` 探测 ``purge`` 同一套写法）：有就强制重连，没有就退回
+        普通 ``connect()``（老实现/替身的行为不变）。
+        """
         return await self.connect(
             address=address,
             adb_path=adb_path,
@@ -2000,11 +2058,9 @@ class MaaRuntime:
         if adapter is None:
             raise EngineNotReady(state=self._state.value, required=("adapter",))
 
-        effective_mode = (
-            "win32"
-            if str(mode if mode is not None else self._connect_mode).strip().lower() == "win32"
-            else "adb"
-        )
+        # `mode=None` 视作旧版窄接口的 ADB 调用：ADB 分支不传 `mode` 以兼容窄接口 `RuntimePort`，
+        # 若此时 runtime 是 win32 模式，必须拦下并提示重载（win32 → adb 与 adb → win32 双向对称）。
+        effective_mode = "win32" if str(mode or "adb").strip().lower() == "win32" else "adb"
         if effective_mode != self._connect_mode:
             exc = Win32ModeRequiresReload(
                 current_mode=self._connect_mode,
@@ -2105,6 +2161,11 @@ class MaaRuntime:
             raise
         self._device = profile
         self._connected_params = request
+        # **连上就要清掉上一次的故障**：`_last_error` 在全仓只有赋值、没有清空路径，
+        # 于是"任何一次失败之后成功重连"都会留下 `state=ready + error_code=adb.connect_timeout`
+        # 这种自相矛盾的快照（status_snapshot()['error'] 直接取它）。语义上 `last_error`
+        # 是"**最近一次**失败"，恢复之后它就该是空的 —— 这也是"最近一次"的字面意思。
+        # 清在这里（成功路径的唯一出口）而不是各处调用方，一条线收口。
         self._last_error = None
         self._set_state(EngineState.READY)
         return profile
@@ -2213,7 +2274,11 @@ class MaaRuntime:
         return self._device
 
     def _drop_session(self) -> None:
-        """会话不再可信：清掉"上次成功参数"与缓存的 profile。"""
+        """会话不再可信：清掉"上次成功参数"与缓存的 profile。
+
+        没有这一步，"连了一次失败"之后 ``status`` 里的 ``device`` 仍然是上一次的
+        ``connected=True`` —— 状态机说 ``loaded``、设备区说"已连接"，用户只能猜。
+        """
         self._connected_params = None
         self._device = None
         self._attached_hwnd = 0
@@ -2224,7 +2289,22 @@ class MaaRuntime:
         self._sink_to_loaded(exc)
 
     def note_link_down(self, reason: str = "") -> EngineError | None:
-        """链路已断：``READY → LOADED`` 并记 ``AdbDisconnected``（或 win32 模式 ``Win32WindowGone``）。不抛错、幂等。"""
+        """链路已断：``READY → LOADED`` 并记 ``AdbDisconnected``（或 win32 模式 ``Win32WindowGone``）。不抛错、幂等。
+
+        Args:
+            reason: 链路事件带来的原因原文（``adapter.link_reason``）。空串时用一句
+                中性描述 —— **不编造**具体原因（"adb refused" 这种话只能来自上游）。
+
+        Returns:
+            本次构造的异常（**没有下沉**时返回 ``None``，调用方据此判断"该不该失败"）。
+
+        为什么由 runtime 自己收敛（而不是 adapter 断线时回调）：adapter 是「C 线程 →
+        事件循环」的桥，让它反向持有 runtime 会把依赖变成环（adapter → runtime →
+        adapter），销毁路径上尤其危险 —— C 线程仍可能在回调里打到已拆掉的 Python 对象。
+
+        所以收敛只发生在 runtime **主动读快照**的地方（:meth:`health` /
+        :meth:`status_snapshot` / :meth:`ensure_ready`），见 :meth:`_converge_link_state`。
+        """
         if self._state is not EngineState.READY:
             return None
         exc: EngineError
@@ -3031,7 +3111,12 @@ def _connect_request(
     mode: str = "adb",
     win32: Win32ConnectParams | None = None,
 ) -> tuple[Any, ...]:
-    """一次连接请求的**可比较指纹**：含模式、ADB 参数或 Win32 参数，``extras`` 归一成排序后的键值对。"""
+    """一次连接请求的**可比较指纹**：含模式、ADB 参数或 Win32 参数，``extras`` 归一成排序后的键值对。
+
+    ``extras`` 必须排序：``dict`` 的迭代顺序取决于插入顺序，而同一个配置解析两次
+    得到的键序理论上可以不同（配置来自外部、可能经 JSON/TOML 两次解析）。
+    不排序就会把"同一个请求"比成不同 —— 表现为每次重连都真重连，幂等短路形同虚设。
+    """
     if mode == "win32":
         w = win32 if win32 is not None else Win32ConnectParams()
         return (

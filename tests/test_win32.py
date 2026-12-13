@@ -1,12 +1,12 @@
 """Windows PC 端 Win32 附着测试（零第三方依赖，可注入假 user32/kernel32/advapi32/shell32）。
 
 覆盖范围：
-* U01 · 六步预检顺序（非 Windows / 缺符号 → 缺 MaaWin32ControlUnit.dll → 找不到窗口 → 最小化 → 提权不匹配 → 非 16:9 / <720p 不阻断仅告警）；
-* U02 · 配置解析与安全红线（connect_mode 默认 adb、非法回落、seize 鼠标模式被白名单拒绝、非法 hwnd 回落 0）；
-* U03 · Wrapper + Adapter `AsstAsyncAttachWindow` 正常附着、ret=False → Win32AttachFailed、超时与 CONNECTED+AsstConnected 联合复查、Disconnect 立即失败挂起 AttachWindow；
-* U04 · Runtime Win32 端到端：PC 差分资源仅在 win32 模式加载（adb 模式绝不加载）、实例选项跳过 ADB 专属键、不缓存 HWND、跨模式切换报 Win32ModeRequiresReload；
-* U05 · Runtime 截图失败窗口复查：最小化 → Win32WindowMinimized（不沉到 LOADED），窗口关闭 → Win32WindowGone（沉到 LOADED）；
-* U06 · Service `handle_reconnect` 与 `status_snapshot` 在 win32 模式下的白名单诊断输出。
+* U01 · 六步预检顺序（非 Windows / 缺符号 → 缺 MaaWin32ControlUnit.dll → 找不到窗口 → 最小化 → 提权不匹配 → 非 16:9 / <720p / 多窗口 / 显式 HWND 标题不一致非阻断告警）；
+* U02 · 配置解析与安全红线（connect_mode 默认 adb、非法回落、seize 鼠标模式被白名单拒绝、十进制含前导零与 0x 十六进制 hwnd 解析）；
+* U03 · Wrapper + Adapter `AsstAsyncAttachWindow` 正常附着、Disconnect 立即失败挂起 AttachWindow；
+* U04 · Runtime Win32 端到端：PC 差分资源仅在 win32 模式加载（adb 模式绝不加载）、实例选项跳过 ADB 专属键、adb↔win32 双向跨模式均报 Win32ModeRequiresReload、截图失败复查最小化与关闭；
+* U05 · Service `handle_reconnect` 与 `status_snapshot` 在 win32 模式下的白名单诊断输出；
+* U06 · 真实 Windows API 冒烟（仅在 `sys.platform == "win32"` 运行：真 WinDLL `use_last_error=True` + `wintypes` 签名 + `WINFUNCTYPE` + 本进程提权查询）。
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import asyncio
 import ctypes
 import importlib
 import json
+import os
 import sys
 import tempfile
 import types
@@ -265,6 +266,38 @@ def test_u01_preflight_order_and_nonblocking_size_warning():
         assert pf.diagnostics["window_size"] == "800x600"
         assert len(pf.warnings) == 2
 
+        # 6b) 多窗口匹配与显式 HWND 标题不匹配均产生非阻断告警
+        u32_multi = _FakeUser32([
+            _FakeWindow(501, "明日方舟", pid=5000, w=1920, h=1080),
+            _FakeWindow(502, "明日方舟", pid=5001, w=1920, h=1080),
+        ])
+        pf_multi = W.preflight(
+            spec,
+            core_dir,
+            has_attach_symbol=True,
+            platform="win32",
+            user32=u32_multi,
+            kernel32=_FakeKernel32(),
+            advapi32=_FakeAdvapi32(),
+            shell32=_FakeShell32(admin=False),
+        )
+        assert pf_multi.diagnostics["matched_windows"] == 2
+        assert "multiple_windows_matched:2" in pf_multi.warnings
+
+        u32_other = _FakeUser32([_FakeWindow(601, "记事本", pid=5002, w=1920, h=1080)])
+        pf_hwnd = W.preflight(
+            W.Win32ConnectParams(window_title="明日方舟", hwnd=601),
+            core_dir,
+            has_attach_symbol=True,
+            platform="win32",
+            user32=u32_other,
+            kernel32=_FakeKernel32(),
+            advapi32=_FakeAdvapi32(),
+            shell32=_FakeShell32(admin=False),
+        )
+        assert pf_hwnd.diagnostics.get("hwnd_title_mismatch") is True
+        assert "hwnd_title_mismatch" in pf_hwnd.warnings
+
 
 @case("U02", "win32", "config")
 def test_u02_config_resolution_and_seize_rejected():
@@ -307,6 +340,10 @@ def test_u02_config_resolution_and_seize_rejected():
     assert spec_w32.win32.hwnd == 12345
     assert spec_w32.win32.screencap_flag == 2
     assert spec_w32.win32.mouse_flag == 1024
+
+    # 前导零十进制与 0x 十六进制均正常解析
+    assert svc_mod.resolve_connect_spec({"win32_hwnd": "010"}).win32.hwnd == 10
+    assert svc_mod.resolve_connect_spec({"win32_hwnd": "0x1A"}).win32.hwnd == 26
 
 
 @case("U03", "win32", "adapter")
@@ -447,6 +484,13 @@ async def test_u04_runtime_pc_resource_mode_guard_and_capture_recheck():
         assert snap["pc_resource_loaded"] is True
         assert snap["win32_unit_present"] is True
 
+        # 反方向跨模式拦截：win32 runtime 收到不带 mode 的旧版 ADB connect 调用 → Win32ModeRequiresReload
+        try:
+            await rt_w32.connect(address="127.0.0.1:5555")
+            raise AssertionError("win32 → adb 跨模式切换未抛 Win32ModeRequiresReload")
+        except E.Win32ModeRequiresReload as exc:
+            assert exc.current_mode == "win32" and exc.requested_mode == "adb"
+
         # 附着成功
         async def _deliver_attach() -> None:
             await asyncio.sleep(0.02)
@@ -547,6 +591,18 @@ async def test_u05_service_reconnect_and_snapshot_in_win32_mode():
         assert st.snapshot["pc_resource_loaded"] is True
         assert st.snapshot["win32_unit_present"] is True
         assert st.snapshot["win32"]["window_size"] == "1920x1080"
+
+
+@case("U06", "win32", "real_windows")
+def test_u06_real_windows_ctypes_smoke():
+    """U06 · 真实 Windows API 冒烟（非 Windows 自动跳过）：覆盖真 WinDLL、wintypes 签名与 WINFUNCTYPE。"""
+    if sys.platform != "win32":
+        return
+    _, W, _, _, _, _ = _mods()
+    assert W.find_windows("__arknights_neko_nonexistent_window_title__") == []
+    assert W.is_window_valid(0) is False
+    assert isinstance(W.is_self_elevated(), bool)
+    assert isinstance(W.is_process_elevated(os.getpid()), bool)
 
 
 if __name__ == "__main__":

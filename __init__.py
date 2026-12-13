@@ -1261,6 +1261,10 @@ class ArknightsNekoCompanion(NekoPluginBase):
             if spec.mode == "win32":
                 if _accepts_kwarg(runtime.connect, "mode"):
                     await runtime.connect(mode="win32", win32=spec.win32)
+                else:
+                    logger.debug(
+                        "runtime.connect does not accept 'mode'; skipping startup win32 attach"
+                    )
             else:
                 connect_config, extras = resolve_connect_params(config)
                 await runtime.connect(
