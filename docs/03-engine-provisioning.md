@@ -279,6 +279,7 @@ finally:
 - [FACT] `v6.22.0-win-x64.zip` 顶层**没有** `MAA/` 之类包裹层：`resource/`、`externals/` 与根目录散文件并列（`resource/template/...`、`resource/Arknights-Tile-Pos/...`、`resource/global/YoStarEN/...` 全在根下，中央目录 10307 条目、`cd_size=1213638`、`cd_off=293756291`）。⇒ **禁止**写"顶层恰好一个目录"这类断言 —— 它必然失败。
 - 必须断言：`resource/` 是目录（`AsstLoadResource` 需要它）；缺失 → `EngineLayoutInvalid(missing=("resource/",))`（独立码 `ENGINE_LAYOUT_INVALID`）。
 - 必须断言：核心库在解压树中**唯一**命中，候选位置限定为 `root/`、`root/bin/`、`root/lib/`（与架构师 `RuntimeLayout` 的磁盘回退搜索同口径）；0 个或 >1 个（歧义）→ `EngineLayoutInvalid(missing=…, found=…)`，**不做"猜一个"**。
+- 诊断字段（不阻断 ADB 模式）：`ExtractResult.win32_unit_present` 与 `status_snapshot()['win32_unit_present']` 同步检查核心库同目录下是否存在 `MaaWin32ControlUnit.dll`；若缺失则仅在 `connect_mode="win32"` 预检时以 `win32.control_unit_missing` 报错，不影响 ADB 模式正常使用。
 - 必须断言：`externals/` **不存在**（证明硬排除生效，见 §3.6.2）；存在即 `EngineLayoutInvalid`（把"策略被改坏"变成硬失败）。
 - 解压树总字节与"**已选条目**声明值之和"偏差 ≤ 1%（防解压期膨胀）。
 - 解压全部成功后才写 `.maa-provision.json` 标记 + `os.replace` 整体改名（**解压也原子**：先在 `<dest>.unpacking-<pid>` 里解，成功后 rename）。

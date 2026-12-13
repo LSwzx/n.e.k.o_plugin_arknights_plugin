@@ -134,6 +134,8 @@ class FakeMaaCore:
         create_returns: int = 1,
         load_resource_returns: int = 1,
         connect_returns: int = 1,
+        attach_window_returns: int = 1,
+        has_attach_window: bool = True,
         screencap_returns: int = 1,
         connected_returns: int = 1,
         start_returns: int = 1,
@@ -151,6 +153,8 @@ class FakeMaaCore:
         self.create_returns = create_returns
         self.load_resource_returns = load_resource_returns
         self.connect_returns = connect_returns
+        self.attach_window_returns = attach_window_returns
+        self.has_attach_window = has_attach_window
         self.screencap_returns = screencap_returns
         self.connected_returns = connected_returns
         self.start_returns = start_returns
@@ -168,6 +172,7 @@ class FakeMaaCore:
         self.destroyed_handles: list = []
         self.connection_extras: list[tuple[str, str]] = []
         self.connect_configs: list[str] = []
+        self.attach_window_calls: list[tuple[int, int, int, int]] = []
         # ``(key, value)``：key 是 C 枚举的 int，value 是字符串（不是 bool）
         self.instance_options: list[tuple[int, str]] = []
         self.instance_option_handles: list = []
@@ -242,6 +247,8 @@ class FakeMaaCore:
         fn("AsstGetImageBgr", lambda h, buff, size: self._get_image(h, buff, size, bgr=True))
 
         fn("AsstAsyncConnect", self._asst_async_connect)
+        if self.has_attach_window:
+            fn("AsstAsyncAttachWindow", self._asst_async_attach_window)
         fn("AsstAsyncScreencap", self._asst_async_screencap)
         fn("AsstConnected", lambda h: self.connected_returns)
         # ``AsstStop`` 必须进 ``call_log``：R20 要断言"Stop 先于 Destroy"这条
@@ -295,6 +302,16 @@ class FakeMaaCore:
             # 真实契约要求 block=False；记下来供用例断言
             self.call_log.append(f"BLOCK={block}")
         return self.connect_returns
+
+    def _asst_async_attach_window(self, handle, hwnd, screencap, mouse, keyboard, block):
+        self._log("AsstAsyncAttachWindow")
+        hwnd_val = hwnd.value if isinstance(hwnd, ctypes.c_void_p) else int(hwnd or 0)
+        self.attach_window_calls.append(
+            (int(hwnd_val or 0), int(screencap), int(mouse), int(keyboard))
+        )
+        if block not in (0, None):
+            self.call_log.append(f"BLOCK={block}")
+        return self.attach_window_returns
 
     def _asst_async_screencap(self, handle, block):
         self._log("AsstAsyncScreencap")

@@ -21,7 +21,7 @@
 |---|---|
 | plugin_id | `arknights_plugin` |
 | 名称 | 明日方舟陪玩插件 |
-| version | `0.2.0` |
+| version | `0.2.6` |
 | SDK recommended | `>=0.1.0,<0.2.0` |
 | SDK supported | `>=0.1.0,<0.3.0` |
 | 入口 | `plugin.plugins.arknights_plugin:ArknightsNekoCompanion` |
@@ -60,14 +60,15 @@
 ```
 neko-plugin/                                  # ← 仓库根 = 插件内容（默认目录名 ≠ plugin_id）
 ├── plugin.toml                               # 插件清单
-├── config.example.toml                       # 配置模板（[arknights] 九键，随插件一起分发）
+├── config.example.toml                       # 配置模板（[arknights] 十五键，随插件一起分发）
 ├── __init__.py                               # 宿主接线层：16 个入口纯路由 + 3 个 lifecycle 钩子 + UI context
 ├── maa/                                      # 引擎侧（纯标准库，可脱离宿主单测）
 │   ├── errors.py                             # 稳定错误码 + 异常族 + 脱敏渲染
 │   ├── wrapper.py                            # 纯 ctypes 绑定（不含业务判断）
 │   ├── adapter.py                            # 只读任务白名单 + 队列/回调桥接
 │   ├── provision.py                          # 下载 → 校验 → 解压 → 定位核心库
-│   └── runtime.py                            # 七态状态机 + 引导/装载/连接
+│   ├── win32.py                              # Windows PC 端窗口探测、权限预检与 Win32 附着参数
+│   └── runtime.py                            # 七态状态机 + 引导/装载/连接（ADB & Win32）
 ├── companion/                                # 业务层
 │   ├── service.py                            # 业务编排与推送入口
 │   ├── copy.py                               # 错误文案表、状态词表与异常渲染（纯函数）
@@ -214,20 +215,36 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 
 ## 配置
 
-配置有九个键（`plugin.toml` 的 `[arknights]` 段，或插件设置页）：
+配置有十五个键（`plugin.toml` 的 `[arknights]` 段，或插件设置页）：
 
 ```toml
 [arknights]
+connect_mode = "adb"          # "adb"（模拟器/手机）或 "win32"（Windows PC 端，实验性，切换后需重载）
 adb_address = ""              # 模拟器地址，如 "127.0.0.1:5555"
 adb_path = ""                 # adb 可执行文件；留空用 MAA 内置的 adb
 adb_connect_config = "General"  # 连接配置名：General / MuMuEmulator12 / LDPlayer / …
 adb_connect_extras = ""       # 连接配置的额外参数，见下面 MuMu12 的例子
+win32_window_title = "明日方舟" # Win32 PC 端目标窗口标题（精确匹配）
+win32_hwnd = 0                # Win32 显式窗口句柄（0 = 按标题自动查找，绝不跨重连缓存）
+win32_screencap_method = "printwindow"  # printwindow / framepool / gdi / dxgi_window
+win32_mouse_method = "post_window_pos"  # 仅允许后台消息模式（post_window_pos / anchored_touch，不含 seize）
+win32_keyboard_method = "post_message"  # 仅允许 post_message
 verbose_diagnostics = false    # true 时 status 的 data 里多一组 instance_option_keys（只有选项名）
 debug_trace = false            # 全链路 DEBUG trace；默认关闭，设置页热更新立即生效
 use_env_proxy = true          # 是否沿用系统的 HTTP(S)_PROXY / ALL_PROXY（下载引擎与知识库用；ADB 不受影响）
 max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传、失败降级落盘
 kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，仅 https；优先于 GitHub 直连）
 ```
+
+### Windows PC 端支持（Win32 附着 · 实验性）
+
+将 `connect_mode = "win32"` 并重载插件后，插件会按需叠加加载 `resource/platform_diff/PC` 差分资源，并通过 MAA 的 `AsstAsyncAttachWindow` + `MaaWin32ControlUnit.dll` 附着到国服官方 PC 端窗口（默认精确匹配标题 `明日方舟`）：
+
+- **客户端范围**：PC 端目前只确认国服官服，其它渠道未验证。
+- **不缓存 HWND**：每次连接或重连都会重新查找窗口（除非显式填 `win32_hwnd`），避免游戏重启后句柄失效或复用到其它窗口。
+- **窗口与权限约束**：窗口不能最小化（可放后台/被遮挡，不要最小化到任务栏）；游戏与 N.E.K.O 需同权限级别（若游戏以管理员权限运行，普通权限插件会被 UIPI 拦截并报 `win32.elevation_mismatch`）。
+- **只读安全红线**：`win32_mouse_method` 白名单仅允许后台消息模式（`post_window_pos` / `anchored_touch`），绝不放行前台抢鼠标的 `seize`。
+- **模式切换需重载**：`adb` 与 `win32` 之间切换会改变是否叠加 `platform_diff/PC` 资源，热更新后会明确提示 `win32.mode_requires_reload`，重载插件即可生效。
 
 五个必须知道的语义：
 
@@ -406,7 +423,7 @@ kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，
 3. **写插件自己的数据目录**：`data_path("maa")`（引擎本体、MAA 日志）与 `cache_path("maa")`
    （截图 / 校验归档）。这两处都在宿主的插件存储目录内，属免声明范围
    （`system.fs:write` 的语义是"写插件数据目录**以外**的文件"，本插件不写那里）。
-4. **读用户配置**：走宿主 `config.dump()` 读 `[arknights]` 段的 9 个白名单键（不整包透传），
+4. **读用户配置**：走宿主 `config.dump()` 读 `[arknights]` 段的 15 个白名单键（不整包透传），
    不是文件读，同样不需要 `system.fs:read`。
 
 清单里声明了三项（`system.network:connect`、`system.env:read`、

@@ -43,6 +43,8 @@ from .adapter import DeviceProfile, LinkState, MaaAdapter, Resolution
 from .errors import (
     PROVISION_CODES,
     AdbDisconnected,
+    CaptureEmpty,
+    CaptureFailed,
     CaptureTimeout,
     DownloadFailure,
     EngineDownloadFailed,
@@ -57,6 +59,11 @@ from .errors import (
     ResourceLoadRejected,
     ResourceMissing,
     UnpackFailure,
+    Win32AttachFailed,
+    Win32AttachTimeout,
+    Win32ModeRequiresReload,
+    Win32WindowGone,
+    Win32WindowMinimized,
 )
 from .provision import (
     KNOWN_RELEASES,
@@ -66,6 +73,14 @@ from .provision import (
     safe_extract,
     verify_sha256,
 )
+from .win32 import (
+    DEFAULT_WIN32_WINDOW_TITLE,
+    WIN32_CONTROL_UNIT_DLL,
+    Win32ConnectParams,
+    is_window_minimized,
+    is_window_valid,
+)
+from .win32 import preflight as win32_preflight
 from .wrapper import (
     DEFAULT_MAX_BUFFER_GROW,
     AsstHandle,
@@ -431,6 +446,8 @@ class MaaRuntime:
         use_env_proxy: bool = True,
         instance_options: Mapping[str, str] | None = None,
         trace_enabled: Callable[[], bool] | None = None,
+        connect_mode: str = "adb",
+        win32_probes: Mapping[str, Any] | None = None,
     ) -> None:
         self._engine_root = Path(engine_root)
         self._user_dir = Path(user_dir)
@@ -460,6 +477,14 @@ class MaaRuntime:
         # （T11 的保守基元，P24 守那条）—— 分层是刻意的：安全姿势归基元，产品体感归这里。
         # 代理只影响连接建立，白名单校验的是 URL、完整性由 pin 住的 sha256 兜住。
         self._use_env_proxy = bool(use_env_proxy)
+        self._connect_mode: str = (
+            "win32" if str(connect_mode or "adb").strip().lower() == "win32" else "adb"
+        )
+        self._win32_probes: dict[str, Any] = dict(win32_probes) if win32_probes else {}
+        self._pc_resource_loaded = False
+        self._attached_hwnd: int = 0
+        self._attached_title: str = ""
+        self._win32_diagnostics: dict[str, Any] | None = None
 
         # 实例选项：**在默认值上覆盖**，不是"给了就用给的"。
         # 只给 AdbLiteEnabled 一个值时，TouchMode 仍要有值 —— 否则等于把其余开关
@@ -816,6 +841,13 @@ class MaaRuntime:
             # 客户端范围是**声明**，不是检测结果（见 SUPPORTED_CLIENT_SCOPE）：
             # 写进诊断是为了让"识别不准"的报障能第一时间排除"外服"这个变量。
             "client_scope": SUPPORTED_CLIENT_SCOPE,
+            "connect_mode": self._connect_mode,
+            "pc_resource_loaded": self._pc_resource_loaded,
+            "win32_unit_present": bool(
+                layout.library_path is not None
+                and (layout.library_path.parent / WIN32_CONTROL_UNIT_DLL).is_file()
+            ),
+            "win32": dict(self._win32_diagnostics) if self._win32_diagnostics is not None else None,
             "connect_config": self._connect_config,
             "link_state": (
                 self._adapter.link_state.value if self._adapter is not None else "unknown"
@@ -1055,11 +1087,19 @@ class MaaRuntime:
                 # 下次加字段（比如会话缓存里再多一样）又会漏一处。
                 #
                 # `raise` 序列不变：仍然是 `AdbDisconnected`，仍然在状态落定之后抛。
-                exc = AdbDisconnected(
-                    address=self._address,
-                    why="engine state was READY but is_connected() is false",
-                    adb_path=self._adb_path,
-                )
+                exc: EngineError
+                if self._connect_mode == "win32":
+                    exc = Win32WindowGone(
+                        title=self._attached_title or DEFAULT_WIN32_WINDOW_TITLE,
+                        hwnd=self._attached_hwnd,
+                        why="engine state was READY but is_connected() is false",
+                    )
+                else:
+                    exc = AdbDisconnected(
+                        address=self._address,
+                        why="engine state was READY but is_connected() is false",
+                        adb_path=self._adb_path,
+                    )
                 self._sink_to_loaded(exc)
                 raise exc
             return
@@ -1100,7 +1140,25 @@ class MaaRuntime:
             if adapter is None:
                 raise EngineNotReady(state=self._state.value, required=("adapter",))
             stage = "device/screencap"
-            data = await adapter.capture()
+            try:
+                data = await adapter.capture()
+            except (CaptureTimeout, CaptureEmpty, CaptureFailed):
+                if self._connect_mode == "win32" and self._attached_hwnd:
+                    u32 = self._win32_probes.get("user32")
+                    title = self._attached_title or DEFAULT_WIN32_WINDOW_TITLE
+                    if is_window_minimized(self._attached_hwnd, user32=u32):
+                        raise Win32WindowMinimized(
+                            title=title, hwnd=self._attached_hwnd
+                        ) from None
+                    if not is_window_valid(self._attached_hwnd, user32=u32):
+                        gone = Win32WindowGone(
+                            title=title,
+                            hwnd=self._attached_hwnd,
+                            why="window closed during capture",
+                        )
+                        self._sink_to_loaded(gone)
+                        raise gone from None
+                raise
         except asyncio.CancelledError:
             if self._trace_is_enabled():
                 trace_logger.info(
@@ -1527,6 +1585,9 @@ class MaaRuntime:
         applied: dict[str, str] = {}
         rejected: dict[str, str] = {}
         for name, value in self._instance_options.items():
+            # Win32 模式下跳过 ADB 专属选项（TouchMode / AdbLiteEnabled），只保留 DeploymentWithPause。
+            if self._connect_mode == "win32" and name != "DeploymentWithPause":
+                continue
             key = INSTANCE_OPTION_KEYS[name]
             try:
                 ok = wrapper.set_instance_option(handle, key, value)
@@ -1859,6 +1920,24 @@ class MaaRuntime:
             )
         if not self._resource_loaded:
             self.load_resource(parent_dir=parent)
+            if self._connect_mode == "win32":
+                pc_parent = parent / "resource" / "platform_diff" / "PC"
+                if (pc_parent / "resource").is_dir():
+                    try:
+                        self._require_wrapper().load_resource(pc_parent)
+                    except MaaCallError as exc:
+                        raise ResourceLoadRejected(
+                            resource_parent=pc_parent,
+                            load_ok=False,
+                            user_dir_ok=True,
+                            user_dir=layout.user_dir,
+                        ) from exc
+                    self._pc_resource_loaded = True
+                else:
+                    logger.warning(
+                        "win32 mode enabled but PC platform_diff resource is missing; "
+                        "continuing with base resource only"
+                    )
         if not self._handle:
             self.create_instance()
 
@@ -1868,13 +1947,15 @@ class MaaRuntime:
     async def connect(
         self,
         *,
-        address: str,
+        address: str = "",
         adb_path: str = "",
         config: str = "General",
         extras: Mapping[str, str] | None = None,
         force: bool = False,
+        mode: str | None = None,
+        win32: Win32ConnectParams | None = None,
     ) -> DeviceProfile:
-        """连接设备。成功 ``LOADED/READY → READY``；失败**留在 LOADED**（可重试）。
+        """连接设备（ADB 或 Win32 PC 端附着）。成功 ``LOADED/READY → READY``；失败**留在 LOADED**（可重试）。
 
         Args:
             address: ``host:port``。空串直接 ``AdbAddressMissing``（adapter 判）。
@@ -1891,19 +1972,25 @@ class MaaRuntime:
                 跳过幂等短路、无条件真重连（仍走互斥锁、仍由 adapter 重置会话）。
                 用于"用户显式点了重连"这种场景：设备可能"假活"（``READY`` 但截图一直
                 超时、没有 ``Disconnect`` 事件），这时短路会让按钮看起来没反应。
+            mode: 连接模式（``"adb"`` / ``"win32"``）；省略（``None``）视为旧版窄接口的
+                ``"adb"`` 调用，便于在不破坏窄接口 ``RuntimePort`` 的前提下拦住 ``win32 → adb`` 热切。
+            win32: ``mode="win32"`` 时的窗口附着参数。
 
         ``config`` / ``extras`` 必须是**调用方传进来的**，不能在这里根据
         address 猜模拟器：端口 16384 既可能是 MuMu 也可能是别人转发的，
         猜错比不猜更糟（会静默走错连接路径，表现成"偶发截图失败"）。
 
-        **幂等**：已经在 ``READY``、且这次请求的四个参数与上次成功连接**完全一致**时，
+        **幂等**：已经在 ``READY``、且这次请求的参数与上次成功连接**完全一致**时，
         直接返回缓存下来的 :class:`DeviceProfile`，不发任何 C 调用、不重置会话
         （细节与理由见 :meth:`_connect_serialized`）。参数变了 = 用户要换设备，正常重连。
         ``force=True`` 是唯一"明知参数没变也要重连"的入口 —— 它**不放松**任何前置校验：
         状态不对照样 ``EngineNotReady``、地址为空照样 ``AdbAddressMissing``、并发照样排队。
 
         Raises:
-            AdbAddressMissing, AdbConnectTimeout, AdbDisconnected, EngineNotReady
+            AdbAddressMissing, AdbConnectTimeout, AdbDisconnected, EngineNotReady,
+            Win32Unsupported, Win32ControlUnitMissing, Win32WindowNotFound,
+            Win32WindowMinimized, Win32ElevationMismatch, Win32AttachFailed,
+            Win32AttachTimeout, Win32ModeRequiresReload
         """
         # 互斥：并发 Connect 会让后一个的 ``_reset_session()`` 把前一个正在等的
         # 分辨率/uuid 清空（状态被冲掉，然后两个一起超时）。
@@ -1914,15 +2001,19 @@ class MaaRuntime:
                 config=config,
                 extras=extras,
                 force=force,
+                mode=mode,
+                win32=win32,
             )
 
     async def connect_forced(
         self,
         *,
-        address: str,
+        address: str = "",
         adb_path: str = "",
         config: str = "General",
         extras: Mapping[str, str] | None = None,
+        mode: str | None = None,
+        win32: Win32ConnectParams | None = None,
     ) -> DeviceProfile:
         """``connect(..., force=True)`` 的**可选**入口，供上层"显式重连"用。
 
@@ -1935,7 +2026,13 @@ class MaaRuntime:
         普通 ``connect()``（老实现/替身的行为不变）。
         """
         return await self.connect(
-            address=address, adb_path=adb_path, config=config, extras=extras, force=True
+            address=address,
+            adb_path=adb_path,
+            config=config,
+            extras=extras,
+            force=True,
+            mode=mode,
+            win32=win32,
         )
 
     async def _connect_serialized(
@@ -1946,6 +2043,8 @@ class MaaRuntime:
         config: str,
         extras: Mapping[str, str] | None,
         force: bool,
+        mode: str | None = None,
+        win32: Win32ConnectParams | None = None,
     ) -> DeviceProfile:
         # 状态检查在锁**内部**：排队期间状态可能已经变了（比如被另一个 Connect
         # 推到了 READY），此时应当按最新状态判，而不是拿进锁前的旧快照。
@@ -1959,16 +2058,83 @@ class MaaRuntime:
         if adapter is None:
             raise EngineNotReady(state=self._state.value, required=("adapter",))
 
+        # `mode=None` 视作旧版窄接口的 ADB 调用：ADB 分支不传 `mode` 以兼容窄接口 `RuntimePort`，
+        # 若此时 runtime 是 win32 模式，必须拦下并提示重载（win32 → adb 与 adb → win32 双向对称）。
+        effective_mode = "win32" if str(mode or "adb").strip().lower() == "win32" else "adb"
+        if effective_mode != self._connect_mode:
+            exc = Win32ModeRequiresReload(
+                current_mode=self._connect_mode,
+                requested_mode=effective_mode,
+            )
+            self._last_error = exc
+            raise exc
+
+        win32_spec = win32 if win32 is not None else Win32ConnectParams()
         request = _connect_request(
-            address=address, adb_path=adb_path, config=config, extras=extras
+            address=address,
+            adb_path=adb_path,
+            config=config,
+            extras=extras,
+            mode=effective_mode,
+            win32=win32_spec if effective_mode == "win32" else None,
         )
         if force:
             # 用户显式要求重连：不做任何启发式判断，直接重建会话。
-            logger.debug("forced connect: skipping session reuse (address=%s)", address)
+            logger.debug("forced connect: skipping session reuse (mode=%s)", effective_mode)
         else:
             reused = self._reuse_session(request, adapter)
             if reused is not None:
                 return reused
+
+        if effective_mode == "win32":
+            wrapper = self._require_wrapper()
+            core_dir = self.layout.library_path.parent if self.layout.library_path else None
+            try:
+                pf = win32_preflight(
+                    win32_spec,
+                    core_dir,
+                    has_attach_symbol=wrapper.has_attach_window,
+                    **self._win32_probes,
+                )
+            except EngineError as exc:
+                self._last_error = exc
+                self._drop_session()
+                if self._state is EngineState.READY:
+                    self._set_state(EngineState.LOADED)
+                raise
+
+            effective_title = pf.window.title or win32_spec.window_title
+            self._win32_diagnostics = dict(pf.diagnostics)
+            self._address = f"win32:{effective_title}"
+            self._adb_path = ""
+            self._connect_config = "Win32"
+            self._extras_status = None
+            try:
+                profile = await adapter.attach_window(
+                    hwnd=pf.window.hwnd,
+                    title=effective_title,
+                    screencap_method=win32_spec.screencap_flag,
+                    mouse_method=win32_spec.mouse_flag,
+                    keyboard_method=win32_spec.keyboard_flag,
+                )
+            except (Win32AttachFailed, Win32AttachTimeout, Win32WindowGone, Win32WindowMinimized) as exc:
+                self._last_error = exc
+                self._drop_session()
+                if self._state is EngineState.READY:
+                    self._set_state(EngineState.LOADED)
+                raise
+            except EngineError as exc:
+                self._last_error = exc
+                self._drop_session()
+                raise
+
+            self._attached_hwnd = pf.window.hwnd
+            self._attached_title = effective_title
+            self._device = profile
+            self._connected_params = request
+            self._last_error = None
+            self._set_state(EngineState.READY)
+            return profile
 
         self._address = address
         self._adb_path = adb_path
@@ -2063,7 +2229,7 @@ class MaaRuntime:
 
     def _reuse_session(
         self,
-        request: tuple[str, str, str, tuple[tuple[str, str], ...]],
+        request: tuple[Any, ...],
         adapter: MaaAdapter,
     ) -> DeviceProfile | None:
         """``READY`` + 参数完全一致 → 返回已缓存的 profile（**幂等短路**），否则 ``None``。
@@ -2115,13 +2281,15 @@ class MaaRuntime:
         """
         self._connected_params = None
         self._device = None
+        self._attached_hwnd = 0
+        self._attached_title = ""
 
     def mark_degraded(self, exc: EngineError) -> None:
         """``READY/LOADED → LOADED``，记录 ``last_error``。由 adapter 异常冒泡处调用。"""
         self._sink_to_loaded(exc)
 
-    def note_link_down(self, reason: str = "") -> AdbDisconnected | None:
-        """链路已断：``READY → LOADED`` 并记 ``AdbDisconnected``。不抛错、幂等。
+    def note_link_down(self, reason: str = "") -> EngineError | None:
+        """链路已断：``READY → LOADED`` 并记 ``AdbDisconnected``（或 win32 模式 ``Win32WindowGone``）。不抛错、幂等。
 
         Args:
             reason: 链路事件带来的原因原文（``adapter.link_reason``）。空串时用一句
@@ -2139,14 +2307,25 @@ class MaaRuntime:
         """
         if self._state is not EngineState.READY:
             return None
-        exc = AdbDisconnected(
-            address=self._address,
-            why=reason or "link lost (MaaCore reported Disconnect without a reason)",
-            adb_path=self._adb_path,
-        )
+        exc: EngineError
+        if self._connect_mode == "win32":
+            exc = Win32WindowGone(
+                title=self._attached_title or DEFAULT_WIN32_WINDOW_TITLE,
+                hwnd=self._attached_hwnd,
+                why=reason or "link lost (MaaCore reported Disconnect without a reason)",
+            )
+        else:
+            exc = AdbDisconnected(
+                address=self._address,
+                why=reason or "link lost (MaaCore reported Disconnect without a reason)",
+                adb_path=self._adb_path,
+            )
         self._sink_to_loaded(exc)
         logger.info(
-            "link down (address=%s, config=%s); state -> loaded", self._address, self._connect_config
+            "link down (mode=%s, address=%s, config=%s); state -> loaded",
+            self._connect_mode,
+            self._address,
+            self._connect_config,
         )
         return exc
 
@@ -2159,7 +2338,7 @@ class MaaRuntime:
         if self._state is EngineState.READY:
             self._set_state(EngineState.LOADED)
 
-    def _converge_link_state(self) -> AdbDisconnected | None:
+    def _converge_link_state(self) -> EngineError | None:
         """惰性收敛：读 adapter 的链路快照，``DISCONNECTED`` 就把 ``READY`` 沉到 ``LOADED``。
 
         不改会怎样：断线之后 ``_state`` 仍然是 ``READY``，``health()`` / ``status`` 继续
@@ -2257,6 +2436,10 @@ class MaaRuntime:
             self._device = None
             self._connected_params = None
             self._resource_loaded = False
+            self._pc_resource_loaded = False
+            self._attached_hwnd = 0
+            self._attached_title = ""
+            self._win32_diagnostics = None
         finally:
             executor, self._executor = self._executor, None
             if executor is not None:
@@ -2925,14 +3108,26 @@ def _connect_request(
     adb_path: str,
     config: str,
     extras: Mapping[str, str] | None,
-) -> tuple[str, str, str, tuple[tuple[str, str], ...]]:
-    """一次连接请求的**可比较指纹**：四个参数，``extras`` 归一成排序后的键值对。
+    mode: str = "adb",
+    win32: Win32ConnectParams | None = None,
+) -> tuple[Any, ...]:
+    """一次连接请求的**可比较指纹**：含模式、ADB 参数或 Win32 参数，``extras`` 归一成排序后的键值对。
 
     ``extras`` 必须排序：``dict`` 的迭代顺序取决于插入顺序，而同一个配置解析两次
     得到的键序理论上可以不同（配置来自外部、可能经 JSON/TOML 两次解析）。
     不排序就会把"同一个请求"比成不同 —— 表现为每次重连都真重连，幂等短路形同虚设。
     """
-    return (address, adb_path, config, tuple(sorted((extras or {}).items())))
+    if mode == "win32":
+        w = win32 if win32 is not None else Win32ConnectParams()
+        return (
+            "win32",
+            w.window_title,
+            int(w.hwnd),
+            w.screencap_method,
+            w.mouse_method,
+            w.keyboard_method,
+        )
+    return ("adb", address, adb_path, config, tuple(sorted((extras or {}).items())))
 
 
 def _symbol_from(exc: BaseException) -> str | None:

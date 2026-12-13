@@ -51,6 +51,7 @@ from .companion.service import (
     normalize_operator_names,
     parse_inline_limit_bytes,
     resolve_connect_params,
+    resolve_connect_spec,
 )
 from .maa.errors import EngineError
 from .maa.provision import KNOWN_RELEASES, platform_key
@@ -90,8 +91,8 @@ TIMEOUT_REPAIR: Final = 280
 # * `LOAD_TIMEOUT`：`dlopen` + `AsstLoadResource` + `AsstCreateEx` 的整体上限。远端/被杀软
 #   扫的机器上 20s 会假失败（引擎其实在装），60s 与"装载单飞"配套（同一时刻只有一条
 #   `maa-load` 线程，超时只是**放弃等待**，线程继续跑完就落 LOADED）；
-# * `CONNECT_TIMEOUT`：一次 `AsstAsyncConnect` 的上限。15s 是"真连上但回执慢"与"端口填错
-#   要尽快说"之间的折中；30s 只会把"端口填错"变成半分钟黑屏。
+# * `CONNECT_TIMEOUT`：一次 `AsstAsyncConnect` / `AsstAsyncAttachWindow` 的上限。15s 是"真连上但回执慢"与"端口/窗口填错
+#   要尽快说"之间的折中；30s 只会把"填错"变成半分钟黑屏。
 #
 # 之所以在**接线层**显式传而不是全指望 runtime 默认值：这两个数是产品口径，不是实现细节，
 # 写在这里读代码的人一眼能看到；`MaaRuntime` 的默认值与之保持一致（两边同时改）。
@@ -127,10 +128,16 @@ UPLOAD_TIMEOUT: Final = 10.0
 # 后两个键（连接配置名 / 连接 extras）由 `CompanionService.handle_reconnect()` 与
 # `_connect_quietly()` 共同使用，解析规则只有一份：`companion.service.resolve_connect_params`。
 _CONFIG_KEYS: Final = (
+    "connect_mode",
     "adb_address",
     "adb_path",
     "adb_connect_config",
     "adb_connect_extras",
+    "win32_window_title",
+    "win32_hwnd",
+    "win32_screencap_method",
+    "win32_mouse_method",
+    "win32_keyboard_method",
     "verbose_diagnostics",
     "debug_trace",
     "max_inline_image_mb",
@@ -613,7 +620,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
         id="arknights_reconnect",
         timeout=TIMEOUT_RECONNECT,
         name="重新连接",
-        description="按配置里的 adb_address 重连设备。地址为空会明确说「没去连」，绝不回落 5555。",
+        description="按配置重连设备（ADB 模式按 adb_address，PC 端 Win32 模式按 win32_window_title 附着窗口）。"
+        "ADB 地址为空会明确说「没去连」，绝不回落 5555。",
     )
     async def arknights_reconnect(self, **_: Any) -> Any:
         args: dict[str, Any] = {}
@@ -1078,6 +1086,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
             )
         if _accepts_kwarg(MaaRuntime, "trace_enabled"):
             extra_runtime_kwargs["trace_enabled"] = self._trace_now
+        if _accepts_kwarg(MaaRuntime, "connect_mode"):
+            extra_runtime_kwargs["connect_mode"] = resolve_connect_spec(self._config).mode
 
         runtime = MaaRuntime(
             engine_root=engine_root,
@@ -1246,14 +1256,23 @@ class ArknightsNekoCompanion(NekoPluginBase):
         ``force`` 只属于用户显式点重连那条路（``CompanionService.handle_reconnect``）。
         """
         config = self._config
-        connect_config, extras = resolve_connect_params(config)
+        spec = resolve_connect_spec(config)
         try:
-            await runtime.connect(
-                address=str(config.get("adb_address", "") or ""),
-                adb_path=str(config.get("adb_path", "") or ""),
-                config=connect_config,
-                extras=extras,
-            )
+            if spec.mode == "win32":
+                if _accepts_kwarg(runtime.connect, "mode"):
+                    await runtime.connect(mode="win32", win32=spec.win32)
+                else:
+                    logger.debug(
+                        "runtime.connect does not accept 'mode'; skipping startup win32 attach"
+                    )
+            else:
+                connect_config, extras = resolve_connect_params(config)
+                await runtime.connect(
+                    address=str(config.get("adb_address", "") or ""),
+                    adb_path=str(config.get("adb_path", "") or ""),
+                    config=connect_config,
+                    extras=extras,
+                )
         except EngineError as exc:
             logger.info("startup connect not established: %s", exc)
 

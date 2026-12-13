@@ -362,6 +362,8 @@ class ExtractResult:
     excluded_sample: tuple[str, ...] = ()
     written_bytes: int = 0
     """实际写出的字节数（用于与声明值比对，也是"落盘量"的唯一真相）。"""
+    win32_unit_present: bool = False
+    """核心库同目录下是否存在 ``MaaWin32ControlUnit.dll``（仅诊断事实，不阻断 ADB 模式）。"""
 
 
 # ---------------------------------------------------------------------------
@@ -1629,6 +1631,7 @@ def safe_extract(
             skipped_sample=tuple(skipped_sample),
             excluded_sample=tuple(excluded_sample),
             written_bytes=written_total,
+            win32_unit_present=(core_lib.parent / "MaaWin32ControlUnit.dll").is_file(),
         )
 
     except BaseException as exc:

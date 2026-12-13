@@ -10,7 +10,7 @@
 [plugin]
 id = "arknights_plugin"
 name = "明日方舟陪玩插件"
-version = "0.2.0"
+version = "0.2.6"
 type = "plugin"
 description = "内置 MAA (MaaAssistantArknights) 引擎的明日方舟陪玩插件：截图、引擎状态、关卡分析、肉鸽建议。**只读陪玩，不代打**——不执行战斗、不调基建/招募/商店等写任务，不修改客户端。首次启动会从 MAA 官方 Release 下载引擎（约 295 MB），下载在后台进行，不阻塞启动。"
 short_description = "内置 MAA 引擎的明日方舟陪玩插件（只读、不代打）"
@@ -81,7 +81,9 @@ startup_failure = "warn"
 
 # ---------------------------------------------------------------------------
 # 业务配置段（自定义顶层段，官方 SDK 支持）。
-# 只读白名单键（9 个）：adb_address / adb_path / adb_connect_config / adb_connect_extras
+# 只读白名单键（15 个）：connect_mode / adb_address / adb_path / adb_connect_config
+#              / adb_connect_extras / win32_window_title / win32_hwnd
+#              / win32_screencap_method / win32_mouse_method / win32_keyboard_method
 #              / verbose_diagnostics / debug_trace / use_env_proxy / max_inline_image_mb
 #              / kb_mirror_urls。
 # 白名单是唯一入口：`__init__.py::_config_from_dump` 逐键挑选，配置不整包透传。
@@ -91,6 +93,9 @@ startup_failure = "warn"
 # = data_path("maa")，不读外部路径、不探测 winget/注册表/环境变量（D6）。
 # ---------------------------------------------------------------------------
 [arknights]
+# 连接模式："adb"（模拟器/手机 ADB）或 "win32"（Windows PC 端窗口附着，实验性，仅确认国服官服）。
+# 切换此项需要重载插件，以切换是否叠加加载 resource/platform_diff/PC。
+connect_mode = "adb"
 # 模拟器/设备的 ADB 地址，形如 "127.0.0.1:5555"。
 # **留空就是不连**（会明确提示"还没告诉我地址，所以我根本没去连"），绝不回落 5555——
 # 各家模拟器、同一家不同版本的端口都不一样，写死一个数字只会让用户"照抄了还是连不上"。
@@ -105,6 +110,16 @@ adb_connect_config = "General"
 # MuMu12 的典型值："D:/Program Files/Netease/MuMuPlayer-12.0"。
 # 坏值（半截 JSON / 数组）只降级为"不传 extras" + 一条 warning，不会让启动失败。
 adb_connect_extras = ""
+# Win32 PC 端目标窗口标题（精确匹配，国服官方 PC 端默认 "明日方舟"）。
+win32_window_title = "明日方舟"
+# Win32 显式窗口句柄（十进制整数；0 表示按 win32_window_title 自动查找，不跨重连缓存）。
+win32_hwnd = 0
+# Win32 截图方式：printwindow / framepool / gdi / dxgi_window（默认 printwindow）。
+win32_screencap_method = "printwindow"
+# Win32 鼠标后台消息方式：post_window_pos / anchored_touch（绝不含前台抢鼠标的 seize）。
+win32_mouse_method = "post_window_pos"
+# Win32 键盘后台消息方式：post_message。
+win32_keyboard_method = "post_message"
 # 诊断模式：true 时 `arknights_status` 的 data 里会多一组 `instance_option_keys`
 # （**只有选项名**，requested / applied / rejected 三组；没有值，也就没有绝对路径），
 # 用于排查"我配的实例选项到底生效了没"。仍然不进聊天窗。

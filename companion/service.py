@@ -65,6 +65,16 @@ from ..maa.errors import (
     EngineError,
     EngineNotReady,
 )
+from ..maa.win32 import (
+    DEFAULT_WIN32_KEYBOARD_METHOD,
+    DEFAULT_WIN32_MOUSE_METHOD,
+    DEFAULT_WIN32_SCREENCAP_METHOD,
+    DEFAULT_WIN32_WINDOW_TITLE,
+    WIN32_KEYBOARD_METHODS,
+    WIN32_MOUSE_METHODS,
+    WIN32_SCREENCAP_METHODS,
+    Win32ConnectParams,
+)
 from .copy import (
     _PROGRESS_PHASE_TEXT,
     DEFAULT_LOAD_TIMEOUT,
@@ -123,7 +133,9 @@ __all__ = [
     "push_meta",
     "sanitize_maa_text",
     "DEFAULT_CONNECT_CONFIG",
+    "ConnectSpec",
     "resolve_connect_params",
+    "resolve_connect_spec",
     "normalize_operator_names",
     "parse_inline_limit_bytes",
     "PROGRESS_PHASES",
@@ -203,6 +215,121 @@ def resolve_connect_params(config: Mapping[str, Any]) -> tuple[str, dict[str, st
     name = _connect_config_name(config.get("adb_connect_config"))
     extras = _connection_extras(config.get("adb_connect_extras"), config_name=name)
     return name, extras
+
+
+@dataclass(frozen=True, slots=True)
+class ConnectSpec:
+    """归一化后的连接规格（ADB 或 Win32 PC 端）。"""
+
+    mode: Literal["adb", "win32"]
+    adb_address: str = ""
+    adb_path: str = ""
+    adb_connect_config: str = DEFAULT_CONNECT_CONFIG
+    adb_connect_extras: dict[str, str] | None = None
+    win32: Win32ConnectParams = Win32ConnectParams()
+
+
+def _normalize_connect_mode(raw: Any) -> Literal["adb", "win32"]:
+    if raw is None or raw == "":
+        return "adb"
+    token = str(raw).strip().lower()
+    if token == "adb":
+        return "adb"
+    if token == "win32":
+        return "win32"
+    logger.warning("connect_mode=%r 非法（仅支持 adb / win32），回落 adb", raw)
+    return "adb"
+
+
+def _normalize_hwnd(raw: Any) -> int:
+    """解析 ``win32_hwnd``：十进制整数（含前导零如 ``"010"`` 按十进制）或 ``0x`` 十六进制字符串。"""
+    if raw is None or raw == "":
+        return 0
+    if isinstance(raw, bool):
+        logger.warning("win32_hwnd=%r 为布尔值，回落 0", raw)
+        return 0
+    try:
+        if isinstance(raw, str):
+            text = raw.strip()
+            if not text:
+                return 0
+            val = int(text, 16) if text.lower().startswith(("0x", "+0x", "-0x")) else int(text, 10)
+        else:
+            val = int(raw)
+    except (TypeError, ValueError):
+        logger.warning("win32_hwnd=%r 无法解析为整数，回落 0", raw)
+        return 0
+    if val < 0:
+        logger.warning("win32_hwnd=%r 为负数，回落 0", raw)
+        return 0
+    return val
+
+
+def _normalize_win32_choice(
+    raw: Any,
+    *,
+    field: str,
+    allowed: Mapping[str, int],
+    default: str,
+) -> str:
+    if raw is None or raw == "":
+        return default
+    token = str(raw).strip().lower()
+    if token in allowed:
+        return token
+    logger.warning(
+        "%s=%r 不在允许白名单 %s 中，回落 %r",
+        field,
+        raw,
+        sorted(allowed),
+        default,
+    )
+    return default
+
+
+def resolve_connect_spec(config: Mapping[str, Any]) -> ConnectSpec:
+    """将用户配置解析为统一的 :class:`ConnectSpec`（支持 ``adb`` 与 ``win32`` 双模式）。"""
+    mode = _normalize_connect_mode(config.get("connect_mode"))
+    adb_address = str(config.get("adb_address", "") or "").strip()
+    adb_path = str(config.get("adb_path", "") or "").strip()
+    connect_config, extras = resolve_connect_params(config)
+
+    raw_title = config.get("win32_window_title")
+    title = (
+        str(raw_title).strip()
+        if raw_title is not None and str(raw_title).strip()
+        else DEFAULT_WIN32_WINDOW_TITLE
+    )
+    win32_params = Win32ConnectParams(
+        window_title=title,
+        hwnd=_normalize_hwnd(config.get("win32_hwnd")),
+        screencap_method=_normalize_win32_choice(
+            config.get("win32_screencap_method"),
+            field="win32_screencap_method",
+            allowed=WIN32_SCREENCAP_METHODS,
+            default=DEFAULT_WIN32_SCREENCAP_METHOD,
+        ),
+        mouse_method=_normalize_win32_choice(
+            config.get("win32_mouse_method"),
+            field="win32_mouse_method",
+            allowed=WIN32_MOUSE_METHODS,
+            default=DEFAULT_WIN32_MOUSE_METHOD,
+        ),
+        keyboard_method=_normalize_win32_choice(
+            config.get("win32_keyboard_method"),
+            field="win32_keyboard_method",
+            allowed=WIN32_KEYBOARD_METHODS,
+            default=DEFAULT_WIN32_KEYBOARD_METHOD,
+        ),
+    )
+    return ConnectSpec(
+        mode=mode,
+        adb_address=adb_address,
+        adb_path=adb_path,
+        adb_connect_config=connect_config,
+        adb_connect_extras=extras,
+        win32=win32_params,
+    )
 
 
 def _connect_config_name(raw: Any) -> str:
@@ -1198,25 +1325,33 @@ class CompanionService:
         要求所有实现都改签名。
         """
         config = self._config()
-        address = str(config.get("adb_address", "") or "").strip()
-        adb_path = str(config.get("adb_path", "") or "").strip()
-        connect_config, extras = resolve_connect_params(config)
-        kwargs = self._connect_kwargs(
-            address=address,
-            adb_path=adb_path,
-            config=connect_config,
-            extras=extras,
-        )
+        spec = resolve_connect_spec(config)
         # 能力探测：真 runtime 有 connect_forced，用例替身/老实现没有。
         force_connect = getattr(self._runtime, "connect_forced", None)
-        diagnostics: dict[str, Any] = {
-            "address_configured": bool(address),
-            # 配置名与 extras 的**键**（不含值：值是用户机器上的绝对路径，只进日志）
-            "connect_config": connect_config,
-            "extras_keys": sorted(extras or {}),
-            # False = 这个端口实现没有强制重连能力，走的是普通 connect（可能被幂等短路）
-            "forced": callable(force_connect),
-        }
+        if spec.mode == "win32":
+            kwargs: dict[str, Any] = {"mode": "win32", "win32": spec.win32}
+            diagnostics: dict[str, Any] = {
+                "connect_mode": "win32",
+                "window_title_configured": bool(spec.win32.window_title),
+                "win32_screencap_method": spec.win32.screencap_method,
+                "forced": callable(force_connect),
+            }
+        else:
+            kwargs = self._connect_kwargs(
+                address=spec.adb_address,
+                adb_path=spec.adb_path,
+                config=spec.adb_connect_config,
+                extras=spec.adb_connect_extras,
+            )
+            diagnostics = {
+                "connect_mode": "adb",
+                "address_configured": bool(spec.adb_address),
+                # 配置名与 extras 的**键**（不含值：值是用户机器上的绝对路径，只进日志）
+                "connect_config": spec.adb_connect_config,
+                "extras_keys": sorted(spec.adb_connect_extras or {}),
+                # False = 这个端口实现没有强制重连能力，走的是普通 connect（可能被幂等短路）
+                "forced": callable(force_connect),
+            }
         steps: list[str] = ["connect"]
         try:
             try:
@@ -2294,10 +2429,32 @@ class CompanionService:
         #   * link_state：断线后 state 是 loaded，光看 state 看不出"为什么退回 loaded"；
         #   * connect_config：模拟器填错配置名时，用户能当场看到"实际走的是哪条连接路径"。
         # 仍然过一遍 sanitize_maa_text：connect_config 是用户可控字符串（理论上能填路径）。
-        for key, limit in (("client_scope", 32), ("link_state", 32), ("connect_config", 64)):
+        for key, limit in (
+            ("client_scope", 32),
+            ("link_state", 32),
+            ("connect_config", 64),
+            ("connect_mode", 16),
+        ):
             value = raw.get(key)
             if isinstance(value, str) and value:
                 safe[key] = sanitize_maa_text(value, limit=limit)
+
+        for bool_key in ("pc_resource_loaded", "win32_unit_present"):
+            if isinstance(raw.get(bool_key), bool):
+                safe[bool_key] = raw[bool_key]
+
+        raw_win32 = raw.get("win32")
+        if isinstance(raw_win32, Mapping):
+            safe_w32: dict[str, Any] = {}
+            for wk in ("window_size", "screencap_method", "mouse_method", "keyboard_method"):
+                wv = raw_win32.get(wk)
+                if isinstance(wv, str) and wv:
+                    safe_w32[wk] = sanitize_maa_text(wv, limit=32)
+            raw_warns = raw_win32.get("warnings")
+            if isinstance(raw_warns, (list, tuple)) and raw_warns:
+                safe_w32["warnings"] = [sanitize_maa_text(str(w), limit=64) for w in raw_warns[:8]]
+            if safe_w32:
+                safe["win32"] = safe_w32
 
         # extras 下发结果：None（这次连接没配）/ {"keys", "dispatched", "error"}。
         # 这是"配了 MuMu12 却没生效"在用户侧的**唯一可见证据**（C 侧 void + 静默 return，
