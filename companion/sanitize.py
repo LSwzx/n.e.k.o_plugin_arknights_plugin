@@ -15,7 +15,9 @@ from typing import Any, Final
 
 __all__ = [
     "PATH_PLACEHOLDER",
+    "as_bool",
     "fold_paths",
+    "sanitize_external_text",
     "sanitize_maa_text",
     "trace_safe",
     "trace_value_meta",
@@ -167,6 +169,47 @@ def sanitize_maa_text(text: str, *, limit: int = 120) -> str:
     collapsed = " ".join("".join(kept).split())
     folded = fold_paths(collapsed)
     return _truncate(folded, limit)
+
+
+def sanitize_external_text(text: Any, *, limit: int = 400) -> str:
+    """清洗来自社区/Wiki 的外部非受信任文本：去零宽/控制字符、限长，保留正常换行。"""
+    if not text:
+        return ""
+    raw = text if isinstance(text, str) else str(text)
+    if limit <= 0:
+        return ""
+    raw = raw.translate(_ZERO_WIDTH_DROP).replace("\r\n", "\n").replace("\r", "\n")
+    kept_chars: list[str] = []
+    for ch in raw:
+        code = ord(ch)
+        if ch == "\n":
+            kept_chars.append("\n")
+        elif ch == "\t":
+            kept_chars.append(" ")
+        elif code < 0x20 or code == 0x7F:
+            continue
+        else:
+            kept_chars.append(ch)
+    cleaned = "\n".join(" ".join(line.split()) for line in "".join(kept_chars).split("\n")).strip()
+    if len(cleaned) <= limit:
+        return cleaned
+    return (cleaned[: max(1, limit - 1)].rstrip() + "…") if limit > 1 else "…"
+
+
+def as_bool(value: Any, default: bool) -> bool:
+    """配置/入口值 → ``bool``。只认明确布尔语义，防止 ``"false"`` 被 ``bool()`` 误判为 ``True``。"""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        token = value.strip().lower()
+        if token in ("true", "1", "yes", "on"):
+            return True
+        if token in ("false", "0", "no", "off"):
+            return False
+        return default
+    if isinstance(value, int):
+        return bool(value)
+    return default
 
 
 # ---------------------------------------------------------------------------

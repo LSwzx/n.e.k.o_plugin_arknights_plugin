@@ -2,7 +2,15 @@
 
 from __future__ import annotations
 
-from .builder import KB_ATTRIBUTION, KB_SCHEMA_VERSION, build_knowledge_db, render_operator_card_markdown
+from ._http import HostNotAllowedError, ResponseTooLargeError, build_kb_opener, fetch_limited
+from .builder import (
+    KB_ATTRIBUTION,
+    KB_SCHEMA_VERSION,
+    KBDatabaseBusyError,
+    build_knowledge_db,
+    extract_stage_enemy_refs,
+    render_operator_card_markdown,
+)
 from .cleaner import (
     BUILTIN_ALIASES,
     extract_enemy_stats,
@@ -14,13 +22,16 @@ from .cleaner import (
 )
 from .copilot import COPILOT_API_BASE, COPILOT_DISCLAIMER, CopilotSummary, MaaCopilotClient
 from .prts import (
+    _PRTS_SYNC_LOCK,
     PRTS_API_URL,
     PRTS_LICENSE_NOTICE,
     PRTSBlockedError,
     PrtsChunk,
     PrtsClient,
+    PRTSLagError,
     PrtsSyncResult,
     extract_prts_chunks,
+    is_prts_syncing,
 )
 from .store import KnowledgeStore
 from .sync import (
@@ -33,9 +44,11 @@ from .sync import (
     GameDataSyncer,
     SyncResult,
     VersionCheckResult,
+    is_kb_syncing,
 )
 
 __all__ = [
+    "_PRTS_SYNC_LOCK",
     "AK_CONF_VERSION_URL",
     "BACKUP_SOURCE",
     "BUILTIN_ALIASES",
@@ -51,19 +64,28 @@ __all__ = [
     "CopilotSummary",
     "GameDataSource",
     "GameDataSyncer",
+    "HostNotAllowedError",
+    "KBDatabaseBusyError",
     "KnowledgeStore",
     "MaaCopilotClient",
     "PRTSBlockedError",
+    "PRTSLagError",
     "PrtsChunk",
     "PrtsClient",
     "PrtsSyncResult",
+    "ResponseTooLargeError",
     "SyncResult",
     "VersionCheckResult",
+    "build_kb_opener",
     "build_knowledge_db",
     "extract_enemy_stats",
     "extract_prts_chunks",
+    "extract_stage_enemy_refs",
+    "fetch_limited",
     "interpolate_attributes",
+    "is_kb_syncing",
     "is_playable_operator",
+    "is_prts_syncing",
     "parse_rarity",
     "render_description",
     "render_operator_card_markdown",

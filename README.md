@@ -44,7 +44,7 @@
 |---|---|---|---|---|
 | 1 | **引擎改为自动下载** | 引擎库放 `native/`、资源放 `resource/`，随仓库分发 | 两者都已删除；首次启动从官方 Release 下载并按 SHA256 校验 | 不用再手动准备 `native/`、`resource/`；网络受限请按 Q2 手动放置 |
 | 2 | **配置键变了** | `adb_path` / `adb_address` / `resource_dir` / `maa_log_dir` | `adb_address` / `adb_path` / `verbose_diagnostics` / `max_inline_image_mb` | 删掉旧配置里的 `resource_dir`、`maa_log_dir`（现在不生效）；引擎路径不再可配置 |
-| 3 | **入口 ID 全换，且没有 `sync_*` 了** | `arknights_engine_status` / `arknights_sync_operators` / `arknights_sync_depot` / … | `arknights_status` / `arknights_memory` / … 共 7 个（见下文「7 个入口」） | 引用旧入口 ID 的提示词、快捷指令、Agent 配置都要改；**干员/仓库同步这一轮没有实现**，别指望它们还能调 |
+| 3 | **入口 ID 全换，且没有 `sync_*` 了** | `arknights_engine_status` / `arknights_sync_operators` / `arknights_sync_depot` / … | `arknights_status` / `arknights_memory` / 知识库入口等共 16 个（见下文「入口一览」与「知识库」） | 引用旧入口 ID 的提示词、快捷指令、Agent 配置都要改；**干员/仓库同步这一轮没有实现**，别指望它们还能调 |
 | 4 | **`auto_start` 必须为 `true`** | 旧清单是 `false`，需手动启动 | 新清单是 `true`，且这是**功能正确性要求** | 不要改回 `false`：宿主不会给"未启动"的插件跑命令循环，也就不会调 `_on_command_loop_start`、不会派发入口，改回 `false` 会让每个入口恒回"引擎还没准备好"。另外**首次安装**即使写了 `true` 也要在插件中心手动打开一次自动启动（宿主安装安全闸，见下文「首次安装请手动打开自动启动」） |
 | 5 | **目录结构回到扁平** | 插件目录 = 仓库根 | 插件**就在仓库根**（`plugin.toml`、`__init__.py`、`maa/`、`companion/` 全部在根，`docs/`、`tests/` 同层） | 「加载源码目录」要选**目录名等于 `arknights_plugin` 的目录**；默认 clone 出来的 `neko-plugin` 会被宿主拒绝（见下文「源码目录加载的两个限制」）。仓库里没有 `plugin/plugins/arknights_plugin/` 这一层了 |
 
@@ -60,8 +60,8 @@
 ```
 neko-plugin/                                  # ← 仓库根 = 插件内容（默认目录名 ≠ plugin_id）
 ├── plugin.toml                               # 插件清单
-├── config.example.toml                       # 配置模板（[arknights] 八键，随插件一起分发）
-├── __init__.py                               # 宿主接线层：7 个入口纯路由 + 3 个 lifecycle 钩子
+├── config.example.toml                       # 配置模板（[arknights] 九键，随插件一起分发）
+├── __init__.py                               # 宿主接线层：16 个入口纯路由 + 3 个 lifecycle 钩子 + UI context
 ├── maa/                                      # 引擎侧（纯标准库，可脱离宿主单测）
 │   ├── errors.py                             # 稳定错误码 + 异常族 + 脱敏渲染
 │   ├── wrapper.py                            # 纯 ctypes 绑定（不含业务判断）
@@ -73,7 +73,8 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 │   ├── copy.py                               # 错误文案表、状态词表与异常渲染（纯函数）
 │   ├── sanitize.py                           # 文本消毒、路径折叠与 trace 脱敏折叠
 │   ├── logic.py                              # 自动化请求占位（只读三类，绝不执行写任务）
-│   └── knowledge.py                          # 静态决策知识（关卡 / 肉鸽规则，零 I/O）
+│   ├── knowledge.py                          # 静态决策知识（关卡 / 肉鸽规则，零 I/O）
+│   └── kb/                                   # 国服双层知识库（GameData SQLite + PRTS 设定库 + MAA 作业站）
 ├── tests/                                    # 零依赖测试（不需要 pytest）
 ├── scripts/                                  # 运维脚本（prepare-plugin-dir.ps1：目录名预检 / 可选改名）
 ├── docs/                                     # 设计定版、测试计划、供应链方案、进度快照
@@ -211,9 +212,9 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 `arknights_engine_repair` 只 kick 一次并回报快照，**不接受 URL、不接受路径**——
 换源必须改常量表并发版，这是刻意的安全约束。
 
-## ADB 配置
+## 配置
 
-配置只有八个键（`plugin.toml` 的 `[arknights]` 段，或插件设置页）：
+配置有九个键（`plugin.toml` 的 `[arknights]` 段，或插件设置页）：
 
 ```toml
 [arknights]
@@ -223,8 +224,9 @@ adb_connect_config = "General"  # 连接配置名：General / MuMuEmulator12 / L
 adb_connect_extras = ""       # 连接配置的额外参数，见下面 MuMu12 的例子
 verbose_diagnostics = false    # true 时 status 的 data 里多一组 instance_option_keys（只有选项名）
 debug_trace = false            # 全链路 DEBUG trace；默认关闭，设置页热更新立即生效
-use_env_proxy = true          # 是否沿用系统的 HTTP(S)_PROXY / ALL_PROXY（下载引擎用；ADB 不受影响）
+use_env_proxy = true          # 是否沿用系统的 HTTP(S)_PROXY / ALL_PROXY（下载引擎与知识库用；ADB 不受影响）
 max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传、失败降级落盘
+kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，仅 https；优先于 GitHub 直连）
 ```
 
 五个必须知道的语义：
@@ -281,7 +283,9 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 另外**读配置失败不再等于"配置全空"**：读不到时插件保留上一份值并记一条 warning，
 第一次入口调用还会再试一次 —— 用户不会因为一次 IPC 抖动就丢掉所有设置。
 
-## 7 个入口
+## 入口一览（共 16 个）
+
+核心陪玩与引擎控制入口（7 个）：
 
 | 入口 ID | 功能 | 超时预算 | 说明 |
 |---|---|---|---|
@@ -299,6 +303,16 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 `arknights_roguelike_advice` 同时注册了 `llm_tool`，可由模型直接调用。
 `arknights_reconnect` / `arknights_engine_repair` **故意不注册**：那两条会赋予模型
 "强制断链"和"重下 295 MB"的权限，与只读陪玩的边界冲突）。
+
+## 知识库（国服双层知识库 · 9 个入口）
+
+插件内置国服明日方舟双层知识库，落盘在 `data_path("kb")`（两张独立 SQLite：`arknights_kb.sqlite` 存确定性结构化数据，`arknights_lore.sqlite` 存 PRTS 设定/档案分块，重建互不干扰）：
+
+- **首次同步**：调用 `arknights_kb_sync` 拉取 GameData（主源 `Kengxxiao/ArknightsGameData`，失败自动回退热备 `ArknightsAssets/ArknightsGamedata`），下载体积约 100 MB；如直连 GitHub 较慢，可在 `[arknights].kb_mirror_urls` 配置 HTTPS 镜像前缀。
+- **确定性数值查询（注册为 `llm_tool`）**：`arknights_kb_status`、`arknights_find_operator`、`arknights_get_operator`（默认 `detail="brief"` 省 token，需要全量技能等级/卡片时传 `detail="full"`）、`arknights_stage_enemies`、`arknights_material_stages`。
+- **设定与社区作业查询（注册为 `llm_tool`，返回内容标有 `untrusted_content: true`）**：`arknights_search_lore`（检索 PRTS 设定分块）、`arknights_stage_copilots`（实时查 MAA 作业站并带本地缓存）。
+- **人工同步入口（不注册为 `llm_tool`）**：`arknights_kb_sync`（同步 GameData 并重建 SQLite）、`arknights_prts_sync`（礼貌限速抓取 PRTS 干员档案/语音或世界观条目，支持 `offset` / `mode` / `force`）。
+- **数据来源与署名**：GameData 版权归上海鹰角网络科技有限公司；PRTS 设定遵循 CC BY-NC-SA 4.0；MAA 作业站内容为社区参考、不代表官方最优配队。
 
 ## 引擎七态
 
@@ -382,11 +396,8 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 
 真实能力清单（就这几条，不写"需要网络"这种笼统说法）：
 
-1. **外网下载引擎**：`urllib` 只访问 `github.com` / `objects.githubusercontent.com` /
-   `release-assets.githubusercontent.com`（https；白名单写死在 `maa/provision.py:ALLOWED_HOSTS`），
-   跟随 302 到资产主机。默认沿用系统代理，因此会读 `HTTP(S)_PROXY` / `ALL_PROXY`
-   （`use_env_proxy = false` 可关掉）。
-   声明的三个 `hosts` 是**插件自己要访问的 URL 主机**，仅供面板展示，宿主今天不据此校验
+1. **外网下载引擎与知识库**：`urllib` 访问 7 个声明主机——引擎 3 家（`github.com` / `objects.githubusercontent.com` / `release-assets.githubusercontent.com`，白名单写死在 `maa/provision.py:ALLOWED_HOSTS`）与知识库 4 家（`raw.githubusercontent.com` / `ak-conf.hypergryph.com` / `prts.wiki` / `prts.maa.plus`，白名单在 `companion/kb/sync.py:KB_ALLOWED_HOSTS`；用户通过 `kb_mirror_urls` 额外配置的镜像也会在运行时加入白名单）。默认沿用系统代理，因此会读 `HTTP(S)_PROXY` / `ALL_PROXY`（`use_env_proxy = false` 可关掉）。
+   声明的 7 个 `hosts` 是**插件自己要访问的 URL 主机**，仅供面板展示，宿主今天不据此校验
    任何连接（门禁未开启）。开启系统代理时，真正建立 TCP 连接的是**代理主机**，因此隐私面板 /
    审计里记录的网络目标可能显示为代理地址而非 `github.com` —— 这不代表连接到了别的服务。
 2. **`ctypes` 加载 DLL**：从 `data_path("maa")` 加载 `MaaCore.dll` 及其随包依赖。
@@ -395,11 +406,11 @@ max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传�
 3. **写插件自己的数据目录**：`data_path("maa")`（引擎本体、MAA 日志）与 `cache_path("maa")`
    （截图 / 校验归档）。这两处都在宿主的插件存储目录内，属免声明范围
    （`system.fs:write` 的语义是"写插件数据目录**以外**的文件"，本插件不写那里）。
-4. **读用户配置**：走宿主 `config.dump()` 读 `[arknights]` 段的 8 个白名单键（不整包透传），
+4. **读用户配置**：走宿主 `config.dump()` 读 `[arknights]` 段的 9 个白名单键（不整包透传），
    不是文件读，同样不需要 `system.fs:read`。
 
 清单里声明了三项（`system.network:connect`、`system.env:read`、
-`plugin_sdk.main_agent.messages:push`，均写清 reason；网络带三个 hosts）。
+`plugin_sdk.main_agent.messages:push`，均写清 reason；网络带七个 hosts）。
 **这套声明今天不拦截任何调用**：宿主的两道执行开关（`capability_gate.REFUSES_CALLS`、
 `system_audit.REFUSES_SYSTEM_USES`）都还是 `False`。当前的实际效力只有三条：
 `neko-plugin check` / 市场 CI 的"声明 vs 扫描"比对（明确用到却没声明是 error）、

@@ -16,6 +16,8 @@ import logging
 import os
 import re
 import shutil
+import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -25,7 +27,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
-from .builder import KB_ATTRIBUTION, build_knowledge_db, extract_stage_enemy_refs
+from ._http import build_kb_opener, fetch_limited
+from .builder import KB_ATTRIBUTION, KBDatabaseBusyError, build_knowledge_db, extract_stage_enemy_refs
 
 logger = logging.getLogger(__name__)
 
@@ -39,7 +42,35 @@ __all__ = [
     "VersionCheckResult",
     "SyncResult",
     "GameDataSyncer",
+    "is_kb_syncing",
 ]
+
+_SYNC_LOCK = threading.Lock()
+_DEFAULT_SYNC_DEADLINE_S: Final[float] = 240.0
+_MAX_EXCEL_BYTES: Final[int] = 128 * 1024 * 1024
+_MAX_SMALL_BYTES: Final[int] = 8 * 1024 * 1024
+_SAFE_LEVEL_RE: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z0-9_./-]+$")
+
+
+def is_kb_syncing() -> bool:
+    """是否有知识库同步线程正在执行。"""
+    return _SYNC_LOCK.locked()
+
+
+def _safe_level_rel(level_id: str) -> str | None:
+    """校验上游 ``level_id``，拒绝前导 ``/``、``..`` 段与非法字符，防路径穿越。"""
+    if not level_id or not isinstance(level_id, str):
+        return None
+    norm = level_id.replace("\\", "/").strip()
+    if not norm or norm.startswith("/") or not _SAFE_LEVEL_RE.fullmatch(norm):
+        return None
+    parts = [p for p in norm.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        return None
+    joined = "/".join(parts)
+    if not joined.endswith(".json"):
+        joined += ".json"
+    return joined
 
 KB_ALLOWED_HOSTS: Final[frozenset[str]] = frozenset({
     "raw.githubusercontent.com",
@@ -177,12 +208,6 @@ class SyncResult:
         }
 
 
-def _build_opener(*, use_env_proxy: bool) -> urllib.request.OpenerDirector:
-    if use_env_proxy:
-        return urllib.request.build_opener()
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
-
-
 def _normalize_mirrors(mirrors: Sequence[str] | str | None) -> tuple[str, ...]:
     if not mirrors:
         return ()
@@ -196,6 +221,15 @@ def _normalize_mirrors(mirrors: Sequence[str] | str | None) -> tuple[str, ...]:
         if parsed.scheme.lower() == "https" and parsed.netloc:
             out.append(item.rstrip("/") + "/")
     return tuple(out)
+
+
+def _mirror_hosts(mirrors: Sequence[str]) -> frozenset[str]:
+    hosts: set[str] = set()
+    for prefix in mirrors:
+        h = (urllib.parse.urlparse(prefix).hostname or "").lower()
+        if h:
+            hosts.add(h)
+    return frozenset(hosts)
 
 
 def _extract_version_date(data_version: str) -> str:
@@ -248,15 +282,21 @@ class GameDataSyncer:
         self._kb_dir = Path(kb_dir)
         self._raw_dir = self._kb_dir / "raw"
         self._db_path = self._kb_dir / "arknights_kb.sqlite"
-        self._cards_dir = self._kb_dir / "cards"
         self._sources = tuple(sources) or (PRIMARY_SOURCE, BACKUP_SOURCE)
         self._mirrors = _normalize_mirrors(mirror_prefixes)
+        self._allowed_hosts = frozenset({"raw.githubusercontent.com", "ak-conf.hypergryph.com"}) | _mirror_hosts(
+            self._mirrors
+        )
         self._use_env_proxy = bool(use_env_proxy)
         self._timeout = float(timeout)
         self._official_version_url = official_version_url
         self._battle_data_path = battle_data_path
         self._custom_opener = opener
-        self._opener = opener if opener is not None else _build_opener(use_env_proxy=self._use_env_proxy)
+        self._opener = (
+            opener
+            if opener is not None
+            else build_kb_opener(allowed_hosts=self._allowed_hosts, use_env_proxy=self._use_env_proxy)
+        )
 
     @property
     def kb_dir(self) -> Path:
@@ -270,10 +310,6 @@ class GameDataSyncer:
     def db_path(self) -> Path:
         return self._db_path
 
-    @property
-    def cards_dir(self) -> Path:
-        return self._cards_dir
-
     def _candidate_urls(self, source: GameDataSource, rel_path: str) -> list[str]:
         direct = source.url_for(rel_path)
         urls = [direct]
@@ -281,10 +317,13 @@ class GameDataSyncer:
             urls.append(f"{prefix}{direct}")
         return urls
 
-    def _fetch_bytes(self, url: str) -> bytes:
-        parsed = urllib.parse.urlparse(url)
-        if self._custom_opener is None and parsed.scheme.lower() != "https":
-            raise ValueError(f"拒绝非 HTTPS 请求: {parsed.scheme}")
+    def _fetch_bytes(
+        self,
+        url: str,
+        *,
+        max_bytes: int = _MAX_SMALL_BYTES,
+        timeout: float | None = None,
+    ) -> bytes:
         req = urllib.request.Request(
             url,
             headers={
@@ -292,14 +331,24 @@ class GameDataSyncer:
                 "Accept-Encoding": "identity",
             },
         )
-        with self._opener.open(req, timeout=self._timeout) as resp:
-            return bytes(resp.read())
+        effective_timeout = self._timeout if timeout is None else max(0.1, float(timeout))
+        body, _headers, _final = fetch_limited(
+            self._opener,
+            req,
+            max_bytes=max_bytes,
+            timeout=effective_timeout,
+            allowed_hosts=self._allowed_hosts,
+            enforce_https=(self._custom_opener is None),
+        )
+        return body
 
     def _fetch_from_sources(
         self,
         rel_path: str,
         *,
         preferred_source: GameDataSource | None = None,
+        timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[bytes, GameDataSource]:
         ordered: list[GameDataSource] = []
         if preferred_source is not None:
@@ -308,11 +357,16 @@ class GameDataSyncer:
             if src not in ordered:
                 ordered.append(src)
 
+        limit = (
+            max_bytes
+            if max_bytes is not None
+            else (_MAX_EXCEL_BYTES if rel_path.endswith(".json") and "levels/obt/" not in rel_path else _MAX_SMALL_BYTES)
+        )
         last_exc: Exception | None = None
         for src in ordered:
             for url in self._candidate_urls(src, rel_path):
                 try:
-                    data = self._fetch_bytes(url)
+                    data = self._fetch_bytes(url, max_bytes=limit, timeout=timeout)
                     _validate_downloaded_file(rel_path, data)
                     return data, src
                 except Exception as exc:  # noqa: BLE001
@@ -376,9 +430,42 @@ class GameDataSyncer:
         *,
         force: bool = False,
         files: Sequence[str] = GAMEDATA_FILES,
+        deadline_s: float = _DEFAULT_SYNC_DEADLINE_S,
         on_progress: Callable[[int, int, str], None] | None = None,
     ) -> SyncResult:
-        """先查 85 字节 ``data_version.txt``，有变更（或 ``force=True``）时拉取并原子重建 SQLite + 卡片。"""
+        """先查 85 字节 ``data_version.txt``，有变更（或 ``force=True``）时拉取并原子重建 SQLite。"""
+        if not _SYNC_LOCK.acquire(blocking=False):
+            return SyncResult(
+                ok=False,
+                updated=False,
+                source="",
+                data_version=self.read_local_data_version(),
+                official_res_version="",
+                official_client_version="",
+                is_stale=False,
+                stale_notice="",
+                counts={},
+                error="sync_in_progress",
+            )
+        try:
+            return self._sync_locked(
+                force=force,
+                files=files,
+                deadline_s=deadline_s,
+                on_progress=on_progress,
+            )
+        finally:
+            _SYNC_LOCK.release()
+
+    def _sync_locked(
+        self,
+        *,
+        force: bool,
+        files: Sequence[str],
+        deadline_s: float,
+        on_progress: Callable[[int, int, str], None] | None,
+    ) -> SyncResult:
+        deadline = time.monotonic() + max(1.0, float(deadline_s))
         check = self.check_version()
         if not force and not check.needs_update and self._db_path.is_file():
             return SyncResult(
@@ -401,15 +488,20 @@ class GameDataSyncer:
 
         used_source = check.remote_source or self._sources[0].name
         total = len(files)
-        staging_dir = self._kb_dir / "raw.staging"
-        if staging_dir.exists():
-            shutil.rmtree(staging_dir, ignore_errors=True)
-        staging_dir.mkdir(parents=True, exist_ok=True)
+        self._kb_dir.mkdir(parents=True, exist_ok=True)
+        staging_dir = Path(tempfile.mkdtemp(prefix="raw.staging-", dir=self._kb_dir))
         staged_rels: list[str] = []
         try:
-            # 1) 全部先下载并校验到独立暂存目录；任一文件失败不碰 live raw_dir 与 data_version.txt
+            # 1) 全部先下载并校验到唯一暂存目录；任一文件失败不碰 live raw_dir 与 data_version.txt
             for idx, rel in enumerate(files, start=1):
-                data, src = self._fetch_from_sources(rel, preferred_source=preferred)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("kb sync deadline exceeded")
+                data, src = self._fetch_from_sources(
+                    rel,
+                    preferred_source=preferred,
+                    timeout=min(self._timeout, remaining),
+                )
                 preferred = src
                 used_source = src.name
                 dest = staging_dir / Path(rel)
@@ -435,7 +527,6 @@ class GameDataSyncer:
             counts = build_knowledge_db(
                 raw_dir=staging_dir,
                 db_path=self._db_path,
-                cards_dir=self._cards_dir,
                 battle_data_path=self._battle_data_path,
                 meta={
                     "source": used_source,
@@ -448,7 +539,17 @@ class GameDataSyncer:
                 },
             )
 
-            # 3) 建库成功后再整体落盘到 raw_dir，且 excel/data_version.txt 排在最后写入
+            # 3) 建库成功后再清理旧单关缓存并晋升到 raw_dir，且 excel/data_version.txt 最后写入
+            levels_dir = self._raw_dir / "levels"
+            if levels_dir.is_dir():
+                for child in levels_dir.iterdir():
+                    if child.name == "enemydata":
+                        continue
+                    if child.is_dir():
+                        shutil.rmtree(child, ignore_errors=True)
+                    else:
+                        child.unlink(missing_ok=True)
+
             ordered_promote = [r for r in staged_rels if not r.lower().endswith("data_version.txt")]
             ordered_promote.extend(r for r in staged_rels if r.lower().endswith("data_version.txt"))
             for rel in ordered_promote:
@@ -467,6 +568,20 @@ class GameDataSyncer:
                 is_stale=is_stale,
                 stale_notice=stale_notice,
                 counts=counts,
+            )
+        except KBDatabaseBusyError:
+            logger.warning("GameData sync failed: database file busy during replace")
+            return SyncResult(
+                ok=False,
+                updated=False,
+                source=used_source,
+                data_version=check.local_data_version,
+                official_res_version=check.official_res_version,
+                official_client_version=check.official_client_version,
+                is_stale=check.is_stale,
+                stale_notice=check.stale_notice,
+                counts={},
+                error="db_busy",
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning("GameData sync failed: %s", type(exc).__name__)
@@ -487,27 +602,30 @@ class GameDataSyncer:
                 shutil.rmtree(staging_dir, ignore_errors=True)
 
     def fetch_stage_enemy_refs(self, stage_id: str, level_id: str = "") -> list[dict[str, Any]]:
-        """按需单拉单关 JSON（先 ``levels/<levelId>.json``，回退 ``levels/obt/main/level_<stageId>.json``）。"""
+        """按需单拉单关 JSON（严格防路径穿越；先 ``levels/<levelId>.json``，回退 ``levels/obt/main/level_<stageId>.json``）。"""
         rel_candidates: list[str] = []
-        if level_id:
-            norm = level_id.replace("\\", "/").lstrip("/")
-            if not norm.endswith(".json"):
-                norm += ".json"
-            rel_candidates.append(f"levels/{norm}")
-            lowered = norm.lower()
-            if lowered != norm:
+        safe_lvl = _safe_level_rel(level_id)
+        if safe_lvl is not None:
+            rel_candidates.append(f"levels/{safe_lvl}")
+            lowered = safe_lvl.lower()
+            if lowered != safe_lvl:
                 rel_candidates.append(f"levels/{lowered}")
-        rel_candidates.append(f"levels/obt/main/level_{stage_id}.json")
+        safe_stage = _safe_level_rel(f"obt/main/level_{stage_id}")
+        if safe_stage is not None:
+            rel_candidates.append(f"levels/{safe_stage}")
 
+        levels_root = (self._raw_dir / "levels").resolve()
         for rel in rel_candidates:
-            local_path = self._raw_dir / Path(rel)
+            local_path = (self._raw_dir / Path(rel)).resolve()
+            if not local_path.is_relative_to(levels_root):
+                continue
             if local_path.is_file():
                 try:
                     return extract_stage_enemy_refs(json.loads(local_path.read_text(encoding="utf-8")))
                 except Exception:
                     pass
             try:
-                raw, _src = self._fetch_from_sources(rel)
+                raw, _src = self._fetch_from_sources(rel, max_bytes=_MAX_SMALL_BYTES)
                 payload = json.loads(raw.decode("utf-8"))
                 if not isinstance(payload, Mapping):
                     continue

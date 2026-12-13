@@ -13,6 +13,7 @@ import json
 import os
 import sqlite3
 import time
+import uuid
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -33,9 +34,15 @@ from .cleaner import (
 __all__ = [
     "KB_SCHEMA_VERSION",
     "KB_ATTRIBUTION",
+    "KBDatabaseBusyError",
     "build_knowledge_db",
+    "extract_stage_enemy_refs",
     "render_operator_card_markdown",
 ]
+
+
+class KBDatabaseBusyError(PermissionError):
+    """Windows 上目标 SQLite 文件被并发读取占用、重试后仍无法原子替换。"""
 
 KB_SCHEMA_VERSION = 1
 KB_ATTRIBUTION = "数据来源：ArknightsGameData（游戏数据版权归上海鹰角网络科技有限公司，仅供非商业内部学习交流）。"
@@ -110,20 +117,6 @@ CREATE TABLE enemies (
     stats_json TEXT NOT NULL
 );
 CREATE INDEX idx_enemies_name ON enemies(name);
-
-CREATE TABLE rag_chunks (
-    chunk_id TEXT PRIMARY KEY,
-    source TEXT NOT NULL,
-    title TEXT NOT NULL,
-    section TEXT NOT NULL,
-    url TEXT NOT NULL,
-    oldid TEXT NOT NULL,
-    updated_at TEXT NOT NULL,
-    license TEXT NOT NULL,
-    content TEXT NOT NULL
-);
-CREATE INDEX idx_rag_chunks_title ON rag_chunks(title);
-CREATE INDEX idx_rag_chunks_source ON rag_chunks(source);
 """
 
 
@@ -390,6 +383,10 @@ def _load_battle_data_aliases(battle_data_path: Path | None) -> dict[str, list[s
         return {}
     if not isinstance(raw, Mapping):
         return {}
+    # MAA 真实 resource/battle_data.json 顶层为 {"chars": {"char_002_amiya": {...}}}，保留平铺兜底
+    chars = raw.get("chars")
+    if isinstance(chars, Mapping):
+        raw = chars
     aliases: dict[str, list[str]] = {}
     for char_id, entry in raw.items():
         if not isinstance(char_id, str) or not isinstance(entry, Mapping):
@@ -408,24 +405,10 @@ def build_knowledge_db(
     *,
     raw_dir: Path,
     db_path: Path,
-    cards_dir: Path | None = None,
     battle_data_path: Path | None = None,
     meta: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
-    """把 ``raw_dir`` 中的 GameData JSON 清洗并原子构建为 SQLite + Markdown 卡片。
-
-    ``raw_dir`` 期望布局：
-      * ``excel/character_table.json``
-      * ``excel/char_patch_table.json``（可选）
-      * ``excel/skill_table.json``（可选）
-      * ``excel/uniequip_table.json``（可选）
-      * ``excel/battle_equip_table.json``（可选）
-      * ``excel/item_table.json``（可选）
-      * ``excel/stage_table.json``（可选）
-      * ``excel/enemy_handbook_table.json``（可选）
-      * ``levels/enemydata/enemy_database.json``（可选）
-      * ``levels/...``（单关 JSON，可选，用于预填充关卡敌人列表）
-    """
+    """把 ``raw_dir`` 中的 GameData JSON 清洗并原子构建为 SQLite（含 ``operators.card_md``）。"""
     excel_dir = raw_dir / "excel"
     char_table = _read_json(excel_dir / "character_table.json")
     patch_table = _read_json(excel_dir / "char_patch_table.json")
@@ -464,30 +447,9 @@ def build_knowledge_db(
     }
 
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    # 保留已有 rag_chunks（GameData 重建不丢失已拉取的 PRTS 设定/档案缓存）
-    existing_rag_rows: list[tuple[Any, ...]] = []
-    if db_path.is_file():
-        try:
-            old_conn = sqlite3.connect(str(db_path))
-            try:
-                has_rag = old_conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='table' AND name='rag_chunks'"
-                ).fetchone()
-                if has_rag is not None:
-                    existing_rag_rows = old_conn.execute(
-                        "SELECT chunk_id, source, title, section, url, oldid, updated_at, license, content "
-                        "FROM rag_chunks"
-                    ).fetchall()
-            finally:
-                old_conn.close()
-        except sqlite3.Error:
-            existing_rag_rows = []
-
-    tmp_db = db_path.with_name(f"{db_path.name}.tmp")
+    tmp_db = db_path.with_name(f"{db_path.name}.{uuid.uuid4().hex[:8]}.tmp")
     if tmp_db.exists():
         tmp_db.unlink()
-    if cards_dir is not None:
-        cards_dir.mkdir(parents=True, exist_ok=True)
 
     battle_aliases = _load_battle_data_aliases(battle_data_path)
     counts = {"operators": 0, "aliases": 0, "items": 0, "stages": 0, "enemies": 0}
@@ -555,8 +517,6 @@ def build_knowledge_db(
                 evolve_costs=evolve_costs,
                 item_names=item_names,
             )
-            if cards_dir is not None:
-                (cards_dir / f"{cid}.md").write_text(card_md, encoding="utf-8")
 
             conn.execute(
                 """
@@ -663,8 +623,7 @@ def build_knowledge_db(
                     if isinstance(d, Mapping) and d.get("id")
                 ]
                 level_id = str(info.get("levelId") or "")
-                # 若本地已有对应单关 JSON，顺手解析 enemyDbRefs
-                enemies_refs = _load_local_stage_enemies(raw_dir, sid, level_id)
+                enemies_refs: list[dict[str, Any]] = []
                 ap_cost = info.get("apCost")
                 conn.execute(
                     """
@@ -733,43 +692,24 @@ def build_knowledge_db(
             )
             counts["enemies"] += 1
 
-        if existing_rag_rows:
-            conn.executemany(
-                """
-                INSERT OR REPLACE INTO rag_chunks(
-                    chunk_id, source, title, section, url, oldid, updated_at, license, content
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                existing_rag_rows,
-            )
-
         conn.commit()
     finally:
         conn.close()
 
-    os.replace(tmp_db, db_path)
+    last_perm: PermissionError | None = None
+    for attempt in range(3):
+        try:
+            os.replace(tmp_db, db_path)
+            last_perm = None
+            break
+        except PermissionError as exc:
+            last_perm = exc
+            if attempt < 2:
+                time.sleep(0.2)
+    if last_perm is not None:
+        tmp_db.unlink(missing_ok=True)
+        raise KBDatabaseBusyError("db_busy") from last_perm
     return counts
-
-
-def _load_local_stage_enemies(raw_dir: Path, stage_id: str, level_id: str) -> list[dict[str, Any]]:
-    """若本地 ``levels/`` 目录已缓存单关 JSON，则提取 ``enemyDbRefs``。"""
-    candidates: list[Path] = []
-    if level_id:
-        normalized = level_id.replace("\\", "/").lstrip("/")
-        if not normalized.endswith(".json"):
-            normalized += ".json"
-        candidates.append(raw_dir / "levels" / normalized)
-        candidates.append(raw_dir / "levels" / normalized.lower())
-    # 回退规则：levels/obt/main/level_<stage_id>.json
-    candidates.append(raw_dir / "levels" / "obt" / "main" / f"level_{stage_id}.json")
-    for path in candidates:
-        if path.is_file():
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-            except Exception:
-                continue
-            return extract_stage_enemy_refs(data)
-    return []
 
 
 def extract_stage_enemy_refs(level_json: Mapping[str, Any]) -> list[dict[str, Any]]:

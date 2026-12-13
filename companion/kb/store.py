@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from ..sanitize import sanitize_external_text
 from .builder import KB_ATTRIBUTION
 from .cleaner import interpolate_attributes, normalize_query_key
 from .prts import PRTS_LICENSE_NOTICE, PrtsChunk
@@ -22,17 +23,29 @@ from .prts import PRTS_LICENSE_NOTICE, PrtsChunk
 __all__ = ["KnowledgeStore"]
 
 
-class KnowledgeStore:
-    """只读 SQLite 确定性查询层；库不存在时安全返回空/未就绪，绝不崩溃。"""
+def _like_escape(text: str) -> str:
+    """转义 SQLite LIKE 通配符（\\、%、_），配合 ``ESCAPE '\\'`` 使用。"""
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-    __slots__ = ("_db_path",)
+
+class KnowledgeStore:
+    """只读 SQLite 确定性查询层；RAG 独立存放在 ``arknights_lore.sqlite``。"""
+
+    __slots__ = ("_db_path", "_lore_db_path", "_item_map_cache", "_item_map_mtime")
 
     def __init__(self, db_path: Path) -> None:
         self._db_path = Path(db_path)
+        self._lore_db_path = self._db_path.with_name("arknights_lore.sqlite")
+        self._item_map_cache: dict[str, str] = {}
+        self._item_map_mtime: float = -1.0
 
     @property
     def db_path(self) -> Path:
         return self._db_path
+
+    @property
+    def lore_db_path(self) -> Path:
+        return self._lore_db_path
 
     def is_ready(self) -> bool:
         if not self._db_path.is_file():
@@ -54,6 +67,57 @@ class KnowledgeStore:
         conn.row_factory = sqlite3.Row
         return conn
 
+    def _connect_lore(self) -> sqlite3.Connection:
+        self._migrate_legacy_rag_if_needed()
+        conn = sqlite3.connect(str(self._lore_db_path))
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _migrate_legacy_rag_if_needed(self) -> None:
+        """首次升级兼容：若旧 ``arknights_kb.sqlite`` 里有 ``rag_chunks`` 而新库不存在，则一次性迁移。"""
+        if self._lore_db_path.is_file() or not self._db_path.is_file():
+            return
+        try:
+            old_conn = sqlite3.connect(str(self._db_path))
+            try:
+                has_rag = old_conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name='rag_chunks'"
+                ).fetchone()
+            finally:
+                old_conn.close()
+            if has_rag is None:
+                return
+            self._lore_db_path.parent.mkdir(parents=True, exist_ok=True)
+            new_conn = sqlite3.connect(str(self._lore_db_path))
+            try:
+                self._ensure_rag_table(new_conn)
+                new_conn.execute("ATTACH DATABASE ? AS legacy", (str(self._db_path),))
+                new_conn.execute(
+                    """
+                    INSERT OR IGNORE INTO rag_chunks(
+                        chunk_id, source, title, section, url, oldid, updated_at, license, content
+                    )
+                    SELECT chunk_id, source, title, section, url, oldid, updated_at, license, content
+                    FROM legacy.rag_chunks
+                    """
+                )
+                new_conn.commit()
+                new_conn.execute("DETACH DATABASE legacy")
+            finally:
+                new_conn.close()
+        except sqlite3.Error:
+            return
+
+    def _get_item_map(self, conn: sqlite3.Connection) -> dict[str, str]:
+        try:
+            mtime = self._db_path.stat().st_mtime
+        except OSError:
+            mtime = -1.0
+        if mtime != self._item_map_mtime or not self._item_map_cache:
+            rows = conn.execute("SELECT item_id, name FROM items").fetchall()
+            self._item_map_cache = {str(r["item_id"]): str(r["name"]) for r in rows}
+            self._item_map_mtime = mtime
+        return self._item_map_cache
     def _meta(self, conn: sqlite3.Connection) -> dict[str, str]:
         rows = conn.execute("SELECT key, value FROM meta").fetchall()
         return {str(r["key"]): str(r["value"]) for r in rows}
@@ -117,14 +181,14 @@ class KnowledgeStore:
                 (key, int(limit)),
             ).fetchall()
             if not rows:
-                like_pat = f"%{key}%"
+                like_pat = f"%{_like_escape(key)}%"
                 rows = conn.execute(
                     """
                     SELECT DISTINCT o.char_id, o.name, o.appellation, o.profession, o.profession_cn,
                            o.sub_profession, o.rarity, o.position
                     FROM operator_aliases a
                     JOIN operators o ON o.char_id = a.char_id
-                    WHERE a.alias_key LIKE ?
+                    WHERE a.alias_key LIKE ? ESCAPE '\\'
                     ORDER BY o.rarity DESC, o.char_id ASC
                     LIMIT ?
                     """,
@@ -140,8 +204,9 @@ class KnowledgeStore:
         *,
         elite: int | None = None,
         level: int | None = None,
+        detail: str = "brief",
     ) -> dict[str, Any] | None:
-        """获取干员完整结构化数据、指定精英阶段与等级的插值属性及 Markdown 卡片。"""
+        """获取干员完整结构化数据、指定精英阶段与等级的插值属性；``detail='brief'`` 精简技能等级并省略 ``card_md``。"""
         if not char_id_or_name or not self.is_ready():
             return None
         key = normalize_query_key(char_id_or_name)
@@ -173,15 +238,29 @@ class KnowledgeStore:
             evolve_costs = json.loads(row["evolve_cost_json"])
             skill_lvlup = json.loads(row["skill_lvlup_json"])
 
-            # 补齐材料中文名
-            item_rows = conn.execute("SELECT item_id, name FROM items").fetchall()
-            item_map = {str(r["item_id"]): str(r["name"]) for r in item_rows}
+            item_map = self._get_item_map(conn)
             for ec in evolve_costs:
                 for c in ec.get("costs") or ():
                     c["name"] = item_map.get(c["id"], c["id"])
             for sc in skill_lvlup:
                 for c in sc.get("costs") or ():
                     c["name"] = item_map.get(c["id"], c["id"])
+
+            # brief 模式精简技能等级（仅保留 Lv.7 与最高专精，减小 LLM 上下文体积）
+            full_mode = str(detail or "brief").strip().lower() == "full"
+            if not full_mode:
+                compact_skills: list[dict[str, Any]] = []
+                for sk in skills:
+                    lvs = sk.get("levels") or []
+                    picked = [lv for lv in lvs if lv.get("level") in (7, 10)]
+                    if not picked and lvs:
+                        picked = [lvs[-1]]
+                    compact_skills.append({
+                        "skill_id": sk.get("skill_id"),
+                        "name": sk.get("name"),
+                        "levels": picked,
+                    })
+                skills = compact_skills
 
             # 属性关键帧线性插值
             stats_view: dict[str, Any] = {}
@@ -199,7 +278,7 @@ class KnowledgeStore:
                     ),
                 }
 
-            return {
+            result: dict[str, Any] = {
                 "char_id": row["char_id"],
                 "name": row["name"],
                 "appellation": row["appellation"],
@@ -217,12 +296,15 @@ class KnowledgeStore:
                 "evolve_costs": evolve_costs,
                 "skill_lvlup_costs": skill_lvlup,
                 "other_forms": other_forms,
-                "card_md": row["card_md"],
+                "detail": "full" if full_mode else "brief",
                 "data_version": meta.get("data_version", ""),
                 "is_stale": meta.get("is_stale") == "1",
                 "stale_notice": meta.get("stale_notice", ""),
                 "attribution": meta.get("attribution", KB_ATTRIBUTION),
             }
+            if full_mode:
+                result["card_md"] = row["card_md"]
+            return result
         finally:
             conn.close()
 
@@ -232,7 +314,10 @@ class KnowledgeStore:
         *,
         level_fetcher: Callable[[str, str], list[dict[str, Any]]] | None = None,
     ) -> dict[str, Any] | None:
-        """按关卡 id（``main_01-07``）或代号（``1-7``）查关卡信息与敌人图鉴/数值。"""
+        """按关卡 id（``main_01-07``）或代号（``1-7``）查关卡信息与敌人图鉴/数值。
+
+        网络拉取前先关闭 SQLite 连接，避免 Windows 上阻塞 ``os.replace`` 重建库。
+        """
         if not stage_id_or_code or not self.is_ready():
             return None
         key = normalize_query_key(stage_id_or_code)
@@ -244,24 +329,33 @@ class KnowledgeStore:
             ).fetchone()
             if row is None:
                 return None
-
+            stage_info = dict(row)
             meta = self._meta(conn)
-            enemy_refs = json.loads(row["enemies_json"])
-            if not enemy_refs and level_fetcher is not None:
-                fetched = level_fetcher(row["stage_id"], row["level_id"])
-                if fetched:
-                    enemy_refs = fetched
-                    conn.execute(
-                        "UPDATE stages SET enemies_json = ? WHERE stage_id = ?",
-                        (json.dumps(enemy_refs, ensure_ascii=False), row["stage_id"]),
-                    )
-                    conn.commit()
+        finally:
+            conn.close()
 
-            enemies_out: list[dict[str, Any]] = []
+        enemy_refs = json.loads(stage_info["enemies_json"])
+        if not enemy_refs and level_fetcher is not None:
+            fetched = level_fetcher(stage_info["stage_id"], stage_info["level_id"])
+            if fetched:
+                enemy_refs = fetched
+                wconn = self._connect()
+                try:
+                    wconn.execute(
+                        "UPDATE stages SET enemies_json = ? WHERE stage_id = ?",
+                        (json.dumps(enemy_refs, ensure_ascii=False), stage_info["stage_id"]),
+                    )
+                    wconn.commit()
+                finally:
+                    wconn.close()
+
+        enemies_out: list[dict[str, Any]] = []
+        rconn = self._connect()
+        try:
             for ref in enemy_refs:
                 eid = ref.get("id")
                 lvl = int(ref.get("level") or 0)
-                erow = conn.execute(
+                erow = rconn.execute(
                     "SELECT * FROM enemies WHERE enemy_id = ?",
                     (eid,),
                 ).fetchone()
@@ -286,23 +380,23 @@ class KnowledgeStore:
                     "ability": erow["ability"],
                     "attributes": picked_stats.get("attributes") if isinstance(picked_stats, dict) else {},
                 })
-
-            return {
-                "stage_id": row["stage_id"],
-                "code": row["code"],
-                "name": row["name"],
-                "zone_id": row["zone_id"],
-                "ap_cost": row["ap_cost"],
-                "danger_level": row["danger_level"],
-                "drops": json.loads(row["drops_json"]),
-                "enemies": enemies_out,
-                "data_version": meta.get("data_version", ""),
-                "is_stale": meta.get("is_stale") == "1",
-                "stale_notice": meta.get("stale_notice", ""),
-                "attribution": meta.get("attribution", KB_ATTRIBUTION),
-            }
         finally:
-            conn.close()
+            rconn.close()
+
+        return {
+            "stage_id": stage_info["stage_id"],
+            "code": stage_info["code"],
+            "name": stage_info["name"],
+            "zone_id": stage_info["zone_id"],
+            "ap_cost": stage_info["ap_cost"],
+            "danger_level": stage_info["danger_level"],
+            "drops": json.loads(stage_info["drops_json"]),
+            "enemies": enemies_out,
+            "data_version": meta.get("data_version", ""),
+            "is_stale": meta.get("is_stale") == "1",
+            "stale_notice": meta.get("stale_notice", ""),
+            "attribution": meta.get("attribution", KB_ATTRIBUTION),
+        }
 
     def material_stages(self, item_id_or_name: str) -> dict[str, Any] | None:
         """按材料 id 或中文名查询掉落关卡及各关理智消耗（不含掉率统计，绝不编造）。"""
@@ -317,8 +411,8 @@ class KnowledgeStore:
             ).fetchone()
             if row is None:
                 row = conn.execute(
-                    "SELECT * FROM items WHERE lower(name) LIKE ? ORDER BY length(name) ASC LIMIT 1",
-                    (f"%{key}%",),
+                    "SELECT * FROM items WHERE lower(name) LIKE ? ESCAPE '\\' ORDER BY length(name) ASC LIMIT 1",
+                    (f"%{_like_escape(key)}%",),
                 ).fetchone()
             if row is None:
                 return None
@@ -397,11 +491,11 @@ class KnowledgeStore:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_rag_chunks_source ON rag_chunks(source)")
 
     def upsert_rag_chunks(self, chunks: Sequence[PrtsChunk | Mapping[str, Any]]) -> int:
-        """写入或更新 PRTS 设定/档案/黑话分块（独立可建表，不要求 GameData 已建库）。"""
+        """写入或更新 PRTS 设定/档案/黑话分块到独立 ``arknights_lore.sqlite``（与 GameData 彻底解耦）。"""
         if not chunks:
             return 0
-        self._db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = self._connect()
+        self._lore_db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = self._connect_lore()
         try:
             self._ensure_rag_table(conn)
             rows: list[tuple[str, str, str, str, str, str, str, str, str]] = []
@@ -442,30 +536,73 @@ class KnowledgeStore:
         limit: int = 5,
         source: str | None = None,
     ) -> dict[str, Any]:
-        """在本地 ``rag_chunks`` 中做中文友好检索（词项 + 字符二元组打分），保留署名元数据。"""
+        """在独立 ``arknights_lore.sqlite`` 中做 LIKE 预筛 + 中文二元组打分，输出经消毒且标 ``untrusted_content``。"""
         q_norm = normalize_query_key(query)
-        if not q_norm or not self._db_path.is_file():
-            return {"query": query, "results": [], "license": PRTS_LICENSE_NOTICE}
+        self._migrate_legacy_rag_if_needed()
+        if not q_norm or not self._lore_db_path.is_file():
+            return {
+                "query": query,
+                "results": [],
+                "untrusted_content": True,
+                "license": PRTS_LICENSE_NOTICE,
+            }
 
-        conn = self._connect()
+        tokens = [t for t in q_norm.split(" ") if t]
+        compact = q_norm.replace(" ", "")
+        bigrams = {compact[i : i + 2] for i in range(len(compact) - 1)} if len(compact) >= 2 else set()
+
+        conn = self._connect_lore()
         try:
             has_table = conn.execute(
                 "SELECT name FROM sqlite_master WHERE type='table' AND name='rag_chunks'"
             ).fetchone()
             if has_table is None:
-                return {"query": query, "results": [], "license": PRTS_LICENSE_NOTICE}
+                return {
+                    "query": query,
+                    "results": [],
+                    "untrusted_content": True,
+                    "license": PRTS_LICENSE_NOTICE,
+                }
+            # 用转义后的 LIKE 对 title/content 做预筛，减少全表加载
+            pre_terms = list(tokens[:4])
+            if not pre_terms and bigrams:
+                pre_terms = sorted(bigrams)[:4]
+            where_clauses: list[str] = []
+            params: list[Any] = []
             if source:
+                where_clauses.append("source = ?")
+                params.append(source)
+            if pre_terms:
+                or_parts = []
+                for term in pre_terms:
+                    pat = f"%{_like_escape(term)}%"
+                    or_parts.append("(lower(title) LIKE ? ESCAPE '\\' OR lower(content) LIKE ? ESCAPE '\\')")
+                    params.extend([pat, pat])
+                where_clauses.append("(" + " OR ".join(or_parts) + ")")
+            sql = "SELECT * FROM rag_chunks"
+            if where_clauses:
+                sql += " WHERE " + " AND ".join(where_clauses)
+            rows = conn.execute(sql, params).fetchall()
+            if not rows and bigrams:
+                # 整词未命中时退回二元组预筛（中文词切分差异兜底）
+                bg_list = sorted(bigrams)[:6]
+                bg_clauses = []
+                bg_params: list[Any] = []
+                if source:
+                    bg_clauses.append("source = ?")
+                    bg_params.append(source)
+                or_parts = []
+                for bg in bg_list:
+                    pat = f"%{_like_escape(bg)}%"
+                    or_parts.append("(lower(title) LIKE ? ESCAPE '\\' OR lower(content) LIKE ? ESCAPE '\\')")
+                    bg_params.extend([pat, pat])
+                bg_clauses.append("(" + " OR ".join(or_parts) + ")")
                 rows = conn.execute(
-                    "SELECT * FROM rag_chunks WHERE source = ?", (source,)
+                    "SELECT * FROM rag_chunks WHERE " + " AND ".join(bg_clauses),
+                    bg_params,
                 ).fetchall()
-            else:
-                rows = conn.execute("SELECT * FROM rag_chunks").fetchall()
         finally:
             conn.close()
-
-        tokens = [t for t in q_norm.split(" ") if t]
-        compact = q_norm.replace(" ", "")
-        bigrams = {compact[i : i + 2] for i in range(len(compact) - 1)} if len(compact) >= 2 else set()
 
         scored: list[tuple[float, dict[str, Any]]] = []
         for r in rows:
@@ -494,13 +631,13 @@ class KnowledgeStore:
                     {
                         "chunk_id": r["chunk_id"],
                         "source": r["source"],
-                        "title": r["title"],
-                        "section": r["section"],
+                        "title": sanitize_external_text(r["title"], limit=80),
+                        "section": sanitize_external_text(r["section"], limit=60),
                         "url": r["url"],
                         "oldid": r["oldid"],
                         "updated_at": r["updated_at"],
                         "license": r["license"],
-                        "content": r["content"],
+                        "content": sanitize_external_text(r["content"], limit=500),
                         "score": round(score, 3),
                     },
                 ))
@@ -509,5 +646,6 @@ class KnowledgeStore:
         return {
             "query": query,
             "results": [item for _, item in scored[:capped]],
+            "untrusted_content": True,
             "license": PRTS_LICENSE_NOTICE,
         }

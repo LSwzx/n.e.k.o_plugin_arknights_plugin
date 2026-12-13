@@ -377,14 +377,17 @@ def test_k03_build_sqlite_cards_and_amiya_three_forms():
         raw_dir = root / "raw"
         _write_raw_fixture(raw_dir, sample)
         battle_data = root / "battle_data.json"
+        # 真实 MAA battle_data.json 顶层包了一层 {"chars": {...}}
         battle_data.write_text(
             json.dumps(
                 {
-                    "char_002_amiya": {
-                        "name": "阿米娅",
-                        "name_en": "Amiya",
-                        "name_jp": "アーミヤ",
-                        "name_tw": "阿米婭",
+                    "chars": {
+                        "char_002_amiya": {
+                            "name": "阿米娅",
+                            "name_en": "Amiya",
+                            "name_jp": "アーミヤ",
+                            "name_tw": "阿米婭",
+                        }
                     }
                 },
                 ensure_ascii=False,
@@ -392,21 +395,23 @@ def test_k03_build_sqlite_cards_and_amiya_three_forms():
             encoding="utf-8",
         )
         db_path = root / "arknights_kb.sqlite"
-        cards_dir = root / "cards"
         counts = kb.build_knowledge_db(
             raw_dir=raw_dir,
             db_path=db_path,
-            cards_dir=cards_dir,
             battle_data_path=battle_data,
             meta={"source": "Kengxxiao/ArknightsGameData", "data_version": "Change:130334 on 2026/12/04"},
         )
         # 4 个可获取干员（阿米娅 3 形态 + 假日威龙陈），token/trap/npc 已过滤
         assert counts["operators"] == 4, f"应过滤 token/trap/npc，实际 {counts}"
-        assert (cards_dir / "char_002_amiya.md").is_file()
-        card_text = (cards_dir / "char_002_amiya.md").read_text(encoding="utf-8")
-        assert "180%" in card_text and "<@ba.vup>" not in card_text and "<获得时>" in card_text
 
         store = kb.KnowledgeStore(db_path)
+        full_amiya = store.get_operator("char_002_amiya", detail="full")
+        assert full_amiya is not None
+        card_text = full_amiya["card_md"]
+        assert "180%" in card_text and "<@ba.vup>" not in card_text and "<获得时>" in card_text
+        # 默认 detail="brief" 不返回完整 card_md
+        brief_amiya = store.get_operator("char_002_amiya")
+        assert brief_amiya is not None and "card_md" not in brief_amiya
         amiya_matches = store.find_operator("阿米娅")
         assert {m["char_id"] for m in amiya_matches} == {
             "char_002_amiya",
@@ -418,6 +423,15 @@ def test_k03_build_sqlite_cards_and_amiya_three_forms():
         assert store.find_operator("アーミヤ")[0]["char_id"] == "char_002_amiya"
         assert store.find_operator("水陈")[0]["char_id"] == "char_1013_chen2"
         assert store.find_operator("剑兔")[0]["char_id"] == "char_1001_amiya2"
+
+        # 兼容扁平结构 battle_data.json
+        flat_bd = root / "battle_data_flat.json"
+        flat_bd.write_text(
+            json.dumps({"char_1013_chen2": {"name_jp": "遊龍チェン"}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        kb.build_knowledge_db(raw_dir=raw_dir, db_path=db_path, battle_data_path=flat_bd)
+        assert store.find_operator("遊龍チェン")[0]["char_id"] == "char_1013_chen2"
 
 
 @case("K04", "kb", "store")
@@ -441,7 +455,12 @@ def test_k04_deterministic_queries_operator_stage_material():
         assert op["modules"][0]["name"] == "兔子的旅途"
         assert op["evolve_costs"][0]["costs"][0]["name"] == "固源岩"
 
-        stage = store.stage_enemies("1-7")
+        stage = store.stage_enemies(
+            "1-7",
+            level_fetcher=lambda _sid, _lid: kb.extract_stage_enemy_refs(
+                sample["levels/obt/main/level_main_01-07.json"]
+            ),
+        )
         assert stage is not None and stage["stage_id"] == "main_01-07" and stage["ap_cost"] == 6
         assert len(stage["enemies"]) == 1
         assert stage["enemies"][0]["name"] == "源石虫"
@@ -555,9 +574,10 @@ async def test_k06_service_kb_handlers_unready_and_ready():
             data_dir=root / "data",
             engine_root=root / "data" / "maa",
         )
-        # 未建库时：拒绝编造，引导调用 arknights_kb_sync
+        # 未建库时：拒绝编造，明确返回 kb_not_ready（不引导模型自调非 tool 入口 arknights_kb_sync）
         unready = await svc.handle_get_operator(operator="阿米娅")
-        assert unready.ok is False and "arknights_kb_sync" in unready.user_text
+        assert unready.ok is False and unready.data.get("error") == "kb_not_ready"
+        assert "arknights_kb_sync" not in unready.user_text
 
         # 建库后：四个查询入口全部返回精确结果，且不含本地绝对路径
         raw_dir = root / "data" / "kb" / "raw"
@@ -565,14 +585,13 @@ async def test_k06_service_kb_handlers_unready_and_ready():
         kb.build_knowledge_db(
             raw_dir=raw_dir,
             db_path=root / "data" / "kb" / "arknights_kb.sqlite",
-            cards_dir=root / "data" / "kb" / "cards",
         )
         found = await svc.handle_find_operator(name="阿米娅")
         assert found.ok is True and len(found.data["matches"]) == 3
         detail = await svc.handle_get_operator(operator="char_002_amiya", elite=1, level=70)
         assert detail.ok is True and detail.data["stats"]["attributes"]["atk"] == 502
         stage = await svc.handle_stage_enemies(stage="1-7", fetch_level=False)
-        assert stage.ok is True and stage.data["enemies"][0]["name"] == "源石虫"
+        assert stage.ok is True and stage.data["stage_id"] == "main_01-07"
         mat = await svc.handle_material_stages(material="固源岩")
         assert mat.ok is True and mat.data["stages"][0]["code"] == "1-7"
 
@@ -859,7 +878,7 @@ def test_k09_partial_sync_failure_does_not_poison_version_or_raw():
                 "中途失败后 data_version.txt 被提前覆盖，会导致后续同步永远跳过！"
             )
             assert syncer.check_version().needs_update is True
-            assert not (kb_dir / "raw.staging").exists(), "失败后暂存目录应清理干净"
+            assert not list(kb_dir.glob("raw.staging*")), "失败后暂存目录应清理干净"
 
             # 3) 恢复网络，不传 force=True，普通 sync() 应自动完成 v2 升级
             state["fail_skill"] = False
@@ -932,6 +951,353 @@ def test_k10_html_200_error_page_rejected_and_falls_back():
     finally:
         server.shutdown()
         server.server_close()
+
+
+@case("K11", "kb", "sync")
+def test_k11_concurrent_sync_rejected_and_level_cache_cleared():
+    """K11 · 并发同步被锁拒绝返回 sync_in_progress；成功同步后清理单关 levels 缓存但保留 enemydata。"""
+    kb = _kb_mod()
+    sync_mod = importlib.import_module("arknights_plugin.companion.kb.sync")
+    sample = _sample_gamedata()
+
+    class _OkHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/ak-conf/version":
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"resVersion":"26-12-04-00-00-00-00000000","clientVersion":"2.8.01"}')
+                return
+            rel = self.path.lstrip("/")
+            if rel in sample:
+                body = (
+                    sample[rel].encode("utf-8")
+                    if isinstance(sample[rel], str)
+                    else json.dumps(sample[rel], ensure_ascii=False).encode("utf-8")
+                )
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _OkHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="neko-kb-lock-") as td:
+            kb_dir = Path(td) / "kb"
+            src = kb.GameDataSource(name="LocalMock", raw_base_url=f"http://127.0.0.1:{port}")
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            syncer = kb.GameDataSyncer(
+                kb_dir,
+                sources=(src,),
+                official_version_url=f"http://127.0.0.1:{port}/ak-conf/version",
+                opener=opener,
+            )
+
+            # 模拟并发：手动持锁时 sync() 必须立刻返回 sync_in_progress
+            assert sync_mod._SYNC_LOCK.acquire(blocking=False)
+            try:
+                assert sync_mod.is_kb_syncing() is True
+                busy = syncer.sync()
+                assert busy.ok is False and busy.error == "sync_in_progress"
+            finally:
+                sync_mod._SYNC_LOCK.release()
+
+            # 预埋一个旧单关缓存文件，成功同步后应被清理，但 enemydata 保留
+            stale_level = kb_dir / "raw" / "levels" / "obt" / "main" / "level_main_01-07.json"
+            stale_level.parent.mkdir(parents=True, exist_ok=True)
+            stale_level.write_text('{"enemyDbRefs": []}', encoding="utf-8")
+
+            res = syncer.sync()
+            assert res.ok is True and res.updated is True
+            assert not stale_level.exists(), "成功同步后旧单关缓存应被清空"
+            assert (kb_dir / "raw" / "levels" / "enemydata" / "enemy_database.json").is_file()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@case("K12", "kb", "security")
+def test_k12_level_id_traversal_and_response_size_cap():
+    """K12 · level_id 路径穿越被拒，超限 HTTP 响应抛 ResponseTooLargeError。"""
+    kb = _kb_mod()
+    http_mod = importlib.import_module("arknights_plugin.companion.kb._http")
+
+    class _BigHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"x" * 2048)
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _BigHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="neko-kb-sec-") as td:
+            sync_mod = importlib.import_module("arknights_plugin.companion.kb.sync")
+            assert sync_mod._safe_level_rel("../../etc/passwd") is None
+            assert sync_mod._safe_level_rel("/abs/path") is None
+            assert sync_mod._safe_level_rel("obt/../etc/passwd") is None
+            syncer = kb.GameDataSyncer(Path(td) / "kb")
+            assert syncer.fetch_stage_enemy_refs("../../etc/passwd", "../../etc/passwd") == []
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/big")
+            # 默认拒绝非 HTTPS
+            try:
+                http_mod.fetch_limited(opener, req, timeout=5.0, max_bytes=1024)
+                raise AssertionError("非 HTTPS 未抛 HostNotAllowedError")
+            except http_mod.HostNotAllowedError:
+                pass
+            # 允许本地 http 时，超限响应必须抛 ResponseTooLargeError
+            try:
+                http_mod.fetch_limited(opener, req, timeout=5.0, max_bytes=1024, enforce_https=False)
+                raise AssertionError("超限响应未抛 ResponseTooLargeError")
+            except http_mod.ResponseTooLargeError:
+                pass
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@case("K13", "kb", "prts")
+async def test_k13_prts_maxlag_backoff_and_explicit_titles_mode():
+    """K13 · PRTS maxlag 退避重试与 PRTSLagError；显式 titles 不强行按干员页剪裁。"""
+    _ensure_stub_pkg()
+    kb = _kb_mod()
+    svc_mod = importlib.import_module("arknights_plugin.companion.service")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    calls = {"lag": 0}
+    slept: list[float] = []
+
+    class _LagHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if "titles=ALWAYS_LAG" in self.path:
+                self.send_response(200)
+                self.send_header("Retry-After", "2")
+                self.end_headers()
+                self.wfile.write(json.dumps({"error": {"code": "maxlag", "info": "lagged"}}).encode("utf-8"))
+                return
+            if "titles=RECOVER" in self.path:
+                calls["lag"] += 1
+                if calls["lag"] == 1:
+                    self.send_response(200)
+                    self.send_header("Retry-After", "3")
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"error": {"code": "maxlag", "info": "lagged"}}).encode("utf-8"))
+                    return
+                payload = {
+                    "query": {
+                        "pages": [
+                            {
+                                "title": "RECOVER",
+                                "revisions": [
+                                    {
+                                        "revid": 42,
+                                        "timestamp": "2026-12-01T00:00:00Z",
+                                        "slots": {"main": {"content": "== 概述 ==\n泰拉大陆的源石矿脉分布。"}},
+                                    }
+                                ],
+                            }
+                        ]
+                    }
+                }
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            return
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _LagHandler)
+    port = server.server_address[1]
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        with tempfile.TemporaryDirectory(prefix="neko-prts-lag-") as td:
+            root = Path(td)
+            clock_val = [100.0]
+
+            def _clock() -> float:
+                return clock_val[0]
+
+            def _sleep(sec: float) -> None:
+                slept.append(sec)
+                clock_val[0] += sec
+
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+            client = kb.PrtsClient(
+                root / "prts_cache",
+                api_url=f"http://127.0.0.1:{port}/api.php",
+                min_interval_s=1.5,
+                opener=opener,
+                sleep_fn=_sleep,
+                clock_fn=_clock,
+            )
+            page = client.fetch_page("RECOVER")
+            assert page is not None and page["oldid"] == "42"
+            assert any(s >= 3.0 for s in slept), f"maxlag 应按 Retry-After 退避：{slept!r}"
+
+            try:
+                client.fetch_page("ALWAYS_LAG")
+                raise AssertionError("连续 maxlag 未抛出 PRTSLagError")
+            except kb.PRTSLagError:
+                pass
+
+            # 显式传 titles（如世界观词条"泰拉"）时，handle_prts_sync 默认不按干员页剪裁
+            class _DummyRuntime:
+                state = types.SimpleNamespace(value="ready")
+                download_progress = None
+
+                def status_snapshot(self) -> dict[str, Any]:
+                    return {"state": "ready"}
+
+            svc = svc_mod.CompanionService(
+                runtime=_DummyRuntime(),
+                logic=logic_mod.CompanionLogic(),
+                push=lambda **_: {"submitted": True},
+                cache_dir=root / "cache",
+                data_dir=root / "data",
+                engine_root=root / "data" / "maa",
+            )
+            # 预先写入本地缓存页，绕开外网，验证显式 titles 保留 "== 概述 ==" 段落
+            cache_dir = root / "data" / "kb" / "prts_cache"
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            c2 = kb.PrtsClient(cache_dir)
+            c2._cache_file("泰拉").write_text(
+                json.dumps(
+                    {
+                        "title": "泰拉",
+                        "oldid": "101",
+                        "timestamp": "2026-12-01T00:00:00Z",
+                        "wikitext": "== 概述 ==\n泰拉是明日方舟故事发生的星球。",
+                        "fetched_at": 9_999_999_999.0,
+                    },
+                    ensure_ascii=False,
+                ),
+                encoding="utf-8",
+            )
+            out = await svc.handle_prts_sync(titles=["泰拉"])
+            assert out.ok is True and out.data["chunks_written"] >= 1
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@case("K14", "kb", "store")
+async def test_k14_invalid_elite_argument_and_like_escaping():
+    """K14 · 非法 elite/level 返回 invalid_argument；LIKE 通配符 %/_ 被正确转义不误命中。"""
+    _ensure_stub_pkg()
+    kb = _kb_mod()
+    svc_mod = importlib.import_module("arknights_plugin.companion.service")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    class _DummyRuntime:
+        state = types.SimpleNamespace(value="ready")
+        download_progress = None
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready"}
+
+    with tempfile.TemporaryDirectory(prefix="neko-kb-esc-") as td:
+        root = Path(td)
+        raw_dir = root / "data" / "kb" / "raw"
+        _write_raw_fixture(raw_dir, _sample_gamedata())
+        db_path = root / "data" / "kb" / "arknights_kb.sqlite"
+        kb.build_knowledge_db(raw_dir=raw_dir, db_path=db_path)
+
+        svc = svc_mod.CompanionService(
+            runtime=_DummyRuntime(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **_: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            engine_root=root / "data" / "maa",
+        )
+        bad = await svc.handle_get_operator(operator="char_002_amiya", elite="bad")
+        assert bad.ok is False and bad.data.get("error") == "invalid_argument"
+
+        ok_str = await svc.handle_get_operator(operator="char_002_amiya", elite="1", level="70")
+        assert ok_str.ok is True and ok_str.data["stats"]["attributes"]["atk"] == 502
+
+        store = kb.KnowledgeStore(db_path)
+        assert store.find_operator("%") == [], "百分号不应作为通配符匹配所有干员"
+        assert store.find_operator("阿_娅") == [], "下划线不应作为通配符匹配单字符"
+        assert store.material_stages("%") is None
+
+
+@case("K15", "kb", "entry")
+async def test_k15_entry_to_service_chain_kb_status_and_sync_busy():
+    """K15 · 入口（__init__.py）→ CompanionService 端到端链路：arknights_kb_status 与并发锁透传。"""
+    import importlib.util
+
+    import _fakesdk as fake_sdk
+
+    _ensure_stub_pkg()
+    sync_mod = importlib.import_module("arknights_plugin.companion.kb.sync")
+    svc_mod = importlib.import_module("arknights_plugin.companion.service")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    fake_sdk.install()
+    spec = importlib.util.spec_from_file_location(
+        "arknights_plugin._entry_k15",
+        PLUGIN_ROOT / "__init__.py",
+        submodule_search_locations=[str(PLUGIN_ROOT)],
+    )
+    assert spec is not None and spec.loader is not None
+    plugin_mod = importlib.util.module_from_spec(spec)
+    plugin_mod.__package__ = "arknights_plugin"
+    spec.loader.exec_module(plugin_mod)
+
+    class _DummyRuntime:
+        state = types.SimpleNamespace(value="ready")
+        download_progress = None
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready"}
+
+    with tempfile.TemporaryDirectory(prefix="neko-kb-entry-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=_DummyRuntime(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **_: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            engine_root=root / "data" / "maa",
+        )
+        plugin = object.__new__(plugin_mod.ArknightsNekoCompanion)
+        plugin._service = svc
+        plugin._config = {}
+        plugin._config_loaded = True
+        plugin._trace_enabled = False
+        plugin._trace_logger = None
+        plugin._trace_sink = None
+
+        st = await plugin.arknights_kb_status()
+        assert st.is_ok() and st.value["ready"] is False
+        assert "syncing" in st.value
+
+        assert sync_mod._SYNC_LOCK.acquire(blocking=False)
+        try:
+            busy = await plugin.arknights_kb_sync()
+            assert busy.is_err() and "同步" in str(busy.error)
+        finally:
+            sync_mod._SYNC_LOCK.release()
 
 
 if __name__ == "__main__":

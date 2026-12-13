@@ -80,17 +80,22 @@ from .copy import (
     render_error,
 )
 from .kb import (
+    _PRTS_SYNC_LOCK,
     GameDataSyncer,
     KnowledgeStore,
     MaaCopilotClient,
     PRTSBlockedError,
     PrtsClient,
+    PRTSLagError,
     PrtsSyncResult,
     extract_prts_chunks,
+    is_kb_syncing,
+    is_prts_syncing,
 )
 from .knowledge import looks_like_stage_code
 from .logic import AdviceBundle, CompanionLogic, PlayerContext
 from .sanitize import (
+    as_bool,
     sanitize_maa_text,
     trace_safe,
     trace_value_meta,
@@ -1534,30 +1539,68 @@ class CompanionService:
     # ------------------------------------------------------------------
     # 结构化知识库（第一层：GameData 精确查询与版本守卫同步）
     # ------------------------------------------------------------------
+    def _kb_use_env_proxy(self) -> bool:
+        return as_bool(self._config().get("use_env_proxy"), True)
+
     def _make_kb_syncer(self) -> GameDataSyncer:
         cfg = self._config()
-        use_env_proxy = cfg.get("use_env_proxy", True)
-        if isinstance(use_env_proxy, str):
-            use_env_proxy = use_env_proxy.strip().lower() not in ("false", "0", "no", "off")
-        else:
-            use_env_proxy = bool(use_env_proxy)
         return GameDataSyncer(
             self._kb_dir,
             mirror_prefixes=cfg.get("kb_mirror_urls"),
-            use_env_proxy=use_env_proxy,
+            use_env_proxy=self._kb_use_env_proxy(),
             battle_data_path=self._engine_root / "resource" / "battle_data.json",
         )
 
     def _kb_not_ready(self) -> KBOutcome:
+        syncing = is_kb_syncing()
         return KBOutcome(
             ok=False,
-            data={"ready": False, "error": "kb_not_ready"},
-            user_text="本地明日方舟知识库还没建好喵，先调用 arknights_kb_sync 拉取 GameData 并建库后再查。",
+            data={"ready": False, "syncing": syncing, "error": "kb_not_ready"},
+            user_text=(
+                "本地明日方舟知识库正在同步中喵，稍等一会儿再查。"
+                if syncing
+                else "本地明日方舟知识库还没建好喵，请让用户在插件中心点「同步明日方舟知识库」完成首次建库。"
+            ),
         )
+
+    @staticmethod
+    def _parse_optional_int(raw: Any, name: str) -> tuple[int | None, str | None]:
+        if raw is None or raw == "":
+            return (None, None)
+        if isinstance(raw, bool):
+            return (None, f"参数 {name} 需要整数，收到布尔值")
+        if isinstance(raw, int):
+            return (raw, None)
+        if isinstance(raw, str):
+            token = raw.strip()
+            if token.lstrip("-").isdigit():
+                return (int(token), None)
+        return (None, f"参数 {name}={raw!r} 不是合法整数")
+
+    async def handle_kb_status(self) -> KBOutcome:
+        """只读知识库状态（供 LLM 与面板查询是否就绪、版本、是否过期、是否在同步）。"""
+        status = await asyncio.to_thread(self._kb_store.version_status)
+        status["syncing"] = is_kb_syncing()
+        status["prts_syncing"] = is_prts_syncing()
+        if status["ready"]:
+            c = status.get("counts") or {}
+            text = (
+                f"本地知识库已就绪喵（版本：{status.get('data_version') or '未知'}，"
+                f"干员 {c.get('operators', 0)} / 关卡 {c.get('stages', 0)} / "
+                f"材料 {c.get('items', 0)} / 敌人 {c.get('enemies', 0)}）。"
+            )
+            if status.get("stale_notice"):
+                text += f" {status['stale_notice']}"
+        elif status["syncing"]:
+            text = "本地知识库正在首次同步中喵，请稍候。"
+        else:
+            text = "本地知识库尚未建库喵，请用户在插件中心点「同步明日方舟知识库」。"
+        return KBOutcome(ok=True, data=status, user_text=text)
 
     async def handle_find_operator(self, *, name: str) -> KBOutcome:
         """按中文名 / 外号 / 外文名 / char_id 查干员（阿米娅返回全部三个形态）。"""
-        if not self._kb_store.is_ready():
+        ready = await asyncio.to_thread(self._kb_store.is_ready)
+        if not ready:
             return self._kb_not_ready()
         query = sanitize_maa_text(str(name) if name is not None else "", limit=40)
         if not query:
@@ -1566,8 +1609,9 @@ class CompanionService:
                 data={"matches": [], "error": "empty_query"},
                 user_text="要查哪位干员喵？给我中文名、外号或干员 ID 都行。",
             )
-        matches = self._kb_store.find_operator(query)
-        status = self._kb_store.version_status()
+        matches, status = await asyncio.to_thread(
+            lambda: (self._kb_store.find_operator(query), self._kb_store.version_status())
+        )
         if not matches:
             return KBOutcome(
                 ok=True,
@@ -1597,11 +1641,13 @@ class CompanionService:
         self,
         *,
         operator: str,
-        elite: int | None = None,
-        level: int | None = None,
+        elite: int | str | None = None,
+        level: int | str | None = None,
+        detail: str = "brief",
     ) -> KBOutcome:
-        """查询干员完整数值、技能、模组、养成材料与 Markdown 卡片。"""
-        if not self._kb_store.is_ready():
+        """查询干员精确数值、技能、模组与养成材料；``detail='full'`` 附带完整技能表与 ``card_md``。"""
+        ready = await asyncio.to_thread(self._kb_store.is_ready)
+        if not ready:
             return self._kb_not_ready()
         query = sanitize_maa_text(str(operator) if operator is not None else "", limit=40)
         if not query:
@@ -1610,23 +1656,43 @@ class CompanionService:
                 data={"error": "empty_query"},
                 user_text="请告诉我具体要查哪位干员的名字或 char_id 喵。",
             )
-        elite_arg = elite if isinstance(elite, int) and not isinstance(elite, bool) else None
-        level_arg = level if isinstance(level, int) and not isinstance(level, bool) else None
-        detail = self._kb_store.get_operator(query, elite=elite_arg, level=level_arg)
-        if detail is None:
+        elite_arg, elite_err = self._parse_optional_int(elite, "elite")
+        if elite_err is not None:
+            return KBOutcome(
+                ok=False,
+                data={"error": "invalid_argument", "field": "elite"},
+                user_text=f"精英阶段参数不对喵：{elite_err}。",
+            )
+        level_arg, level_err = self._parse_optional_int(level, "level")
+        if level_err is not None:
+            return KBOutcome(
+                ok=False,
+                data={"error": "invalid_argument", "field": "level"},
+                user_text=f"等级参数不对喵：{level_err}。",
+            )
+        detail_mode = "full" if str(detail or "brief").strip().lower() == "full" else "brief"
+        detail_data = await asyncio.to_thread(
+            self._kb_store.get_operator,
+            query,
+            elite=elite_arg,
+            level=level_arg,
+            detail=detail_mode,
+        )
+        if detail_data is None:
             return KBOutcome(
                 ok=False,
                 data={"query": query, "error": "operator_not_found"},
                 user_text=f"知识库里没找到「{query}」的干员数据喵，可以先用 arknights_find_operator 模糊查一下。",
             )
-        text = f"查到 {detail['name']}（{detail['rarity']}★ {detail['profession_cn']}）的精确资料啦喵。"
-        if detail.get("stale_notice"):
-            text += f" {detail['stale_notice']}"
-        return KBOutcome(ok=True, data=detail, user_text=text)
+        text = f"查到 {detail_data['name']}（{detail_data['rarity']}★ {detail_data['profession_cn']}）的精确资料啦喵。"
+        if detail_data.get("stale_notice"):
+            text += f" {detail_data['stale_notice']}"
+        return KBOutcome(ok=True, data=detail_data, user_text=text)
 
     async def handle_stage_enemies(self, *, stage: str, fetch_level: bool = True) -> KBOutcome:
         """查询关卡信息与敌人列表（含图鉴描述与战斗数值；必要时按需单拉单关 JSON）。"""
-        if not self._kb_store.is_ready():
+        ready = await asyncio.to_thread(self._kb_store.is_ready)
+        if not ready:
             return self._kb_not_ready()
         query = sanitize_maa_text(str(stage) if stage is not None else "", limit=40)
         if not query:
@@ -1654,7 +1720,8 @@ class CompanionService:
 
     async def handle_material_stages(self, *, material: str) -> KBOutcome:
         """查询养成材料的掉落关卡与理智消耗（不编造掉率统计）。"""
-        if not self._kb_store.is_ready():
+        ready = await asyncio.to_thread(self._kb_store.is_ready)
+        if not ready:
             return self._kb_not_ready()
         query = sanitize_maa_text(str(material) if material is not None else "", limit=40)
         if not query:
@@ -1663,7 +1730,7 @@ class CompanionService:
                 data={"error": "empty_query"},
                 user_text="请告诉我材料名称或材料 ID（如 固源岩、30012）喵。",
             )
-        result = self._kb_store.material_stages(query)
+        result = await asyncio.to_thread(self._kb_store.material_stages, query)
         if result is None:
             return KBOutcome(
                 ok=False,
@@ -1676,7 +1743,7 @@ class CompanionService:
         return KBOutcome(ok=True, data=result, user_text=text)
 
     async def handle_kb_sync(self, *, force: bool = False) -> KBOutcome:
-        """执行版本守卫检查并按需同步 GameData、重建本地 SQLite 与干员卡片。"""
+        """执行版本守卫检查并按需同步 GameData、重建本地 SQLite（带互斥锁与总超时）。"""
         syncer = self._make_kb_syncer()
         try:
             res = await asyncio.to_thread(syncer.sync, force=bool(force))
@@ -1689,6 +1756,18 @@ class CompanionService:
             )
         payload = res.to_dict()
         if not res.ok:
+            if res.error == "sync_in_progress":
+                return KBOutcome(
+                    ok=False,
+                    data=payload,
+                    user_text="知识库正在同步中喵，等一会儿再看。",
+                )
+            if res.error == "db_busy":
+                return KBOutcome(
+                    ok=False,
+                    data=payload,
+                    user_text="知识库文件正被查询占用喵，稍后再点一次同步。",
+                )
             return KBOutcome(
                 ok=False,
                 data=payload,
@@ -1699,6 +1778,7 @@ class CompanionService:
                 f"知识库同步完成啦喵（源：{res.source}，版本：{res.data_version or '未知'}，"
                 f"干员 {res.counts.get('operators', 0)} / 关卡 {res.counts.get('stages', 0)} / "
                 f"材料 {res.counts.get('items', 0)} / 敌人 {res.counts.get('enemies', 0)}）。"
+                "（若引擎晚于知识库安装，需要勾选强制同步一次以叠加多语言别名）"
             )
         else:
             text = f"本地知识库已经是最新版本了喵（{res.data_version or '已就绪'}）。"
@@ -1709,13 +1789,6 @@ class CompanionService:
     # ------------------------------------------------------------------
     # 第二层知识库：PRTS 设定/档案 RAG 与 MAA 社区作业参考
     # ------------------------------------------------------------------
-    def _kb_use_env_proxy(self) -> bool:
-        cfg = self._config()
-        val = cfg.get("use_env_proxy", True)
-        if isinstance(val, str):
-            return val.strip().lower() not in ("false", "0", "no", "off")
-        return bool(val)
-
     def _make_prts_client(self) -> PrtsClient:
         return PrtsClient(
             self._kb_dir / "prts_cache",
@@ -1734,11 +1807,11 @@ class CompanionService:
         if not safe_query:
             return KBOutcome(
                 ok=False,
-                data={"results": [], "error": "empty_query"},
+                data={"results": [], "untrusted_content": True, "error": "empty_query"},
                 user_text="要查什么设定、干员档案或黑话喵？给我关键词就行。",
             )
         capped = limit if isinstance(limit, int) and not isinstance(limit, bool) else 5
-        res = self._kb_store.search_lore(safe_query, limit=capped)
+        res = await asyncio.to_thread(self._kb_store.search_lore, safe_query, limit=capped)
         items = res["results"]
         if not items:
             return KBOutcome(
@@ -1746,7 +1819,7 @@ class CompanionService:
                 data=res,
                 user_text=(
                     f"本地设定库里还没找到和「{safe_query}」相关的条目喵；"
-                    "可以先调用 arknights_prts_sync 礼貌缓存 PRTS 设定文本后再查。"
+                    "可以让用户在插件中心点「同步 PRTS 设定缓存」后再查。"
                 ),
             )
         titles = "、".join(dict.fromkeys(f"《{item['title']}》" for item in items[:3]))
@@ -1762,25 +1835,43 @@ class CompanionService:
         titles: Sequence[str] | str | None = None,
         category: str = "Category:干员",
         limit: int = 10,
+        offset: int = 0,
+        mode: str | None = None,
+        force: bool = False,
     ) -> KBOutcome:
-        """礼貌串行同步 PRTS 档案/语音/设定分块到本地 SQLite（≥1.5s 限速、maxlag=5、403 即停）。"""
+        """礼貌串行同步 PRTS 档案/语音/设定分块到独立 SQLite（带互斥锁、≥1.5s 限速、maxlag 退避、403 即停）。"""
+        if not _PRTS_SYNC_LOCK.acquire(blocking=False):
+            return KBOutcome(
+                ok=False,
+                data={"ok": False, "error": "sync_in_progress"},
+                user_text="PRTS 设定正在同步中喵，等一会儿再看。",
+            )
+
         client = self._make_prts_client()
         capped = max(1, min(int(limit) if isinstance(limit, int) and not isinstance(limit, bool) else 10, 100))
+        safe_offset = max(0, int(offset)) if isinstance(offset, int) and not isinstance(offset, bool) else 0
         explicit_titles = normalize_operator_names(titles) if titles else ()
-        operator_page = category == "Category:干员"
+        if mode in ("operator", "lore"):
+            operator_page = mode == "operator"
+        else:
+            operator_page = (not explicit_titles) and category == "Category:干员"
 
         def _run_sync() -> PrtsSyncResult:
             pages_fetched = 0
             pages_cached = 0
             chunks_written = 0
-            blocked = False
             target_titles = list(explicit_titles)
             try:
                 if not target_titles:
-                    target_titles = client.list_category_members(category, limit=capped)
+                    target_titles = client.list_category_members(
+                        category,
+                        limit=capped,
+                        offset=safe_offset,
+                        resume_cursor=(safe_offset == 0),
+                    )
                 for title in target_titles[:capped]:
-                    had_cache = client.read_cached_page(title) is not None
-                    page = client.fetch_page(title, use_cache=True)
+                    had_cache = (not force) and client.read_cached_page(title) is not None
+                    page = client.fetch_page(title, use_cache=True, force=bool(force))
                     if page is None:
                         continue
                     if had_cache:
@@ -1796,7 +1887,6 @@ class CompanionService:
                     )
                     chunks_written += self._kb_store.upsert_rag_chunks(chunks)
             except PRTSBlockedError as exc:
-                blocked = True
                 logger.warning("PRTS sync stopped due to anti-bot / 403: %s", exc)
                 return PrtsSyncResult(
                     ok=chunks_written > 0 or pages_cached > 0,
@@ -1806,9 +1896,28 @@ class CompanionService:
                     chunks_written=chunks_written,
                     note="PRTS 返回 403 或反机器人验证，已立即停止抓取并保留本地缓存。",
                 )
+            except PRTSLagError as exc:
+                logger.warning("PRTS sync stopped due to maxlag: %s", exc)
+                return PrtsSyncResult(
+                    ok=chunks_written > 0,
+                    blocked=False,
+                    pages_fetched=pages_fetched,
+                    pages_cached=pages_cached,
+                    chunks_written=chunks_written,
+                    note="PRTS 服务端持续 maxlag 繁忙，本轮已干净结束，稍后再试。",
+                )
+            if chunks_written == 0:
+                return PrtsSyncResult(
+                    ok=False,
+                    blocked=False,
+                    pages_fetched=pages_fetched,
+                    pages_cached=pages_cached,
+                    chunks_written=0,
+                    note="已处理页面但未抽取出任何有效设定片段（请检查页面标题或 mode 参数）。",
+                )
             return PrtsSyncResult(
                 ok=True,
-                blocked=blocked,
+                blocked=False,
                 pages_fetched=pages_fetched,
                 pages_cached=pages_cached,
                 chunks_written=chunks_written,
@@ -1824,6 +1933,8 @@ class CompanionService:
                 data={"ok": False, "error": type(exc).__name__},
                 user_text="同步 PRTS 设定时出了点意外喵，已保留既有本地缓存，稍后再试。",
             )
+        finally:
+            _PRTS_SYNC_LOCK.release()
         text = (
             f"PRTS 同步结束喵：新拉 {res.pages_fetched} 页、命中缓存 {res.pages_cached} 页、"
             f"入库 {res.chunks_written} 条片段。"
@@ -1838,10 +1949,10 @@ class CompanionService:
         if not query:
             return KBOutcome(
                 ok=False,
-                data={"error": "empty_query"},
+                data={"error": "empty_query", "untrusted_content": True},
                 user_text="要查哪一关的社区作业喵？给我关卡代号（如 1-7）或关卡 ID（如 main_01-07）。",
             )
-        resolved = self._kb_store.resolve_stage_id(query)
+        resolved = await asyncio.to_thread(self._kb_store.resolve_stage_id, query)
         if resolved is not None:
             stage_id, stage_code = resolved
         elif "_" in query:
@@ -1849,10 +1960,10 @@ class CompanionService:
         else:
             return KBOutcome(
                 ok=False,
-                data={"query": query, "error": "stage_id_unresolved"},
+                data={"query": query, "error": "stage_id_unresolved", "untrusted_content": True},
                 user_text=(
                     f"还没法把「{query}」解析成 MAA 作业站要求的关卡 ID（如 main_01-07）喵；"
-                    "请先调用 arknights_kb_sync 建库，或直接传关卡 ID。"
+                    "请让用户在插件中心先点「同步明日方舟知识库」，或直接提供关卡 ID。"
                 ),
             )
 
@@ -1864,7 +1975,12 @@ class CompanionService:
             logger.warning("MAA copilot query failed for %s: %s", stage_id, type(exc).__name__)
             return KBOutcome(
                 ok=False,
-                data={"stage_id": stage_id, "stage_code": stage_code, "error": type(exc).__name__},
+                data={
+                    "stage_id": stage_id,
+                    "stage_code": stage_code,
+                    "untrusted_content": True,
+                    "error": type(exc).__name__,
+                },
                 user_text="查询 MAA 作业站失败了喵，稍后再试一次看看。",
             )
         res["stage_code"] = stage_code

@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -24,6 +25,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from ._http import build_kb_opener, fetch_limited
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -31,10 +34,12 @@ __all__ = [
     "PRTS_LICENSE_NOTICE",
     "PRTS_SPECIAL_LICENSE_SECTIONS",
     "PRTSBlockedError",
+    "PRTSLagError",
     "PrtsChunk",
     "PrtsSyncResult",
     "extract_prts_chunks",
     "PrtsClient",
+    "is_prts_syncing",
 ]
 
 PRTS_API_URL: Final[str] = "https://prts.wiki/api.php"
@@ -42,6 +47,18 @@ PRTS_PAGE_BASE: Final[str] = "https://prts.wiki/w/"
 PRTS_USER_AGENT: Final[str] = "YuiKB/0.1 (Arknights fan project; non-commercial; polite-bot)"
 PRTS_MIN_INTERVAL_S: Final[float] = 1.5
 PRTS_MAXLAG: Final[int] = 5
+PRTS_MAX_BYTES: Final[int] = 4 * 1024 * 1024
+PRTS_DEFAULT_CACHE_TTL_S: Final[float] = 7 * 86400.0
+_PRTS_ALLOWED_HOSTS: Final[frozenset[str]] = frozenset({"prts.wiki"})
+_PRTS_SYNC_LOCK = threading.Lock()
+
+
+def is_prts_syncing() -> bool:
+    return _PRTS_SYNC_LOCK.locked()
+
+
+class PRTSLagError(RuntimeError):
+    """PRTS 连续返回 maxlag 退避仍未恢复，本轮干净结束。"""
 PRTS_LICENSE_NOTICE: Final[str] = (
     "PRTS Wiki 文本采用 CC BY-NC-SA 4.0 协议（非商业、署名、同协议共享）；"
     "游戏原文与设定版权归上海鹰角网络科技有限公司。"
@@ -266,11 +283,7 @@ class PrtsClient:
         self._opener = (
             opener
             if opener is not None
-            else (
-                urllib.request.build_opener()
-                if use_env_proxy
-                else urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            )
+            else build_kb_opener(allowed_hosts=_PRTS_ALLOWED_HOSTS, use_env_proxy=use_env_proxy)
         )
         self._sleep = sleep_fn
         self._clock = clock_fn
@@ -280,15 +293,55 @@ class PrtsClient:
         key = hashlib.sha1(title.encode("utf-8")).hexdigest()[:20]
         return self._cache_dir / f"page_{key}.json"
 
-    def read_cached_page(self, title: str) -> dict[str, Any] | None:
+    def read_cached_page(
+        self,
+        title: str,
+        *,
+        max_age_s: float = PRTS_DEFAULT_CACHE_TTL_S,
+    ) -> dict[str, Any] | None:
         path = self._cache_file(title)
         if not path.is_file():
             return None
         try:
+            if max_age_s > 0 and (time.time() - path.stat().st_mtime) > max_age_s:
+                return None
             data = json.loads(path.read_text(encoding="utf-8"))
             return data if isinstance(data, dict) else None
         except Exception:
             return None
+
+    def _cursor_file(self) -> Path:
+        return self._cache_dir / "cursor.json"
+
+    def _load_cursor(self, category: str) -> str | None:
+        path = self._cursor_file()
+        if not path.is_file():
+            return None
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            val = data.get(category) if isinstance(data, Mapping) else None
+            return val if isinstance(val, str) and val else None
+        except Exception:
+            return None
+
+    def _save_cursor(self, category: str, token: str | None) -> None:
+        self._cache_dir.mkdir(parents=True, exist_ok=True)
+        path = self._cursor_file()
+        data: dict[str, str] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = {str(k): str(v) for k, v in loaded.items() if isinstance(v, str)}
+            except Exception:
+                data = {}
+        if token:
+            data[category] = token
+        else:
+            data.pop(category, None)
+        part = path.with_name(f"{path.name}.part")
+        part.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(part, path)
 
     def _write_cache(self, title: str, payload: Mapping[str, Any]) -> None:
         self._cache_dir.mkdir(parents=True, exist_ok=True)
@@ -310,44 +363,74 @@ class PrtsClient:
         query_params.setdefault("maxlag", str(PRTS_MAXLAG))
         qs = urllib.parse.urlencode(query_params)
         url = f"{self._api_url}?{qs}"
-        parsed = urllib.parse.urlparse(url)
-        if self._custom_opener is None and parsed.scheme.lower() != "https":
-            raise ValueError(f"拒绝非 HTTPS 请求: {parsed.scheme}")
 
-        self._throttle()
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": PRTS_USER_AGENT,
-                "Accept-Encoding": "identity",
-            },
-        )
-        try:
-            with self._opener.open(req, timeout=self._timeout) as resp:
-                final_url = str(getattr(resp, "url", "") or "")
+        for attempt in range(4):
+            self._throttle()
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": PRTS_USER_AGENT,
+                    "Accept-Encoding": "identity",
+                },
+            )
+            try:
+                raw_bytes, headers, final_url = fetch_limited(
+                    self._opener,
+                    req,
+                    max_bytes=PRTS_MAX_BYTES,
+                    timeout=self._timeout,
+                    allowed_hosts=_PRTS_ALLOWED_HOSTS,
+                    enforce_https=(self._custom_opener is None),
+                )
                 if "sisyphus.prts.wiki" in final_url.lower():
                     raise PRTSBlockedError("触发 sisyphus 反机器人验证页，立即停止抓取")
-                body = resp.read().decode("utf-8", errors="replace")
-        except urllib.error.HTTPError as exc:
-            if exc.code == 403:
-                raise PRTSBlockedError("PRTS 返回 HTTP 403，立即停止抓取并降级到本地缓存") from exc
-            raise
-        data = json.loads(body)
-        if not isinstance(data, dict):
-            raise RuntimeError("PRTS API 返回非对象 JSON")
-        return data
+                body = raw_bytes.decode("utf-8", errors="replace")
+            except urllib.error.HTTPError as exc:
+                if exc.code == 403:
+                    raise PRTSBlockedError("PRTS 返回 HTTP 403，立即停止抓取并降级到本地缓存") from exc
+                raise
+            data = json.loads(body)
+            if not isinstance(data, dict):
+                raise RuntimeError("PRTS API 返回非对象 JSON")
 
-    def list_category_members(self, category: str, *, limit: int = 50) -> list[str]:
-        """按分类枚举页面标题（如 ``Category:干员``），自动处理 ``continue.cmcontinue``。"""
+            err_obj = data.get("error")
+            if isinstance(err_obj, Mapping):
+                code = str(err_obj.get("code") or "unknown")
+                if code == "maxlag":
+                    if attempt >= 3:
+                        raise PRTSLagError("PRTS 连续返回 maxlag，已达到退避上限")
+                    retry_after_raw = headers.get("Retry-After") or headers.get("retry-after") or "5"
+                    try:
+                        wait_s = min(30.0, max(1.0, float(retry_after_raw)))
+                    except ValueError:
+                        wait_s = 5.0
+                    self._sleep(wait_s)
+                    continue
+                raise RuntimeError(f"PRTS API error: {code}")
+            return data
+        raise PRTSLagError("PRTS maxlag 退避超限")
+
+    def list_category_members(
+        self,
+        category: str,
+        *,
+        limit: int = 50,
+        offset: int = 0,
+        resume_cursor: bool = False,
+    ) -> list[str]:
+        """按分类枚举页面标题（``cmtype=page``），支持 ``offset`` 与 ``cursor.json`` 断点续传。"""
         titles: list[str] = []
-        cmcontinue: str | None = None
+        cmcontinue: str | None = self._load_cursor(category) if resume_cursor else None
+        skipped = 0
+        target_offset = max(0, int(offset))
         remaining = max(1, int(limit))
         while remaining > 0:
-            batch = min(500, remaining)
+            batch = min(500, remaining + max(0, target_offset - skipped))
             params: dict[str, Any] = {
                 "action": "query",
                 "list": "categorymembers",
                 "cmtitle": category,
+                "cmtype": "page",
                 "cmlimit": str(batch),
             }
             if cmcontinue:
@@ -358,6 +441,9 @@ class PrtsClient:
                 break
             for item in members:
                 if isinstance(item, Mapping) and isinstance(item.get("title"), str):
+                    if skipped < target_offset:
+                        skipped += 1
+                        continue
                     titles.append(item["title"])
                     remaining -= 1
                     if remaining <= 0:
@@ -366,13 +452,23 @@ class PrtsClient:
             if isinstance(cont, Mapping) and isinstance(cont.get("cmcontinue"), str):
                 cmcontinue = cont["cmcontinue"]
             else:
+                cmcontinue = None
                 break
+        if resume_cursor:
+            self._save_cursor(category, cmcontinue)
         return titles
 
-    def fetch_page(self, title: str, *, use_cache: bool = True) -> dict[str, Any] | None:
-        """拉取单页 wikitext + oldid + timestamp（优先读本地缓存，收到 403 抛出 PRTSBlockedError）。"""
-        if use_cache:
-            cached = self.read_cached_page(title)
+    def fetch_page(
+        self,
+        title: str,
+        *,
+        use_cache: bool = True,
+        max_age_s: float = PRTS_DEFAULT_CACHE_TTL_S,
+        force: bool = False,
+    ) -> dict[str, Any] | None:
+        """拉取单页 wikitext + oldid + timestamp（带缓存 TTL，收到 403 抛出 PRTSBlockedError）。"""
+        if use_cache and not force:
+            cached = self.read_cached_page(title, max_age_s=max_age_s)
             if cached is not None:
                 return cached
         data = self._api_get({

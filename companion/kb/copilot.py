@@ -21,6 +21,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
 
+from ..sanitize import sanitize_external_text
+from ._http import build_kb_opener, fetch_limited
+
 logger = logging.getLogger(__name__)
 
 __all__ = [
@@ -33,6 +36,9 @@ __all__ = [
 COPILOT_API_BASE: Final[str] = "https://prts.maa.plus"
 COPILOT_USER_AGENT: Final[str] = "YuiKB/0.1 (Arknights companion plugin; low-freq on-demand)"
 COPILOT_CACHE_TTL_S: Final[float] = 24 * 3600.0
+COPILOT_MAX_BYTES: Final[int] = 4 * 1024 * 1024
+_COPILOT_ALLOWED_HOSTS: Final[frozenset[str]] = frozenset({"prts.maa.plus"})
+_SAFE_REQ_INT_KEYS: Final[tuple[str, ...]] = ("elite", "level", "skill_level", "module", "potential")
 COPILOT_DISCLAIMER: Final[str] = (
     "以下方案来自 MAA 作业站社区玩家上传的自动作战作业（按热度排序），"
     "仅作打法思路参考，不代表最优配队。"
@@ -80,13 +86,25 @@ def _parse_copilot_content(raw_content: Any) -> dict[str, Any]:
     return {}
 
 
+def _sanitize_requirements(raw: Any) -> dict[str, int]:
+    if not isinstance(raw, Mapping):
+        return {}
+    out: dict[str, int] = {}
+    for key in _SAFE_REQ_INT_KEYS:
+        val = raw.get(key)
+        if isinstance(val, int) and not isinstance(val, bool):
+            out[key] = val
+    return out
+
+
 def _extract_summary(item: Mapping[str, Any], detail_data: Mapping[str, Any] | None = None) -> CopilotSummary:
-    cid = str(item.get("id") or (detail_data.get("id") if detail_data else "") or "")
-    uploader = str(
+    cid = sanitize_external_text(item.get("id") or (detail_data.get("id") if detail_data else "") or "", limit=32)
+    uploader = sanitize_external_text(
         (detail_data.get("uploader") if detail_data else None)
         or item.get("uploader")
-        or "匿名作者"
-    )
+        or "匿名作者",
+        limit=40,
+    ) or "匿名作者"
     views_raw = (detail_data.get("views") if detail_data else None) or item.get("views")
     views = int(views_raw) if isinstance(views_raw, int) and not isinstance(views_raw, bool) else None
 
@@ -94,19 +112,26 @@ def _extract_summary(item: Mapping[str, Any], detail_data: Mapping[str, Any] | N
         (detail_data.get("content") if detail_data else None) or item.get("content")
     )
     doc = content.get("doc") if isinstance(content.get("doc"), Mapping) else {}
-    title = str(doc.get("title") or item.get("title") or f"作业 #{cid}").strip()
-    details = str(doc.get("details") or "").strip()
-    stage_name = str(content.get("stage_name") or item.get("stage_name") or "").strip()
+    title = sanitize_external_text(doc.get("title") or item.get("title") or f"作业 #{cid}", limit=100)
+    details = sanitize_external_text(doc.get("details") or "", limit=500)
+    stage_name = sanitize_external_text(content.get("stage_name") or item.get("stage_name") or "", limit=64)
 
     opers: list[dict[str, Any]] = []
     for op in content.get("opers") or ():
         if not isinstance(op, Mapping) or not op.get("name"):
             continue
+        op_name = sanitize_external_text(op.get("name"), limit=32)
+        if not op_name:
+            continue
         opers.append({
-            "name": str(op.get("name")),
-            "skill": op.get("skill"),
-            "skill_usage": op.get("skill_usage"),
-            "requirements": op.get("requirements") if isinstance(op.get("requirements"), Mapping) else {},
+            "name": op_name,
+            "skill": op.get("skill") if isinstance(op.get("skill"), int) and not isinstance(op.get("skill"), bool) else None,
+            "skill_usage": (
+                op.get("skill_usage")
+                if isinstance(op.get("skill_usage"), int) and not isinstance(op.get("skill_usage"), bool)
+                else None
+            ),
+            "requirements": _sanitize_requirements(op.get("requirements")),
         })
 
     groups: list[dict[str, Any]] = []
@@ -114,20 +139,20 @@ def _extract_summary(item: Mapping[str, Any], detail_data: Mapping[str, Any] | N
         if not isinstance(grp, Mapping):
             continue
         members = [
-            str(m.get("name"))
+            sanitize_external_text(m.get("name"), limit=32)
             for m in (grp.get("opers") or ())
             if isinstance(m, Mapping) and m.get("name")
         ]
         groups.append({
-            "name": str(grp.get("name") or ""),
-            "opers": members,
+            "name": sanitize_external_text(grp.get("name") or "", limit=40),
+            "opers": [m for m in members if m],
         })
 
     return CopilotSummary(
         copilot_id=cid,
         stage_name=stage_name,
         title=title,
-        details=details[:600],
+        details=details,
         uploader=uploader,
         views=views,
         opers=tuple(opers),
@@ -157,11 +182,7 @@ class MaaCopilotClient:
         self._opener = (
             opener
             if opener is not None
-            else (
-                urllib.request.build_opener()
-                if use_env_proxy
-                else urllib.request.build_opener(urllib.request.ProxyHandler({}))
-            )
+            else build_kb_opener(allowed_hosts=_COPILOT_ALLOWED_HOSTS, use_env_proxy=use_env_proxy)
         )
 
     def _cache_file(self, stage_id: str, limit: int) -> Path:
@@ -192,9 +213,6 @@ class MaaCopilotClient:
 
     def _get_json(self, path_and_query: str) -> dict[str, Any]:
         url = f"{self._api_base}{path_and_query}"
-        parsed = urllib.parse.urlparse(url)
-        if self._custom_opener is None and parsed.scheme.lower() != "https":
-            raise ValueError(f"拒绝非 HTTPS 请求: {parsed.scheme}")
         req = urllib.request.Request(
             url,
             headers={
@@ -202,9 +220,15 @@ class MaaCopilotClient:
                 "Accept-Encoding": "identity",
             },
         )
-        with self._opener.open(req, timeout=self._timeout) as resp:
-            raw = resp.read().decode("utf-8", errors="replace")
-        data = json.loads(raw)
+        raw_bytes, _headers, _final = fetch_limited(
+            self._opener,
+            req,
+            max_bytes=COPILOT_MAX_BYTES,
+            timeout=self._timeout,
+            allowed_hosts=_COPILOT_ALLOWED_HOSTS,
+            enforce_https=(self._custom_opener is None),
+        )
+        data = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         if not isinstance(data, dict):
             raise RuntimeError("MAA 作业站返回非对象 JSON")
         return data
@@ -225,6 +249,7 @@ class MaaCopilotClient:
                     "stage_id": stage_id,
                     "cached": True,
                     "copilots": cached,
+                    "untrusted_content": True,
                     "disclaimer": COPILOT_DISCLAIMER,
                 }
 
@@ -261,5 +286,6 @@ class MaaCopilotClient:
             "total": int(total) if isinstance(total, int) and not isinstance(total, bool) else len(summaries),
             "cached": False,
             "copilots": summaries,
+            "untrusted_content": True,
             "disclaimer": COPILOT_DISCLAIMER,
         }
