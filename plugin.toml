@@ -10,7 +10,7 @@
 [plugin]
 id = "arknights_plugin"
 name = "明日方舟陪玩插件"
-version = "0.2.0"
+version = "0.2.6"
 type = "plugin"
 description = "内置 MAA (MaaAssistantArknights) 引擎的明日方舟陪玩插件：截图、引擎状态、关卡分析、肉鸽建议。**只读陪玩，不代打**——不执行战斗、不调基建/招募/商店等写任务，不修改客户端。首次启动会从 MAA 官方 Release 下载引擎（约 295 MB），下载在后台进行，不阻塞启动。"
 short_description = "内置 MAA 引擎的明日方舟陪玩插件（只读、不代打）"

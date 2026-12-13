@@ -21,7 +21,7 @@
 |---|---|
 | plugin_id | `arknights_plugin` |
 | 名称 | 明日方舟陪玩插件 |
-| version | `0.2.0` |
+| version | `0.2.6` |
 | SDK recommended | `>=0.1.0,<0.2.0` |
 | SDK supported | `>=0.1.0,<0.3.0` |
 | 入口 | `plugin.plugins.arknights_plugin:ArknightsNekoCompanion` |
