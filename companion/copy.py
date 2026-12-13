@@ -237,6 +237,60 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
         text="引擎现在是「{state}」阶段，这一步做不了喵",
         hint="等它自己走完；或者点 arknights_engine_repair 推它一把。",
     ),
+    # --- Win32 PC 端附着 ---
+    ErrorCode.WIN32_UNSUPPORTED: ErrorCopy(
+        text="PC 端窗口附着目前只在 Windows + 新版 MAA 引擎上可用喵",
+        hint="请确认运行在 Windows 上，并点 arknights_engine_repair 更新到含 Win32 接口的引擎；否则切回 adb 模式。",
+        priority=5,
+    ),
+    ErrorCode.WIN32_CONTROL_UNIT_MISSING: ErrorCopy(
+        text="引擎目录里少了 Win32 控制组件（{dll_name}），没法附着 PC 窗口喵",
+        hint="请点 arknights_engine_repair 重新拉取完整官方包，或确认完整解压进引擎目录。",
+        priority=5,
+    ),
+    ErrorCode.WIN32_WINDOW_NOT_FOUND: ErrorCopy(
+        text="没找到标题为「{title}」的明日方舟 PC 窗口喵",
+        hint="先打开明日方舟 PC 客户端（国服官服），确认窗口标题与 win32_window_title 一致，再点 arknights_reconnect。",
+        ai_behavior="respond",
+        priority=3,
+    ),
+    ErrorCode.WIN32_WINDOW_MINIMIZED: ErrorCopy(
+        text="明日方舟 PC 窗口「{title}」现在被最小化了喵，最小化时截不到画面",
+        hint="把游戏窗口从任务栏还原到桌面（不需要置顶，别最小化就行），再试一次。",
+        ai_behavior="respond",
+        priority=3,
+    ),
+    ErrorCode.WIN32_WINDOW_GONE: ErrorCopy(
+        text="之前连着的 PC 窗口「{title}」不见了喵（可能关掉了或重启过）",
+        hint="重新打开明日方舟 PC 客户端后，点一次 arknights_reconnect 重新附着。",
+        visibility=("chat", "hud"),
+        ai_behavior="respond",
+        priority=5,
+    ),
+    ErrorCode.WIN32_ELEVATION_MISMATCH: ErrorCopy(
+        text="明日方舟 PC 窗口「{title}」是管理员权限跑的，我这边权限不够摸不到它喵",
+        hint="以普通权限启动游戏，或者用管理员权限启动 N.E.K.O，让两边权限一致后再点 arknights_reconnect。",
+        ai_behavior="respond",
+        priority=4,
+    ),
+    ErrorCode.WIN32_ATTACH_FAILED: ErrorCopy(
+        text="附着到 PC 窗口「{title}」失败了喵",
+        hint="先确认窗口没最小化、画面已进游戏，也可以在配置里换一个 win32_screencap_method（如 framepool / printwindow）再点 arknights_reconnect。",
+        ai_behavior="respond",
+        priority=4,
+    ),
+    ErrorCode.WIN32_ATTACH_TIMEOUT: ErrorCopy(
+        text="附着 PC 窗口「{title}」等了 {timeout_s} 秒没反应喵",
+        hint="确认游戏窗口没有卡死或被安全软件拦住，也可以换个 win32_screencap_method 再点 arknights_reconnect。",
+        ai_behavior="respond",
+        priority=4,
+    ),
+    ErrorCode.WIN32_MODE_REQUIRES_RELOAD: ErrorCopy(
+        text="连接模式从 {current_mode} 切到了 {requested_mode}，需要重载插件重新加载对应资源喵",
+        hint="在 N.E.K.O 插件中心重载一次明日方舟陪玩插件即可生效。",
+        ai_behavior="respond",
+        priority=4,
+    ),
 }
 
 STATE_TEXT: Final[Mapping[str, str]] = {
@@ -277,7 +331,7 @@ _KIND_DOMAINS: Final[Mapping[ErrorCode, Any]] = {
 }
 
 _CLIENT_SCOPE_NOTE: Final[str] = (
-    "顺便说清楚喵：我只支持国服官服（鹰角官方客户端、中国大陆区服），"
+    "顺便说清楚喵：我只支持国服官服（鹰角官方客户端、中国大陆区服；PC 端目前只确认国服官服，其它渠道未验证），"
     "外服和渠道服的客户端资源跟官服不是同一套 —— 资源这一关过不去，换成官服客户端就行。"
 )
 
@@ -380,6 +434,10 @@ def render_error(
         timeout_s=str(getattr(exc, "timeout_s", "") or "…"),
         load_timeout=f"{timeout_value:g}",
         state=STATE_LABEL.get(str(getattr(exc, "state", "") or ""), "未知"),
+        dll_name=sanitize_maa_text(str(getattr(exc, "dll_name", "") or "MaaWin32ControlUnit.dll"), limit=64),
+        title=sanitize_maa_text(str(getattr(exc, "title", "") or "明日方舟"), limit=64),
+        current_mode=sanitize_maa_text(str(getattr(exc, "current_mode", "") or "adb"), limit=16),
+        requested_mode=sanitize_maa_text(str(getattr(exc, "requested_mode", "") or "win32"), limit=16),
     )
 
     parts: list[MessagePart] = []

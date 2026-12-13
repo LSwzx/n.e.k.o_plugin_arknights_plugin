@@ -15,6 +15,21 @@
         "en": "Configure emulator ADB connection, download proxy, inline image limit, and diagnostic logging (read-only companion)."
       },
       "properties": {
+        "connect_mode": {
+          "type": "string",
+          "enum": ["adb", "win32"],
+          "title": "连接模式",
+          "description": "选择连接模拟器/手机（adb）或 Windows 明日方舟 PC 客户端（win32，实验性，仅确认国服官服）。切换后需重载插件。",
+          "x-title-i18n": {
+            "zh-CN": "连接模式",
+            "en": "Connection Mode"
+          },
+          "x-description-i18n": {
+            "zh-CN": "选择连接模拟器/手机（adb）或 Windows 明日方舟 PC 客户端（win32，实验性，仅确认国服官服）。切换后需重载插件。",
+            "en": "Connect to an emulator/device via ADB (adb) or attach to the Windows PC client (win32, experimental, CN official). Reload plugin after switching."
+          },
+          "default": "adb"
+        },
         "adb_address": {
           "type": "string",
           "title": "ADB 地址",
@@ -74,6 +89,81 @@
           },
           "default": "",
           "maxLength": 1024
+        },
+        "win32_window_title": {
+          "type": "string",
+          "title": "PC 端窗口标题",
+          "description": "Win32 模式下精确匹配的游戏窗口标题（国服官方 PC 端默认为「明日方舟」）。",
+          "x-title-i18n": {
+            "zh-CN": "PC 端窗口标题",
+            "en": "PC Window Title"
+          },
+          "x-description-i18n": {
+            "zh-CN": "Win32 模式下精确匹配的游戏窗口标题（国服官方 PC 端默认为「明日方舟」）。",
+            "en": "Exact window title to match in Win32 mode (default is 明日方舟 for CN official PC client)."
+          },
+          "default": "明日方舟",
+          "maxLength": 128
+        },
+        "win32_hwnd": {
+          "type": "integer",
+          "title": "PC 端窗口句柄（可选）",
+          "description": "显式指定 HWND（十进制整数）；填 0 表示每次按窗口标题自动查找。",
+          "x-title-i18n": {
+            "zh-CN": "PC 端窗口句柄（可选）",
+            "en": "PC Window Handle (Optional)"
+          },
+          "x-description-i18n": {
+            "zh-CN": "显式指定 HWND（十进制整数）；填 0 表示每次按窗口标题自动查找。",
+            "en": "Explicit window HWND (decimal integer); 0 means auto-find by window title on each attach."
+          },
+          "default": 0,
+          "minimum": 0
+        },
+        "win32_screencap_method": {
+          "type": "string",
+          "enum": ["printwindow", "framepool", "gdi", "dxgi_window"],
+          "title": "Win32 截图方式",
+          "description": "PC 端窗口截图方式；默认 printwindow，黑屏时可尝试 framepool 或 dxgi_window。",
+          "x-title-i18n": {
+            "zh-CN": "Win32 截图方式",
+            "en": "Win32 Screencap Method"
+          },
+          "x-description-i18n": {
+            "zh-CN": "PC 端窗口截图方式；默认 printwindow，黑屏时可尝试 framepool 或 dxgi_window。",
+            "en": "Screencap method for Win32 window attach; default printwindow (try framepool or dxgi_window if black)."
+          },
+          "default": "printwindow"
+        },
+        "win32_mouse_method": {
+          "type": "string",
+          "enum": ["post_window_pos", "anchored_touch"],
+          "title": "Win32 鼠标方式（仅后台）",
+          "description": "仅允许后台消息模式（post_window_pos / anchored_touch），不提供前台抢鼠标模式。",
+          "x-title-i18n": {
+            "zh-CN": "Win32 鼠标方式（仅后台）",
+            "en": "Win32 Mouse Method (Background Only)"
+          },
+          "x-description-i18n": {
+            "zh-CN": "仅允许后台消息模式（post_window_pos / anchored_touch），不提供前台抢鼠标模式。",
+            "en": "Background message modes only (post_window_pos / anchored_touch); foreground cursor seizing is disabled."
+          },
+          "default": "post_window_pos"
+        },
+        "win32_keyboard_method": {
+          "type": "string",
+          "enum": ["post_message"],
+          "title": "Win32 键盘方式",
+          "description": "PC 端后台键盘消息方式（固定 post_message）。",
+          "x-title-i18n": {
+            "zh-CN": "Win32 键盘方式",
+            "en": "Win32 Keyboard Method"
+          },
+          "x-description-i18n": {
+            "zh-CN": "PC 端后台键盘消息方式（固定 post_message）。",
+            "en": "Background keyboard message method (post_message)."
+          },
+          "default": "post_message"
         },
         "use_env_proxy": {
           "type": "boolean",

@@ -82,8 +82,10 @@ type CompanionDashboardState = {
 }
 
 type ArknightsConfigSection = {
+  connect_mode?: string
   adb_address?: string
   adb_connect_config?: string
+  win32_window_title?: string
   use_env_proxy?: boolean
   max_inline_image_mb?: number
 }
@@ -335,15 +337,33 @@ export default function CompanionPanel(props: PluginSurfaceProps<CompanionDashbo
             <KeyValue
               items={[
                 {
-                  key: "adb_address",
-                  label: t("config.adbAddress"),
-                  value: arknightsCfg.adb_address || t("config.adbAddressUnset"),
+                  key: "connect_mode",
+                  label: t("config.connectMode"),
+                  value:
+                    arknightsCfg.connect_mode === "win32"
+                      ? t("config.connectModeWin32")
+                      : t("config.connectModeAdb"),
                 },
-                {
-                  key: "adb_connect_config",
-                  label: t("config.connectProfile"),
-                  value: arknightsCfg.adb_connect_config || "General",
-                },
+                ...(arknightsCfg.connect_mode === "win32"
+                  ? [
+                      {
+                        key: "win32_window_title",
+                        label: t("config.win32WindowTitle"),
+                        value: arknightsCfg.win32_window_title || "明日方舟",
+                      },
+                    ]
+                  : [
+                      {
+                        key: "adb_address",
+                        label: t("config.adbAddress"),
+                        value: arknightsCfg.adb_address || t("config.adbAddressUnset"),
+                      },
+                      {
+                        key: "adb_connect_config",
+                        label: t("config.connectProfile"),
+                        value: arknightsCfg.adb_connect_config || "General",
+                      },
+                    ]),
                 {
                   key: "use_env_proxy",
                   label: t("config.useEnvProxy"),

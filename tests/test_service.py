@@ -507,6 +507,42 @@ def _samples() -> list[tuple[str, Any]]:
         "guard.engine_not_ready",
         E.EngineNotReady(state="downloading", required=("engine",), progress=None),
     ))
+    out.append((
+        "win32.unsupported",
+        E.Win32Unsupported(platform="linux", reason="not_windows"),
+    ))
+    out.append((
+        "win32.control_unit_missing",
+        E.Win32ControlUnitMissing(core_dir=Path("D:/neko/data/maa")),
+    ))
+    out.append((
+        "win32.window_not_found",
+        E.Win32WindowNotFound(title="明日方舟"),
+    ))
+    out.append((
+        "win32.window_minimized",
+        E.Win32WindowMinimized(title="明日方舟", hwnd=1234),
+    ))
+    out.append((
+        "win32.window_gone",
+        E.Win32WindowGone(title="明日方舟", hwnd=1234, why="closed"),
+    ))
+    out.append((
+        "win32.elevation_mismatch",
+        E.Win32ElevationMismatch(title="明日方舟", hwnd=1234, target_pid=5678),
+    ))
+    out.append((
+        "win32.attach_failed",
+        E.Win32AttachFailed(title="明日方舟", hwnd=1234, why="failed"),
+    ))
+    out.append((
+        "win32.attach_timeout",
+        E.Win32AttachTimeout(title="明日方舟", timeout_s=15.0, hwnd=1234),
+    ))
+    out.append((
+        "win32.mode_requires_reload",
+        E.Win32ModeRequiresReload(current_mode="adb", requested_mode="win32"),
+    ))
     return out
 
 
@@ -545,6 +581,15 @@ _ACTION_RULES: dict[str, tuple[tuple[str, ...], ...]] = {
     "capture.format_unexpected": (("开发者",),),
     "guard.task_not_allowed": (("不代打",),),
     "guard.engine_not_ready": (("arknights_engine_repair",),),
+    "win32.unsupported": (("Windows",), ("arknights_engine_repair", "adb")),
+    "win32.control_unit_missing": (("MaaWin32ControlUnit.dll",), ("arknights_engine_repair",)),
+    "win32.window_not_found": (("win32_window_title",), ("arknights_reconnect",)),
+    "win32.window_minimized": (("最小化",), ("还原",)),
+    "win32.window_gone": (("arknights_reconnect",),),
+    "win32.elevation_mismatch": (("管理员",), ("arknights_reconnect",)),
+    "win32.attach_failed": (("win32_screencap_method",), ("arknights_reconnect",)),
+    "win32.attach_timeout": (("win32_screencap_method",), ("arknights_reconnect",)),
+    "win32.mode_requires_reload": (("重载",),),
 }
 
 #: S02 的**负向**锁：这些词一旦出现就说明归因猜错了。
@@ -558,13 +603,23 @@ _FORBIDDEN_WORDS: dict[str, tuple[str, ...]] = {
 }
 
 #: §3.5.1「visibility」列的特例（其余全部 ``("chat",)``）
-_VISIBILITY_OVERRIDE: dict[str, tuple[str, ...]] = {"adb.disconnected": ("chat", "hud")}
-#: §3.5.1「ai_behavior」列**恰好四个**是 ``respond``，其余十四个是 ``read``
+_VISIBILITY_OVERRIDE: dict[str, tuple[str, ...]] = {
+    "adb.disconnected": ("chat", "hud"),
+    "win32.window_gone": ("chat", "hud"),
+}
+#: §3.5.1「ai_behavior」列（以及 Win32 需要即时响应的码）
 _RESPOND_CODES = frozenset({
     "adb.address_missing",
     "adb.connect_timeout",
     "adb.disconnected",
     "guard.task_not_allowed",
+    "win32.window_not_found",
+    "win32.window_minimized",
+    "win32.window_gone",
+    "win32.elevation_mismatch",
+    "win32.attach_failed",
+    "win32.attach_timeout",
+    "win32.mode_requires_reload",
 })
 #: §3.5.1「priority」列，逐码抄下来；带 kind 的码只在**表里显式点名**的地方例外。
 _PRIORITY: dict[str, int] = {
@@ -588,6 +643,15 @@ _PRIORITY: dict[str, int] = {
     "capture.failed": 3,
     "capture.empty": 4,
     "capture.format_unexpected": 5,
+    "win32.unsupported": 5,
+    "win32.control_unit_missing": 5,
+    "win32.window_not_found": 3,
+    "win32.window_minimized": 3,
+    "win32.window_gone": 5,
+    "win32.elevation_mismatch": 4,
+    "win32.attach_failed": 4,
+    "win32.attach_timeout": 4,
+    "win32.mode_requires_reload": 4,
     "guard.task_not_allowed": 6,
     "guard.engine_not_ready": 3,
 }

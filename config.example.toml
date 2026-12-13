@@ -7,6 +7,10 @@
 # 存放位置：<用户数据根目录>/plugins/arknights_plugin/config/plugin.toml
 
 [arknights]
+# 连接模式："adb"（模拟器/设备 ADB）或 "win32"（Windows 明日方舟 PC 客户端附着，实验性，仅确认国服官服）。
+# 切换后需重载插件以切换 PC 端差分资源。
+connect_mode = "adb"
+
 # 模拟器 / 设备的 ADB 地址，形如 "127.0.0.1:5555"。
 # **留空就是不连**：不会回落到 5555 —— 各家模拟器、同一家不同版本的端口都不一样，
 # 写死一个数字只会让用户"照抄了还是连不上"。留空时入口会明确回
@@ -31,6 +35,18 @@ adb_connect_config = "General"
 # 留空 = 不下发 extras。**填坏了不会让插件起不来**：解析失败会降级为"不传 extras"
 # 并记一条 warning，实际用的配置名可以在 arknights_status 的 data.connect_config 里核对。
 adb_connect_extras = ""
+
+# --- Windows PC 端 Win32 附着配置（仅 connect_mode = "win32" 时生效） ---
+# 目标窗口标题（精确匹配，国服官方 PC 端默认 "明日方舟"）。
+win32_window_title = "明日方舟"
+# 显式窗口句柄（十进制整数；0 = 按标题自动查找，绝不跨重连缓存）。
+win32_hwnd = 0
+# 截图方式：printwindow / framepool / gdi / dxgi_window（默认 printwindow）。
+win32_screencap_method = "printwindow"
+# 鼠标后台消息方式：post_window_pos / anchored_touch（安全边界：禁止前台 seize 抢鼠标）。
+win32_mouse_method = "post_window_pos"
+# 键盘后台消息方式：post_message。
+win32_keyboard_method = "post_message"
 
 # 诊断模式：true 时入口的 data 里会带更多**结构化**字段
 # （仍然不含绝对路径、不进聊天窗）。

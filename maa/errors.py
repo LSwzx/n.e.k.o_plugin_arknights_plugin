@@ -64,6 +64,15 @@ __all__ = [
     "CaptureFormatUnexpected",
     "TaskNotAllowed",
     "EngineNotReady",
+    "Win32Unsupported",
+    "Win32ControlUnitMissing",
+    "Win32WindowNotFound",
+    "Win32WindowMinimized",
+    "Win32WindowGone",
+    "Win32ElevationMismatch",
+    "Win32AttachFailed",
+    "Win32AttachTimeout",
+    "Win32ModeRequiresReload",
 ]
 
 
@@ -104,6 +113,17 @@ class ErrorCode(enum.Enum):
     # --- 门禁类（安全边界，不是环境故障） ---
     TASK_NOT_ALLOWED: Final = "guard.task_not_allowed"
     ENGINE_NOT_READY: Final = "guard.engine_not_ready"
+
+    # --- Win32 PC 端附着 ---
+    WIN32_UNSUPPORTED: Final = "win32.unsupported"
+    WIN32_CONTROL_UNIT_MISSING: Final = "win32.control_unit_missing"
+    WIN32_WINDOW_NOT_FOUND: Final = "win32.window_not_found"
+    WIN32_WINDOW_MINIMIZED: Final = "win32.window_minimized"
+    WIN32_WINDOW_GONE: Final = "win32.window_gone"
+    WIN32_ELEVATION_MISMATCH: Final = "win32.elevation_mismatch"
+    WIN32_ATTACH_FAILED: Final = "win32.attach_failed"
+    WIN32_ATTACH_TIMEOUT: Final = "win32.attach_timeout"
+    WIN32_MODE_REQUIRES_RELOAD: Final = "win32.mode_requires_reload"
 
 
 # ---------------------------------------------------------------------------
@@ -166,6 +186,15 @@ CAPTURE_CODES: Final[frozenset[ErrorCode]] = frozenset({
     ErrorCode.ADB_DISCONNECTED,
     ErrorCode.ADB_CONNECT_TIMEOUT,
     ErrorCode.ADB_ADDRESS_MISSING,
+    ErrorCode.WIN32_UNSUPPORTED,
+    ErrorCode.WIN32_CONTROL_UNIT_MISSING,
+    ErrorCode.WIN32_WINDOW_NOT_FOUND,
+    ErrorCode.WIN32_WINDOW_MINIMIZED,
+    ErrorCode.WIN32_WINDOW_GONE,
+    ErrorCode.WIN32_ELEVATION_MISMATCH,
+    ErrorCode.WIN32_ATTACH_FAILED,
+    ErrorCode.WIN32_ATTACH_TIMEOUT,
+    ErrorCode.WIN32_MODE_REQUIRES_RELOAD,
 })
 """设备/画布家族。"""
 
@@ -734,4 +763,142 @@ class EngineNotReady(EngineError):
             state=state,
             required=tuple(required),
             progress=progress,
+        )
+
+
+# ---------------------------------------------------------------------------
+# Win32 PC 端附着异常（9 个叶子异常）
+# ---------------------------------------------------------------------------
+class Win32Unsupported(EngineError):
+    """当前平台不是 Windows，或 MaaCore 未导出 ``AsstAsyncAttachWindow``。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.WIN32_UNSUPPORTED
+    _DISPLAY_FIELDS = ("platform", "reason")
+
+    def __init__(self, *, platform: str, reason: str = "") -> None:
+        super().__init__(
+            f"win32 attach unsupported: platform={platform!r} reason={reason!r}",
+            platform=platform,
+            reason=reason,
+        )
+
+
+class Win32ControlUnitMissing(EngineError):
+    """核心库目录缺少 ``MaaWin32ControlUnit.dll``。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.WIN32_CONTROL_UNIT_MISSING
+    _DISPLAY_FIELDS = ("dll_name",)
+
+    def __init__(
+        self,
+        *,
+        core_dir: Path | str = "",
+        dll_name: str = "MaaWin32ControlUnit.dll",
+    ) -> None:
+        super().__init__(
+            f"win32 control unit missing: dll_name={dll_name!r} core_dir={core_dir!r}",
+            core_dir=Path(core_dir) if core_dir else Path(),
+            dll_name=dll_name,
+        )
+
+
+class Win32WindowNotFound(EngineError):
+    """未找到匹配的可见游戏窗口。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.WIN32_WINDOW_NOT_FOUND
+    _DISPLAY_FIELDS = ("title", "hwnd")
+
+    def __init__(self, *, title: str, hwnd: int = 0) -> None:
+        super().__init__(
+            f"win32 window not found: title={title!r} hwnd={hwnd!r}",
+            title=title,
+            hwnd=int(hwnd),
+        )
+
+
+class Win32WindowMinimized(EngineError):
+    """目标游戏窗口处于最小化状态，无法截图或附着。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.WIN32_WINDOW_MINIMIZED
+    _DISPLAY_FIELDS = ("title", "hwnd")
+
+    def __init__(self, *, title: str, hwnd: int = 0) -> None:
+        super().__init__(
+            f"win32 window minimized: title={title!r} hwnd={hwnd!r}",
+            title=title,
+            hwnd=int(hwnd),
+        )
+
+
+class Win32WindowGone(EngineError):
+    """原本附着的游戏窗口已关闭或句柄失效。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.WIN32_WINDOW_GONE
+    _DISPLAY_FIELDS = ("title", "hwnd")
+
+    def __init__(self, *, title: str, hwnd: int = 0, why: str = "") -> None:
+        super().__init__(
+            f"win32 window gone: title={title!r} hwnd={hwnd!r} why={why!r}",
+            title=title,
+            hwnd=int(hwnd),
+            why=why,
+        )
+
+
+class Win32ElevationMismatch(EngineError):
+    """游戏窗口以管理员权限运行，但当前插件进程为普通权限（UIPI 隔离）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.WIN32_ELEVATION_MISMATCH
+    _DISPLAY_FIELDS = ("title", "target_pid")
+
+    def __init__(self, *, title: str, hwnd: int = 0, target_pid: int = 0) -> None:
+        super().__init__(
+            f"win32 elevation mismatch: title={title!r} hwnd={hwnd!r} target_pid={target_pid!r}",
+            title=title,
+            hwnd=int(hwnd),
+            target_pid=int(target_pid),
+        )
+
+
+class Win32AttachFailed(EngineError):
+    """``AsstAsyncAttachWindow`` 异步回调返回 ``ret=False`` 或发号被拒。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.WIN32_ATTACH_FAILED
+    _DISPLAY_FIELDS = ("title",)
+
+    def __init__(self, *, title: str, hwnd: int = 0, why: str = "") -> None:
+        super().__init__(
+            f"win32 attach failed: title={title!r} hwnd={hwnd!r} why={why!r}",
+            title=title,
+            hwnd=int(hwnd),
+            why=why,
+        )
+
+
+class Win32AttachTimeout(EngineError):
+    """等待 ``AsyncCallInfo(AttachWindow)`` 超时。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.WIN32_ATTACH_TIMEOUT
+    _DISPLAY_FIELDS = ("title", "timeout_s")
+
+    def __init__(self, *, title: str, timeout_s: float, hwnd: int = 0) -> None:
+        super().__init__(
+            f"win32 attach timeout: title={title!r} timeout_s={timeout_s!r} hwnd={hwnd!r}",
+            title=title,
+            timeout_s=float(timeout_s),
+            hwnd=int(hwnd),
+        )
+
+
+class Win32ModeRequiresReload(EngineError):
+    """``connect_mode`` 已在配置中切换，但当前已装载的资源链对应另一种模式，需重载插件。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.WIN32_MODE_REQUIRES_RELOAD
+    _DISPLAY_FIELDS = ("current_mode", "requested_mode")
+
+    def __init__(self, *, current_mode: str, requested_mode: str) -> None:
+        super().__init__(
+            f"win32 mode requires reload: current_mode={current_mode!r} requested_mode={requested_mode!r}",
+            current_mode=current_mode,
+            requested_mode=requested_mode,
         )

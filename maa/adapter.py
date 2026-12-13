@@ -52,6 +52,9 @@ from .errors import (
     EngineError,
     EngineNotReady,
     TaskNotAllowed,
+    Win32AttachFailed,
+    Win32AttachTimeout,
+    Win32WindowNotFound,
 )
 from .wrapper import (
     PNG_SIGNATURE,
@@ -481,6 +484,82 @@ class MaaAdapter:
             call_id=call_id,
         )
 
+    async def attach_window(
+        self,
+        *,
+        hwnd: int,
+        title: str,
+        screencap_method: int,
+        mouse_method: int,
+        keyboard_method: int,
+    ) -> DeviceProfile:
+        """通过 ``AsstAsyncAttachWindow`` 附着到 Windows PC 端游戏窗口。
+
+        与 :meth:`connect` 对称：以 ``AsyncCallInfo(AttachWindow).details.ret`` 为权威终态，
+        超时后做一次 ``CONNECTED`` + ``AsstConnected`` 联合复查，绝不缓存句柄。
+        """
+        self.bind_loop()
+        if not self._handle:
+            raise self._fault(EngineNotReady(state=STATE_ABSENT, required=("loaded", "ready")))
+        if not hwnd or int(hwnd) <= 0:
+            raise self._fault(Win32WindowNotFound(title=title, hwnd=0))
+
+        self._reset_session()
+        self._address = f"win32:{title}"
+        self._adb_path = ""
+
+        try:
+            call_id = self._wrapper.async_attach_window(
+                self._handle,
+                hwnd=int(hwnd),
+                screencap_method=int(screencap_method),
+                mouse_method=int(mouse_method),
+                keyboard_method=int(keyboard_method),
+            )
+        except MaaCallError as exc:
+            raise self._fault(
+                Win32AttachFailed(title=title, hwnd=int(hwnd), why=str(exc))
+            ) from exc
+
+        slot = self._register(call_id, "AttachWindow", self._connect_timeout)
+        try:
+            details = await self._await_call(
+                slot,
+                on_timeout=lambda: Win32AttachTimeout(
+                    title=title, timeout_s=self._connect_timeout, hwnd=int(hwnd)
+                ),
+            )
+        except Win32AttachTimeout:
+            if self._link is not LinkState.CONNECTED or not self.is_healthy():
+                raise
+            logger.warning(
+                "AsyncCallInfo(AttachWindow) timed out after %.1fs but the link is CONNECTED "
+                "and AsstConnected is true; treating as attached",
+                self._connect_timeout,
+            )
+            self._last_error = None
+            resolution = await self._await_resolution(self._resolution_grace)
+            return DeviceProfile(
+                connected=True,
+                uuid=self._uuid,
+                resolution=resolution,
+                reason="attached but AsyncCallInfo(AttachWindow) timed out",
+                call_id=call_id,
+            )
+
+        if details.get("ret") is not True:
+            why = self._failure_reason(details)
+            raise self._fault(Win32AttachFailed(title=title, hwnd=int(hwnd), why=why))
+
+        resolution = await self._await_resolution(self._resolution_grace)
+        return DeviceProfile(
+            connected=True,
+            uuid=self._uuid,
+            resolution=resolution,
+            reason="",
+            call_id=call_id,
+        )
+
     def _reset_session(self) -> None:
         """每次 Connect 都是新会话：分辨率/uuid/失败原因/链路状态都必须从头来。"""
         self._resolution = Resolution(ResolutionStatus.UNKNOWN)
@@ -789,9 +868,9 @@ class MaaAdapter:
         elif what == "Disconnect":
             self._link = LinkState.DISCONNECTED
             self._link_reason = _event_reason(event, "device disconnected")
-            # 链路没了：Connect（还在等 ret）与 Screencap（还在等回调）都不会再有结果。
+            # 链路没了：Connect / AttachWindow（还在等 ret）与 Screencap（还在等回调）都不会再有结果。
             self._fail_pending_calls(
-                ("Connect", "Screencap"), self._link_reason
+                ("Connect", "AttachWindow", "Screencap"), self._link_reason
             )
         elif what == "ScreencapFailed":
             # 单次截图失败不等于断线，但挂起的那次截图已经没救了。

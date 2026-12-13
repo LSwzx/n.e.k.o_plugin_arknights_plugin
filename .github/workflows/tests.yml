@@ -56,3 +56,6 @@ jobs:
 
       - name: 知识库测试 tests/test_kb.py
         run: python tests/test_kb.py
+
+      - name: Win32 PC 端附着测试 tests/test_win32.py
+        run: python tests/test_win32.py

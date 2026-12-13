@@ -451,6 +451,11 @@ class MaaCoreWrapper:
             # key 是枚举（int32），value 是**字符串**（不是 bool）—— C 侧自己 parse。
             ("AsstSetInstanceOption", ctypes.c_ubyte,
              (ctypes.c_void_p, ctypes.c_int32, ctypes.c_char_p), False),
+            # Win32 PC 端附着：``AsstAsyncAttachWindow(handle, hwnd, screencap, mouse, keyboard, block)``。
+            # 可选符号：老版本或非 Windows MaaCore 不导出。
+            ("AsstAsyncAttachWindow", ctypes.c_int32,
+             (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64,
+              ctypes.c_uint64, ctypes.c_ubyte), False),
         )
         for name, restype, argtypes, required in bindings:
             function = getattr(lib, name, None)
@@ -462,6 +467,12 @@ class MaaCoreWrapper:
             function.restype = restype
             if argtypes is not None:
                 function.argtypes = argtypes
+
+    @property
+    def has_attach_window(self) -> bool:
+        """当前已加载的 MaaCore 是否导出 ``AsstAsyncAttachWindow``。"""
+        lib = self._lib
+        return lib is not None and getattr(lib, "AsstAsyncAttachWindow", None) is not None
 
     @property
     def version(self) -> str:
@@ -620,6 +631,43 @@ class MaaCoreWrapper:
                 "AsstAsyncConnect",
                 MaaCallStatus.INVALID_ID,
                 detail={"address": address, "adb_path": adb_path},
+            )
+        return int(call_id)
+
+    def async_attach_window(
+        self,
+        handle: AsstHandle,
+        *,
+        hwnd: int,
+        screencap_method: int,
+        mouse_method: int,
+        keyboard_method: int,
+    ) -> AsyncCallId:
+        """``AsstAsyncAttachWindow(handle, hwnd, screencap, mouse, keyboard, block=False)``。
+
+        永远传 ``block=False``。符号缺失抛 ``MaaCallError(REJECTED)``；返回 ``0`` 抛 ``INVALID_ID``。
+        """
+        lib = self._require_lib()
+        fn = getattr(lib, "AsstAsyncAttachWindow", None)
+        if fn is None:
+            raise MaaCallError(
+                "AsstAsyncAttachWindow",
+                MaaCallStatus.REJECTED,
+                detail={"reason": "symbol_missing"},
+            )
+        call_id = fn(
+            handle,
+            ctypes.c_void_p(int(hwnd)),
+            int(screencap_method),
+            int(mouse_method),
+            int(keyboard_method),
+            0,
+        )
+        if int(call_id) == INVALID_ID:
+            raise MaaCallError(
+                "AsstAsyncAttachWindow",
+                MaaCallStatus.INVALID_ID,
+                detail={"hwnd": int(hwnd)},
             )
         return int(call_id)
 
