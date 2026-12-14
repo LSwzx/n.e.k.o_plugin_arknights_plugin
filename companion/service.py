@@ -1426,6 +1426,147 @@ class CompanionService:
             steps=tuple(steps),
         )
 
+    def _on_task_event(self, event: Any) -> None:
+        """任务状态回调：只在 ``QUEUED`` / ``STARTED`` 推一条 ``read`` 提示，终态由入口返回值负责。"""
+        phase = getattr(getattr(event, "phase", None), "value", None)
+        if phase not in ("queued", "started"):
+            return
+        run_id = sanitize_maa_text(str(getattr(event, "run_id", "") or "run"), limit=16)
+        task_type = sanitize_maa_text(str(getattr(event, "task_type", "") or "任务"), limit=32)
+        self._push_sync(
+            [_text(f"开始执行试金石任务「{task_type}」啦喵，完成后会告诉你结果。")],
+            source="arknights_task_probe",
+            visibility=("chat",),
+            ai_behavior="read",
+            priority=2,
+            dedupe_key=f"task:{run_id}:start",
+        )
+
+    async def handle_task_probe(
+        self,
+        *,
+        task: str = "StartUp",
+        confirm: bool = False,
+    ) -> StatusOutcome:
+        """（实验性）下发一个不耗理智的试金石任务（``StartUp`` / ``CloseDown``）并回报终态。"""
+        config = self._config()
+        task_name = sanitize_maa_text(str(task or "StartUp").strip() or "StartUp", limit=32)
+        confirm_flag = as_bool(confirm, False)
+        diagnostics: dict[str, Any] = {
+            "task": task_name,
+            "confirm": confirm_flag,
+        }
+        steps: list[str] = []
+
+        if not as_bool(config.get("control_enabled"), False):
+            diagnostics["reason"] = "control_disabled"
+            text = (
+                "操控试金石默认关闭喵；如需启用，请在插件设置里把 control_enabled 打开（设为 true），"
+                "目前仅放行不耗理智的 StartUp / CloseDown，绝不代打。"
+            )
+            parts: list[MessagePart] = [_text(text)]
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=tuple(steps),
+            )
+
+        run_task = getattr(self._runtime, "run_task", None)
+        if not callable(run_task):
+            diagnostics["reason"] = "task_not_supported"
+            text = "当前引擎运行时还不支持试金石任务下发喵。"
+            parts = [_text(text)]
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=tuple(steps),
+            )
+
+        steps.append("run_task")
+        try:
+            result = await run_task(
+                task_name,
+                client_type="Official",
+                confirm=confirm_flag,
+                on_status=self._on_task_event,
+            )
+        except EngineError as exc:
+            steps.append("failed")
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_task_probe",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": reason,
+                "error_code": exc.code.value if exc.code else None,
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=tuple(steps),
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("task probe raised a non-EngineError")
+            steps.append("failed")
+            diagnostics["unexpected"] = type(exc).__name__
+            parts = [_text("试金石任务这一下出了点意外喵，我先记下来了；确认画面后再试。")]
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=tuple(steps),
+            )
+
+        steps.append(str(getattr(result, "status", "succeeded")))
+        elapsed_s = float(getattr(result, "elapsed_s", 0.0) or 0.0)
+        status_str = str(getattr(result, "status", "succeeded"))
+        run_id = sanitize_maa_text(str(getattr(result, "run_id", "") or ""), limit=16)
+        if status_str == "stopped":
+            text = f"{task_name} 已主动停下了喵（用时 {elapsed_s:.1f} 秒）。"
+        else:
+            text = f"{task_name} 做完了喵（用时 {elapsed_s:.1f} 秒）。"
+        parts = [_text(text)]
+        pushed, reason = await self._push(
+            parts,
+            source="arknights_task_probe",
+            visibility=("chat",),
+            ai_behavior="respond",
+            priority=3,
+            dedupe_key=f"task:{run_id}:done" if run_id else None,
+        )
+        diagnostics.update({
+            "pushed": pushed,
+            "reason": reason,
+            "run_id": run_id,
+            "status": status_str,
+            "elapsed_s": round(elapsed_s, 3),
+        })
+        return StatusOutcome(
+            ok=True,
+            snapshot=self._snapshot(),
+            parts=tuple(parts),
+            user_text=text,
+            diagnostics=diagnostics,
+            steps=tuple(steps),
+        )
+
     async def handle_engine_repair(self, *, clean: bool = False) -> StatusOutcome:
         """修复/重下引擎。**不接受 URL、不接受路径**（接口级安全约束，见 C8）。
 
@@ -2455,6 +2596,37 @@ class CompanionService:
                 safe_w32["warnings"] = [sanitize_maa_text(str(w), limit=64) for w in raw_warns[:8]]
             if safe_w32:
                 safe["win32"] = safe_w32
+
+        raw_task = raw.get("task")
+        if isinstance(raw_task, Mapping):
+            safe_task: dict[str, Any] = {}
+            for tk_bool in ("active", "stop_pending"):
+                if isinstance(raw_task.get(tk_bool), bool):
+                    safe_task[tk_bool] = raw_task[tk_bool]
+            for tk_str, lim in (("run_id", 16), ("task_type", 32), ("stage", 64)):
+                tv = raw_task.get(tk_str)
+                if isinstance(tv, str):
+                    safe_task[tk_str] = sanitize_maa_text(tv, limit=lim)
+            for tk_num in ("task_id", "events"):
+                tn = raw_task.get(tk_num)
+                if isinstance(tn, int) and not isinstance(tn, bool):
+                    safe_task[tk_num] = tn
+            el = raw_task.get("elapsed_s")
+            if isinstance(el, (int, float)) and not isinstance(el, bool) and math.isfinite(float(el)):
+                safe_task["elapsed_s"] = round(float(el), 3)
+            raw_last = raw_task.get("last")
+            if isinstance(raw_last, Mapping):
+                safe_task["last"] = {
+                    "run_id": sanitize_maa_text(str(raw_last.get("run_id") or ""), limit=16),
+                    "task_type": sanitize_maa_text(str(raw_last.get("task_type") or ""), limit=32),
+                    "status": sanitize_maa_text(str(raw_last.get("status") or ""), limit=16),
+                    "stage": sanitize_maa_text(str(raw_last.get("stage") or ""), limit=64),
+                }
+            raw_err = raw_task.get("error")
+            if isinstance(raw_err, Mapping) and raw_err.get("code"):
+                safe_task["error_code"] = sanitize_maa_text(str(raw_err.get("code")), limit=64)
+            if safe_task:
+                safe["task"] = safe_task
 
         # extras 下发结果：None（这次连接没配）/ {"keys", "dispatched", "error"}。
         # 这是"配了 MuMu12 却没生效"在用户侧的**唯一可见证据**（C 侧 void + 静默 return，

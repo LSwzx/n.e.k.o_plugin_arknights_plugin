@@ -30,6 +30,20 @@
           },
           "default": "adb"
         },
+        "control_enabled": {
+          "type": "boolean",
+          "title": "启用实验性操控试金石",
+          "description": "默认关闭（纯只读）。开启后才允许手动触发 arknights_task_probe（仅放行不耗理智的 StartUp 与需确认的 CloseDown，绝不代打）。",
+          "x-title-i18n": {
+            "zh-CN": "启用实验性操控试金石",
+            "en": "Enable Experimental Control Probe"
+          },
+          "x-description-i18n": {
+            "zh-CN": "默认关闭（纯只读）。开启后才允许手动触发 arknights_task_probe（仅放行不耗理智的 StartUp 与需确认的 CloseDown，绝不代打）。",
+            "en": "Disabled by default (read-only). When enabled, allows manual arknights_task_probe calls (StartUp / confirmed CloseDown only; never combat or farming)."
+          },
+          "default": false
+        },
         "adb_address": {
           "type": "string",
           "title": "ADB 地址",

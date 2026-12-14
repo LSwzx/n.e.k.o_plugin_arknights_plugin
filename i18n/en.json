@@ -51,6 +51,7 @@
   "memory.ready": "Recorded",
   "memory.none": "None",
   "config.connectMode": "Connection Mode",
+  "config.controlEnabled": "Experimental Control Probe",
   "config.connectModeAdb": "ADB (Emulator / Device)",
   "config.connectModeWin32": "Win32 (PC Client · Experimental)",
   "config.win32WindowTitle": "PC Window Title",

@@ -12,8 +12,8 @@ id = "arknights_plugin"
 name = "明日方舟陪玩插件"
 version = "0.2.6"
 type = "plugin"
-description = "内置 MAA (MaaAssistantArknights) 引擎的明日方舟陪玩插件：截图、引擎状态、关卡分析、肉鸽建议。**只读陪玩，不代打**——不执行战斗、不调基建/招募/商店等写任务，不修改客户端。首次启动会从 MAA 官方 Release 下载引擎（约 295 MB），下载在后台进行，不阻塞启动。"
-short_description = "内置 MAA 引擎的明日方舟陪玩插件（只读、不代打）"
+description = "内置 MAA (MaaAssistantArknights) 引擎的明日方舟陪玩插件：截图、引擎状态、关卡分析、肉鸽建议与国服知识库。**默认只读，不代打**——不执行战斗、不调基建/招募/商店等写任务，不修改客户端；实验性试金石任务（StartUp / CloseDown）需显式开启 control_enabled。首次启动会从 MAA 官方 Release 下载引擎（约 295 MB），下载在后台进行，不阻塞启动。"
+short_description = "内置 MAA 引擎的明日方舟陪玩插件（默认只读；实验性试金石任务需 control_enabled，不代打）"
 keywords = ["明日方舟", "Arknights", "MAA", "陪玩", "截图", "肉鸽", "roguelike", "关卡", "干员"]
 # 宿主加载入口：`模块路径:类名`。模块路径必须是 `plugin.plugins.<插件目录名>`，
 # 宿主会归一化成 `plugins.<插件目录名>` 并在子进程内按目录加载。
@@ -81,7 +81,7 @@ startup_failure = "warn"
 
 # ---------------------------------------------------------------------------
 # 业务配置段（自定义顶层段，官方 SDK 支持）。
-# 只读白名单键（15 个）：connect_mode / adb_address / adb_path / adb_connect_config
+# 只读白名单键（16 个）：connect_mode / control_enabled / adb_address / adb_path / adb_connect_config
 #              / adb_connect_extras / win32_window_title / win32_hwnd
 #              / win32_screencap_method / win32_mouse_method / win32_keyboard_method
 #              / verbose_diagnostics / debug_trace / use_env_proxy / max_inline_image_mb
@@ -96,6 +96,8 @@ startup_failure = "warn"
 # 连接模式："adb"（模拟器/手机 ADB）或 "win32"（Windows PC 端窗口附着，实验性，仅确认国服官服）。
 # 切换此项需要重载插件，以切换是否叠加加载 resource/platform_diff/PC。
 connect_mode = "adb"
+# 是否启用实验性操控试金石任务（StartUp / CloseDown，默认 false；不涉及任何战斗/理智/代打）。
+control_enabled = false
 # 模拟器/设备的 ADB 地址，形如 "127.0.0.1:5555"。
 # **留空就是不连**（会明确提示"还没告诉我地址，所以我根本没去连"），绝不回落 5555——
 # 各家模拟器、同一家不同版本的端口都不一样，写死一个数字只会让用户"照抄了还是连不上"。

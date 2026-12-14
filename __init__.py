@@ -84,6 +84,7 @@ TIMEOUT_CAPTURE: Final = 30
 TIMEOUT_RECOGNIZE: Final = 60
 TIMEOUT_RECONNECT: Final = 45
 TIMEOUT_REPAIR: Final = 280
+TIMEOUT_TASK_PROBE: Final = 120
 
 # --- 引擎自身的两个超时（秒）---
 # 这两个数不属于"入口预算"，它们是 `MaaRuntime` 的**内部**超时，但决定用户体感：
@@ -129,6 +130,7 @@ UPLOAD_TIMEOUT: Final = 10.0
 # `_connect_quietly()` 共同使用，解析规则只有一份：`companion.service.resolve_connect_params`。
 _CONFIG_KEYS: Final = (
     "connect_mode",
+    "control_enabled",
     "adb_address",
     "adb_path",
     "adb_connect_config",
@@ -649,6 +651,31 @@ class ArknightsNekoCompanion(NekoPluginBase):
             return self._no_service(tool_name="arknights_engine_repair", args=args)
         outcome = await service.handle_engine_repair(clean=clean_flag)
         return self._trace_call("arknights_engine_repair", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 8：操控试金石（非 llm_tool，默认受 control_enabled=false 门禁保护）
+    # ------------------------------------------------------------------
+    @plugin_entry(
+        id="arknights_task_probe",
+        timeout=TIMEOUT_TASK_PROBE,
+        name="操控试金石",
+        description="（实验性）下发一个不耗理智的试金石任务并回报状态：StartUp=回到主界面；"
+        "CloseDown=关闭游戏客户端，必须 confirm=true 且仅 ADB 模式。需要配置 control_enabled=true。"
+        "不是 llm_tool：模型不可调用。",
+    )
+    async def arknights_task_probe(
+        self,
+        task: str = "StartUp",
+        confirm: bool = False,
+        **_: Any,
+    ) -> Any:
+        confirm_flag = _as_bool(confirm, False)
+        args = {"task": str(task or "StartUp"), "confirm": confirm_flag}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_task_probe", args=args)
+        outcome = await service.handle_task_probe(task=args["task"], confirm=confirm_flag)
+        return self._trace_call("arknights_task_probe", args, outcome)
 
     # ------------------------------------------------------------------
     # Hosted UI 只读面板上下文（与 plugin.toml [[plugin.ui.panel]] context="dashboard" 对应）
