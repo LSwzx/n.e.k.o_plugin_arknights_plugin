@@ -47,6 +47,7 @@ __all__ = [
     "PNG_SIGNATURE",
     "MaaPlatform",
     "AsstInstanceOptionKey",
+    "AsstMsg",
     "MaaCallStatus",
     "MaaCallError",
     "MaaCoreWrapper",
@@ -123,6 +124,27 @@ class AsstInstanceOptionKey(enum.IntEnum):
     DEPLOYMENT_WITH_PAUSE = 2     # "0" / "1"
     ADB_LITE_ENABLED = 3          # "0" / "1"
     KILL_ADB_ON_EXIT = 4          # "0" / "1"
+
+
+class AsstMsg(enum.IntEnum):
+    """``AsstMsg``（`[FACT]` MAA ``docs/protocol/callback-schema.md``；值必须与 C 头一致）。"""
+
+    INTERNAL_ERROR = 0
+    INIT_FAILED = 1
+    CONNECTION_INFO = 2
+    ALL_TASKS_COMPLETED = 3
+    ASYNC_CALL_INFO = 4
+    DESTROYED = 5
+    TASK_CHAIN_ERROR = 10000
+    TASK_CHAIN_START = 10001
+    TASK_CHAIN_COMPLETED = 10002
+    TASK_CHAIN_EXTRA_INFO = 10003
+    TASK_CHAIN_STOPPED = 10004
+    SUB_TASK_ERROR = 20000
+    SUB_TASK_START = 20001
+    SUB_TASK_COMPLETED = 20002
+    SUB_TASK_EXTRA_INFO = 20003
+    SUB_TASK_STOPPED = 20004
 
 
 class MaaCallStatus(enum.Enum):
@@ -456,6 +478,8 @@ class MaaCoreWrapper:
             ("AsstAsyncAttachWindow", ctypes.c_int32,
              (ctypes.c_void_p, ctypes.c_void_p, ctypes.c_uint64, ctypes.c_uint64,
               ctypes.c_uint64, ctypes.c_ubyte), False),
+            # 引擎运行态探针：``AsstBool AsstRunning(AsstHandle)``；可选符号。
+            ("AsstRunning", ctypes.c_ubyte, (ctypes.c_void_p,), False),
         )
         for name, restype, argtypes, required in bindings:
             function = getattr(lib, name, None)
@@ -844,8 +868,8 @@ class MaaCoreWrapper:
     def stop_tasks(self, handle: AsstHandle) -> bool:
         """``AsstStop(handle)``。
 
-        `[FACT]` 它**不打断**正在执行的 ``call_proc`` 项（只清任务列表与缓存），
-        所以返回 True 不等于"已经停了"。
+        `[FACT]` ``stop`` 会置空闲、清任务队列、清缓存，但不 join 线程，也不等在跑的
+        任务结束；**所以 ``stop`` 之后必须等 ``TaskChainStopped``，才能当作 worker 已空闲**。
         """
         if not handle:
             return False
@@ -861,10 +885,23 @@ class MaaCoreWrapper:
         )
 
     def start(self, handle: AsstHandle) -> bool:
-        """``AsstStart(handle)``。"""
+        """``AsstStart(handle)``。
+
+        `[FACT]` 上游 ``Assistant::start`` 在 worker 非空闲时直接返回 ``false``。
+        所以 ``False`` 的意思是「忙」，不是「MAA 坏了」。
+        """
         if not handle:
             return False
         return bool(self._require_lib().AsstStart(handle))
+
+    def is_running(self, handle: AsstHandle) -> bool | None:
+        """``AsstRunning``。符号缺失 / 句柄为 0 返回 ``None``（= 未知，不是 False）。"""
+        if not handle:
+            return None
+        fn = getattr(self._require_lib(), "AsstRunning", None)
+        if fn is None:
+            return None
+        return bool(fn(handle))
 
     def set_connection_extras(self, name: str, extras: str | bytes) -> None:
         """``AsstSetConnectionExtras(name, extras)``。C 侧返回 void。
