@@ -228,7 +228,7 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
     ),
     # --- 门禁（安全边界，不是故障） ---
     ErrorCode.TASK_NOT_ALLOWED: ErrorCopy(
-        text="这个我不能做喵（只帮看，不代打）",
+        text="这个我不能做喵（战斗、刷本这类我不代打；目前只放行不耗理智的试金石任务）",
         hint="",
         ai_behavior="respond",
         priority=6,
@@ -290,6 +290,56 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
         hint="在 N.E.K.O 插件中心重载一次明日方舟陪玩插件即可生效。",
         ai_behavior="respond",
         priority=4,
+    ),
+    # --- 操控任务（试金石任务） ---
+    ErrorCode.TASK_PARAMS_INVALID: ErrorCopy(
+        text="这个任务的参数我不收喵（超出了允许范围）",
+        hint="只认白名单里的任务和参数；账号、关卡、理智药这类我一律不接。",
+        ai_behavior="respond",
+        priority=6,
+    ),
+    ErrorCode.TASK_BUSY: ErrorCopy(
+        text="上一件事还没收尾喵（{task_type}）",
+        hint="等它结束再试；停止入口会在后续版本提供。",
+        ai_behavior="read",
+        priority=3,
+    ),
+    ErrorCode.TASK_REJECTED: ErrorCopy(
+        text="引擎没收下这个任务喵（{task_type}）",
+        hint="多半是引擎版本和任务参数对不上，把 arknights_status 的 state 发我。",
+        ai_behavior="read",
+        priority=4,
+    ),
+    ErrorCode.TASK_CHAIN_ERROR: ErrorCopy(
+        text="「{task_type}」做到「{stage}」这一步出错了喵",
+        hint="看看游戏是不是被公告或更新弹窗挡住，或者游戏没在运行；回到主界面后再试。",
+        ai_behavior="respond",
+        priority=4,
+    ),
+    ErrorCode.TASK_TIMEOUT: ErrorCopy(
+        text="「{task_type}」等了 {timeout_s} 秒还没做完，我先让它停下了喵",
+        hint="游戏可能卡在加载或弹窗；确认画面后再试。",
+        ai_behavior="respond",
+        priority=4,
+    ),
+    ErrorCode.TASK_LINK_LOST: ErrorCopy(
+        text="做「{task_type}」的时候连接断了喵",
+        hint="任务已经叫停；先点 arknights_reconnect 重连，再确认游戏状态。",
+        visibility=("chat", "hud"),
+        ai_behavior="respond",
+        priority=5,
+    ),
+    ErrorCode.TASK_ENGINE_ERROR: ErrorCopy(
+        text="引擎在做「{task_type}」时报了内部错误喵",
+        hint="重试一次；还不行把 arknights_status 的 state 发我。",
+        ai_behavior="respond",
+        priority=4,
+    ),
+    ErrorCode.TASK_INTERRUPTED: ErrorCopy(
+        text="「{task_type}」被中途打断了喵（不是我主动停的）",
+        hint="看看是不是有别的操作动了引擎；确认后再试。",
+        ai_behavior="read",
+        priority=3,
     ),
 }
 
@@ -438,6 +488,9 @@ def render_error(
         title=sanitize_maa_text(str(getattr(exc, "title", "") or "明日方舟"), limit=64),
         current_mode=sanitize_maa_text(str(getattr(exc, "current_mode", "") or "adb"), limit=16),
         requested_mode=sanitize_maa_text(str(getattr(exc, "requested_mode", "") or "win32"), limit=16),
+        task_type=sanitize_maa_text(str(getattr(exc, "task_type", "") or "任务"), limit=32),
+        stage=sanitize_maa_text(str(getattr(exc, "stage", "") or "未知"), limit=64),
+        reason=sanitize_maa_text(str(getattr(exc, "reason", "") or "未知"), limit=32),
     )
 
     parts: list[MessagePart] = []

@@ -46,6 +46,7 @@ __all__ = [
     "PROVISION_CODES",
     "CAPTURE_CODES",
     "RESOURCE_CODES",
+    "TASK_CODES",
     "EngineDownloadFailed",
     "EngineHashMismatch",
     "EngineUnpackFailed",
@@ -73,6 +74,14 @@ __all__ = [
     "Win32AttachFailed",
     "Win32AttachTimeout",
     "Win32ModeRequiresReload",
+    "TaskParamsInvalid",
+    "TaskBusy",
+    "TaskRejected",
+    "TaskChainFailed",
+    "TaskTimeout",
+    "TaskLinkLost",
+    "TaskEngineError",
+    "TaskInterrupted",
 ]
 
 
@@ -124,6 +133,16 @@ class ErrorCode(enum.Enum):
     WIN32_ATTACH_FAILED: Final = "win32.attach_failed"
     WIN32_ATTACH_TIMEOUT: Final = "win32.attach_timeout"
     WIN32_MODE_REQUIRES_RELOAD: Final = "win32.mode_requires_reload"
+
+    # --- 操控任务（试金石任务下发与状态回传） ---
+    TASK_PARAMS_INVALID: Final = "task.params_invalid"
+    TASK_BUSY: Final = "task.busy"
+    TASK_REJECTED: Final = "task.rejected"
+    TASK_CHAIN_ERROR: Final = "task.chain_error"
+    TASK_TIMEOUT: Final = "task.timeout"
+    TASK_LINK_LOST: Final = "task.link_lost"
+    TASK_ENGINE_ERROR: Final = "task.engine_error"
+    TASK_INTERRUPTED: Final = "task.interrupted"
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +228,18 @@ RESOURCE_CODES: Final[frozenset[ErrorCode]] = frozenset({
 **重新下载一次引擎**（``bootstrap(force=True)``），不是查网络、也不是清盘。
 ``service`` 用 ``exc.code in RESOURCE_CODES`` 选那条文案，别按 isinstance 判。
 """
+
+TASK_CODES: Final[frozenset[ErrorCode]] = frozenset({
+    ErrorCode.TASK_PARAMS_INVALID,
+    ErrorCode.TASK_BUSY,
+    ErrorCode.TASK_REJECTED,
+    ErrorCode.TASK_CHAIN_ERROR,
+    ErrorCode.TASK_TIMEOUT,
+    ErrorCode.TASK_LINK_LOST,
+    ErrorCode.TASK_ENGINE_ERROR,
+    ErrorCode.TASK_INTERRUPTED,
+})
+"""操控任务家族（独立于 ``CAPTURE_CODES``）。"""
 
 
 # ---------------------------------------------------------------------------
@@ -901,4 +932,173 @@ class Win32ModeRequiresReload(EngineError):
             f"win32 mode requires reload: current_mode={current_mode!r} requested_mode={requested_mode!r}",
             current_mode=current_mode,
             requested_mode=requested_mode,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 操控任务异常（8 个叶子异常；why 绝不进 _DISPLAY_FIELDS）
+# ---------------------------------------------------------------------------
+class TaskParamsInvalid(EngineError):
+    """操控任务参数校验失败（客户端类型、缺确认或模式不支持）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_PARAMS_INVALID
+    _DISPLAY_FIELDS = ("task_type", "reason")
+
+    def __init__(self, *, task_type: str, reason: str) -> None:
+        super().__init__(
+            f"task params invalid: task_type={task_type!r} reason={reason!r}",
+            task_type=task_type,
+            reason=reason,
+        )
+
+
+class TaskBusy(EngineError):
+    """已有任务运行、停止未确认、链路重连中或引擎忙（``AsstStart`` 返回 False）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_BUSY
+    _DISPLAY_FIELDS = ("task_type", "reason")
+
+    def __init__(self, *, task_type: str, reason: str, active_run_id: str = "") -> None:
+        super().__init__(
+            f"task busy: task_type={task_type!r} reason={reason!r} active_run_id={active_run_id!r}",
+            task_type=task_type,
+            reason=reason,
+            active_run_id=active_run_id,
+        )
+
+
+class TaskRejected(EngineError):
+    """``AsstAppendTask`` 返回 0（类型或参数 JSON 被引擎拒绝）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_REJECTED
+    _DISPLAY_FIELDS = ("task_type",)
+
+    def __init__(self, *, task_type: str, reason: str = "append_returned_0") -> None:
+        super().__init__(
+            f"task rejected: task_type={task_type!r} reason={reason!r}",
+            task_type=task_type,
+            reason=reason,
+        )
+
+
+class TaskChainFailed(EngineError):
+    """收到 ``TaskChainError (10000)``。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_CHAIN_ERROR
+    _DISPLAY_FIELDS = ("task_type", "stage")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str,
+        task_id: int,
+        stage: str = "",
+        elapsed_s: float = 0.0,
+    ) -> None:
+        super().__init__(
+            f"task chain error: task_type={task_type!r} run_id={run_id!r} task_id={task_id!r} stage={stage!r}",
+            task_type=task_type,
+            run_id=run_id,
+            task_id=int(task_id),
+            stage=stage,
+            elapsed_s=float(elapsed_s),
+        )
+
+
+class TaskTimeout(EngineError):
+    """任务超过硬上限（``deadline``）或连续无事件卡死（``stall``）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_TIMEOUT
+    _DISPLAY_FIELDS = ("task_type", "timeout_s", "kind")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str,
+        task_id: int,
+        timeout_s: float,
+        kind: str,
+        stage: str = "",
+        stop_confirmed: bool = False,
+    ) -> None:
+        super().__init__(
+            f"task timeout: task_type={task_type!r} run_id={run_id!r} kind={kind!r} timeout_s={timeout_s!r}",
+            task_type=task_type,
+            run_id=run_id,
+            task_id=int(task_id),
+            timeout_s=float(timeout_s),
+            kind=kind,
+            stage=stage,
+            stop_confirmed=bool(stop_confirmed),
+        )
+
+
+class TaskLinkLost(EngineError):
+    """预检发现未连接/断链，或任务运行中收到 ``Disconnect``。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_LINK_LOST
+    _DISPLAY_FIELDS = ("task_type", "phase")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str = "",
+        why: str = "",
+        phase: str = "running",
+    ) -> None:
+        super().__init__(
+            f"task link lost: task_type={task_type!r} run_id={run_id!r} phase={phase!r} why={why!r}",
+            task_type=task_type,
+            run_id=run_id,
+            why=why,
+            phase=phase,
+        )
+
+
+class TaskEngineError(EngineError):
+    """任务运行中收到引擎内部故障（msg 0 / 1 / 5）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_ENGINE_ERROR
+    _DISPLAY_FIELDS = ("task_type", "msg")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str,
+        msg: int,
+        why: str = "",
+    ) -> None:
+        super().__init__(
+            f"task engine error: task_type={task_type!r} run_id={run_id!r} msg={msg!r} why={why!r}",
+            task_type=task_type,
+            run_id=run_id,
+            msg=int(msg),
+            why=why,
+        )
+
+
+class TaskInterrupted(EngineError):
+    """收到 ``TaskChainStopped (10004)``，但停止不是由本插件主动发起的。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_INTERRUPTED
+    _DISPLAY_FIELDS = ("task_type",)
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str,
+        task_id: int,
+        stage: str = "",
+    ) -> None:
+        super().__init__(
+            f"task interrupted: task_type={task_type!r} run_id={run_id!r} task_id={task_id!r} stage={stage!r}",
+            task_type=task_type,
+            run_id=run_id,
+            task_id=int(task_id),
+            stage=stage,
         )
