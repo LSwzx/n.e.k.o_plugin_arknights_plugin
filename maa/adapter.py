@@ -237,6 +237,7 @@ class _TaskRun:
     events: int = 0
     stop_requested: bool = False
     all_completed_seen: bool = False
+    gate_held: bool = False
 
 STATE_ABSENT: Final[str] = "absent"
 """``EngineState`` 七态之一（adapter 不能 import runtime：runtime 会 import adapter，成环）。
@@ -493,6 +494,8 @@ class MaaAdapter:
                 slot.future.cancel()
         run = self._run
         if run is not None:
+            self._stop_quiet()
+            self._mark_stop_pending(run)
             if not run.future.done():
                 try:
                     run.future.cancel()
@@ -1028,6 +1031,7 @@ class MaaAdapter:
             future=loop.create_future(),
             stopped_evt=asyncio.Event(),
             all_done_evt=asyncio.Event(),
+            gate_held=True,
         )
         # 必须先登记 self._run 再 append/start（此后到 await 之前无 await，不会让出事件循环）。
         self._run = run
@@ -1053,6 +1057,7 @@ class MaaAdapter:
             return await self._conclude(run, verdict)
         except asyncio.CancelledError:
             self._stop_quiet()
+            self._mark_stop_pending(run)
             raise
         finally:
             self._release_run(run)
@@ -1091,6 +1096,12 @@ class MaaAdapter:
             except (asyncio.TimeoutError, TimeoutError):
                 continue
 
+    def _mark_stop_pending(self, run: _TaskRun) -> None:
+        """登记停止待确认锁窗，防止 AsstStop 返回后旧任务链仍在跑时立即下发新任务。"""
+        self._stop_pending_run_id = run.run_id
+        self._stop_pending_task_id = run.task_id
+        self._stop_pending_until = time.monotonic() + TASK_STOP_PENDING_TTL_S
+
     async def _request_stop(self, run: _TaskRun) -> bool:
         run.stop_requested = True
         self._emit_task(run, TaskPhase.STOPPING, -1)
@@ -1099,9 +1110,7 @@ class MaaAdapter:
             await asyncio.wait_for(run.stopped_evt.wait(), TASK_STOP_GRACE_S)
             return True
         except (asyncio.TimeoutError, TimeoutError):
-            self._stop_pending_run_id = run.run_id
-            self._stop_pending_task_id = run.task_id
-            self._stop_pending_until = time.monotonic() + TASK_STOP_PENDING_TTL_S
+            self._mark_stop_pending(run)
             return False
 
     async def _timeout(self, run: _TaskRun, kind: str, timeout_s: float) -> None:
@@ -1193,6 +1202,7 @@ class MaaAdapter:
             )
         if kind == "link_lost":
             self._stop_quiet()
+            self._mark_stop_pending(run)
             raise self._fault(
                 TaskLinkLost(
                     task_type=run.task_type,
@@ -1215,7 +1225,8 @@ class MaaAdapter:
     def _release_run(self, run: _TaskRun) -> None:
         if self._run is run:
             self._run = None
-        if self._run_gate.locked():
+        if run.gate_held:
+            run.gate_held = False
             try:
                 self._run_gate.release()
             except RuntimeError:
@@ -1298,6 +1309,10 @@ class MaaAdapter:
             run.last_event_at = now
             run.events += 1
             self._emit_task(run, TaskPhase.RECONNECTING, msg)
+            return
+        if event.what == "Reconnected":
+            run.last_event_at = now
+            run.events += 1
             return
 
         # 2) 引擎致命错误（仅在有任务时处理，且排除连接类 what 以免误伤旧测试默认 msg=0/1）

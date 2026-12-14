@@ -13,7 +13,9 @@
 * TK10 · adapter 并发单飞: 第二个 run_task 抛 TaskBusy(run_active)，AsstAppendTask 仅 1 次；
 * TK11 · runtime 编排: 未 READY 0 C 调用、任务中 connect/capture 互斥、Win32 最小化 0 C 调用、snapshot["task"] 与降级口径；
 * TK12 · service + 入口: control_enabled 门禁、起止两次推送、非 llm_tool、8 码脱敏与边界文案；
-* TK13 · 宿主取消: task.cancel() 触发 AsstStop、清理 _run 并释放 gate。
+* TK13 · 宿主取消: task.cancel() 触发 AsstStop、登记 stop_pending、清理 _run 并释放 gate；
+* TK14 · 停止与硬上限: 外部 10004 → TaskInterrupted、主动 stop_task → stopped、持续事件下硬 deadline 超时；
+* TK15 · 边界回调: msg 1/5 → TaskEngineError、Reconnecting/Reconnected 刷新心跳、非法 stage 被 _STAGE_RE 拦截、AllTasksCompleted 先于 Completed 到达。
 """
 
 from __future__ import annotations
@@ -688,6 +690,119 @@ async def test_tk13_cancel_while_waiting_stops_and_releases_gate():
     assert fake.call_log.count("AsstStop") == 1
     assert adapter._run is None
     assert adapter._run_gate.locked() is False
+    # 取消后登记了 stop_pending，直到 10004 才解锁
+    assert adapter.task_snapshot()["stop_pending"] is True
+    _emit_real(adapter, 10004, {"taskchain": "StartUp", "taskid": 1})
+    await asyncio.sleep(0.02)
+    assert adapter.task_snapshot()["stop_pending"] is False
+
+
+@case("TK14", "task", "stop_and_deadline")
+async def test_tk14_unexpected_stop_active_stop_and_hard_deadline():
+    """TK14 · 非主动 10004 抛 TaskInterrupted；主动 stop_task 返回 stopped；硬 deadline 触发 TaskTimeout(deadline)。"""
+    E, wrap_mod, adp_mod, _, _, _ = _mods()
+    M = wrap_mod.AsstMsg
+    fake = F.FakeMaaCore()
+    _, adapter = _make_adapter(fake)
+
+    # 1) 非主动 10004 → TaskInterrupted
+    async def _ext_stop() -> None:
+        await asyncio.sleep(0.02)
+        _emit_real(adapter, M.TASK_CHAIN_STOPPED, {"taskchain": "StartUp", "taskid": 1})
+
+    t1 = asyncio.create_task(_ext_stop())
+    try:
+        await adapter.run_task("StartUp")
+        raise AssertionError("非主动 10004 未抛 TaskInterrupted")
+    except E.TaskInterrupted:
+        pass
+    await t1
+
+    # 2) 主动 stop_task → TaskResult(status="stopped", stop_confirmed=True)
+    async def _user_stop() -> None:
+        await asyncio.sleep(0.02)
+        stop_coro = asyncio.create_task(adapter.stop_task("user"))
+        await asyncio.sleep(0.01)
+        _emit_real(adapter, M.TASK_CHAIN_STOPPED, {"taskchain": "StartUp", "taskid": 1})
+        assert await stop_coro is True
+
+    t2 = asyncio.create_task(_user_stop())
+    res = await adapter.run_task("StartUp")
+    await t2
+    assert res.status == "stopped" and res.stop_confirmed is True
+
+    # 3) 持续发事件避免 stall，触发硬 deadline 超时（kind="deadline"）
+    orig_grace = adp_mod.TASK_STOP_GRACE_S
+    orig_poll = adp_mod.TASK_STALL_POLL_S
+    adp_mod.TASK_STOP_GRACE_S = 0.05
+    adp_mod.TASK_STALL_POLL_S = 0.02
+    try:
+        async def _heartbeat() -> None:
+            for _ in range(10):
+                await asyncio.sleep(0.02)
+                if adapter.task_active:
+                    _emit_real(adapter, M.SUB_TASK_EXTRA_INFO, {"taskchain": "StartUp", "taskid": 1})
+
+        hb = asyncio.create_task(_heartbeat())
+        try:
+            await adapter.run_task("StartUp", deadline_s=0.08)
+            raise AssertionError("硬 deadline 未抛 TaskTimeout")
+        except E.TaskTimeout as exc:
+            assert exc.kind == "deadline"
+        await hb
+    finally:
+        adp_mod.TASK_STOP_GRACE_S = orig_grace
+        adp_mod.TASK_STALL_POLL_S = orig_poll
+
+
+@case("TK15", "task", "edge_callbacks")
+async def test_tk15_msg1_msg5_reconnect_bad_stage_and_all_done_first():
+    """TK15 · msg 1/5 抛 TaskEngineError；Reconnecting/Reconnected 刷新心跳；非法 stage 被拒；AllTasksCompleted 先到仍成功。"""
+    E, wrap_mod, _, _, _, _ = _mods()
+    M = wrap_mod.AsstMsg
+    fake = F.FakeMaaCore()
+    _, adapter = _make_adapter(fake)
+
+    # 1) msg=1 (INIT_FAILED) 与 msg=5 (DESTROYED)
+    for bad_msg in (int(M.INIT_FAILED), int(M.DESTROYED)):
+        async def _boom(m: int = bad_msg) -> None:
+            await asyncio.sleep(0.02)
+            _emit_real(adapter, m, {"why": "engine-fatal"})
+
+        tb = asyncio.create_task(_boom())
+        try:
+            await adapter.run_task("StartUp")
+            raise AssertionError(f"msg={bad_msg} 未抛 TaskEngineError")
+        except E.TaskEngineError as exc:
+            assert exc.msg == bad_msg
+        await tb
+
+    # 2) Reconnecting / Reconnected + 非法 stage 被 _STAGE_RE 拒 + AllTasksCompleted 先于 Completed 到达
+    phases: list[str] = []
+
+    async def _feed_edge() -> None:
+        await asyncio.sleep(0.02)
+        _emit_real(adapter, M.TASK_CHAIN_START, {"taskchain": "StartUp", "taskid": 1})
+        _emit_real(adapter, M.CONNECTION_INFO, {"what": "Reconnecting", "details": {}})
+        _emit_real(adapter, M.CONNECTION_INFO, {"what": "Reconnected", "details": {}})
+        _emit_real(
+            adapter,
+            M.SUB_TASK_START,
+            {"subtask": "ProcessTask", "taskchain": "StartUp", "taskid": 1, "details": {"task": "../bad stage!"}},
+        )
+        # AllTasksCompleted 先到（无 TaskChainCompleted）也能干净收口
+        _emit_real(
+            adapter,
+            M.ALL_TASKS_COMPLETED,
+            {"taskchain": "StartUp", "taskid": 1, "finished_tasks": [1]},
+        )
+
+    te = asyncio.create_task(_feed_edge())
+    res = await adapter.run_task("StartUp", on_status=lambda e: phases.append(e.phase.value))
+    await te
+    assert res.status == "succeeded" and res.all_completed_seen is True
+    assert res.stage == "", f"非法 stage 应被 _STAGE_RE 拒绝，实际 {res.stage!r}"
+    assert "reconnecting" in phases and "all_done" in phases
 
 
 if __name__ == "__main__":
