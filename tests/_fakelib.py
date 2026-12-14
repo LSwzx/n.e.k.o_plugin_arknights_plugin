@@ -17,6 +17,7 @@ from __future__ import annotations
 import ctypes
 import struct
 import zlib
+from typing import Any
 
 NULL_SIZE_DEFAULT = (1 << 64) - 1
 

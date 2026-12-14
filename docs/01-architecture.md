@@ -2480,7 +2480,7 @@ PROVISION_CODES: Final[frozenset[ErrorCode]] = frozenset({
 
 ## 9. 本轮**不做**的事（防止范围蔓延）
 
-- 不实现 `execute_automation` 的**执行**（`logic.py` 只做白名单拒绝 + `not_implemented` 结果；不接 `append_readonly_task`，也就没有派单路径）。
+- 不实现 `execute_automation` 的**执行**（`logic.py` 只做白名单拒绝 + `not_implemented` 结果；不接 `append_readonly_task`，也就没有代打派单路径；后续增量新增的实验性试金石 `arknights_task_probe` 独立成档，仅放行 `StartUp` / 确认后的 `CloseDown`，默认关闭且不暴露为 `llm_tool`）。
 - 不实现 MAA 的 `Fight` / `Infrast` / `Recruit` / `Roguelike` 等任务链；只读白名单由 `TaskNotAllowed` 双层守住。
 - 不写 `tests/`（归 `neko-tdd`），本文只提供可断言对象（§2 的码表、§3 的签名、§3.4.2 的迁移表、§3.5.1 的映射表）。
 - 不写 `plugin.toml`（字段依赖 G2 实测结论）。
