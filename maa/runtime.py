@@ -39,7 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final, TypeVar
 
-from .adapter import DeviceProfile, LinkState, MaaAdapter, Resolution
+from .adapter import DeviceProfile, LinkState, MaaAdapter, Resolution, TaskEvent, TaskResult
 from .errors import (
     PROVISION_CODES,
     AdbDisconnected,
@@ -58,6 +58,8 @@ from .errors import (
     PlatformUnsupported,
     ResourceLoadRejected,
     ResourceMissing,
+    TaskBusy,
+    TaskLinkLost,
     UnpackFailure,
     Win32AttachFailed,
     Win32AttachTimeout,
@@ -120,7 +122,11 @@ __all__ = [
     "MaaRuntime",
     "DEFAULT_INSTANCE_OPTIONS",
     "SUPPORTED_CLIENT_SCOPE",
+    "ALLOW_CAPTURE_DURING_TASK",
 ]
+
+ALLOW_CAPTURE_DURING_TASK: Final[bool] = False
+"""任务运行期间是否允许并发截图（默认保守关闭，真机验证后再放开）。"""
 
 _MARKER_NAME: Final[str] = "engine.json"
 
@@ -502,6 +508,7 @@ class MaaRuntime:
 
         self._state = EngineState.ABSENT
         self._last_error: EngineError | None = None
+        self._last_task_error: EngineError | None = None
         self._progress: int | None = None
         # 当前进度所处的阶段（None = 没有正在推进的引导）。与 `_progress` 同生同灭：
         # 它们是一个事实的两半（"到多少" + "在干什么"），清空必须在同一处，
@@ -825,6 +832,7 @@ class MaaRuntime:
         # 断线后它必须显示 loaded + link_state=disconnected，而不是"一切就绪"。
         self._converge_link_state()
         layout = self.layout
+        adapter = self._adapter
         return {
             "state": self._state.value,
             "engine_root": str(self._engine_root),
@@ -884,6 +892,10 @@ class MaaRuntime:
                     "clean": self._purge_outcome.clean,
                 }
             ),
+            "task": {
+                **(adapter.task_snapshot() if adapter is not None else {}),
+                "error": None if self._last_task_error is None else self._last_task_error.to_dict(),
+            },
             "error": self._last_error.to_dict() if self._last_error is not None else None,
             "device": None if self._device is None else {
                 "connected": self._device.connected,
@@ -1139,6 +1151,8 @@ class MaaRuntime:
             adapter = self._adapter
             if adapter is None:
                 raise EngineNotReady(state=self._state.value, required=("adapter",))
+            if not ALLOW_CAPTURE_DURING_TASK and adapter.task_active:
+                raise TaskBusy(task_type="", reason="capture_during_run", active_run_id="")
             stage = "device/screencap"
             try:
                 data = await adapter.capture()
@@ -2035,6 +2049,52 @@ class MaaRuntime:
             win32=win32,
         )
 
+    async def run_task(
+        self,
+        task_type: str,
+        *,
+        client_type: str = "Official",
+        confirm: bool = False,
+        on_status: Callable[[TaskEvent], None] | None = None,
+        deadline_s: float | None = None,
+    ) -> TaskResult:
+        """下发并等待一个白名单试金石任务（先做 READY 与 Win32 窗口预检，再委托 adapter）。"""
+        await self.ensure_ready()
+        adapter = self._adapter
+        if adapter is None:
+            raise EngineNotReady(state=self._state.value, required=("adapter",))
+        if self._connect_mode == "win32" and self._attached_hwnd:
+            u32 = self._win32_probes.get("user32")
+            title = self._attached_title or DEFAULT_WIN32_WINDOW_TITLE
+            if is_window_minimized(self._attached_hwnd, user32=u32):
+                raise Win32WindowMinimized(title=title, hwnd=self._attached_hwnd)
+            if not is_window_valid(self._attached_hwnd, user32=u32):
+                gone = Win32WindowGone(
+                    title=title,
+                    hwnd=self._attached_hwnd,
+                    why="window closed before task",
+                )
+                self._sink_to_loaded(gone)
+                raise gone
+        try:
+            result = await adapter.run_task(
+                task_type,
+                client_type=client_type,
+                confirm=confirm,
+                mode=self._connect_mode,
+                on_status=on_status,
+                deadline_s=deadline_s,
+            )
+        except TaskLinkLost as exc:
+            self.mark_degraded(exc)
+            self._last_task_error = exc
+            raise
+        except EngineError as exc:
+            self._last_task_error = exc
+            raise
+        self._last_task_error = None
+        return result
+
     async def _connect_serialized(
         self,
         *,
@@ -2057,6 +2117,8 @@ class MaaRuntime:
         adapter = self._adapter
         if adapter is None:
             raise EngineNotReady(state=self._state.value, required=("adapter",))
+        if adapter.task_active:
+            raise TaskBusy(task_type="", reason="connect_during_run", active_run_id="")
 
         # `mode=None` 视作旧版窄接口的 ADB 调用：ADB 分支不传 `mode` 以兼容窄接口 `RuntimePort`，
         # 若此时 runtime 是 win32 模式，必须拦下并提示重载（win32 → adb 与 adb → win32 双向对称）。
