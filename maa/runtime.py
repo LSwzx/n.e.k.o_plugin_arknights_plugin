@@ -67,6 +67,7 @@ from .errors import (
     Win32WindowGone,
     Win32WindowMinimized,
 )
+from .fight import FightRequest
 from .provision import (
     KNOWN_RELEASES,
     ExtractResult,
@@ -2055,10 +2056,11 @@ class MaaRuntime:
         *,
         client_type: str = "Official",
         confirm: bool = False,
+        fight: FightRequest | None = None,
         on_status: Callable[[TaskEvent], None] | None = None,
         deadline_s: float | None = None,
     ) -> TaskResult:
-        """下发并等待一个白名单试金石任务（先做 READY 与 Win32 窗口预检，再委托 adapter）。"""
+        """下发并等待一个白名单操控任务（先做 READY 与 Win32 窗口预检，再委托 adapter）。"""
         await self.ensure_ready()
         adapter = self._adapter
         if adapter is None:
@@ -2082,6 +2084,7 @@ class MaaRuntime:
                 client_type=client_type,
                 confirm=confirm,
                 mode=self._connect_mode,
+                fight=fight,
                 on_status=on_status,
                 deadline_s=deadline_s,
             )
@@ -2094,6 +2097,13 @@ class MaaRuntime:
             raise
         self._last_task_error = None
         return result
+
+    async def stop_task(self, reason: str = "user") -> bool:
+        """主动停止当前在飞任务（无适配器或无在飞任务返回 ``False``）。"""
+        adapter = self._adapter
+        if adapter is None:
+            return False
+        return await adapter.stop_task(reason)
 
     async def _connect_serialized(
         self,
