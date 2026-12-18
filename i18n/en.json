@@ -51,7 +51,8 @@
   "memory.ready": "Recorded",
   "memory.none": "None",
   "config.connectMode": "Connection Mode",
-  "config.controlEnabled": "Experimental Control Probe",
+  "config.controlEnabled": "Experimental Control Gate",
+  "config.fightEnabled": "Experimental Allowlisted Fight",
   "config.connectModeAdb": "ADB (Emulator / Device)",
   "config.connectModeWin32": "Win32 (PC Client · Experimental)",
   "config.win32WindowTitle": "PC Window Title",
@@ -62,5 +63,5 @@
   "config.inlineLimit": "Inline Image Limit",
   "config.enabled": "Enabled",
   "config.disabled": "Disabled",
-  "footer.readonlyTip": "This panel is strictly read-only and never runs combat or write automation. Edit connection and download settings on the Config tab."
+  "footer.readonlyTip": "This panel is a read-only view and does not trigger control or Fight tasks directly. Edit connection, control gates, and download settings on the Config tab."
 }

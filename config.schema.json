@@ -5,14 +5,14 @@
     "arknights": {
       "type": "object",
       "title": "明日方舟陪玩设置",
-      "description": "配置模拟器 ADB 连接、下载代理、内联图片上限与诊断日志（只读陪玩，不执行代打）。",
+      "description": "配置模拟器 ADB 连接、下载代理、内联图片上限、诊断日志与实验性操控开关（默认只读陪玩）。",
       "x-title-i18n": {
         "zh-CN": "明日方舟陪玩设置",
         "en": "Arknights Companion Settings"
       },
       "x-description-i18n": {
-        "zh-CN": "配置模拟器 ADB 连接、下载代理、内联图片上限与诊断日志（只读陪玩，不执行代打）。",
-        "en": "Configure emulator ADB connection, download proxy, inline image limit, and diagnostic logging (read-only companion)."
+        "zh-CN": "配置模拟器 ADB 连接、下载代理、内联图片上限、诊断日志与实验性操控开关（默认只读陪玩）。",
+        "en": "Configure emulator ADB connection, download proxy, inline image limit, diagnostics, and experimental control gates (read-only by default)."
       },
       "properties": {
         "connect_mode": {
@@ -32,15 +32,29 @@
         },
         "control_enabled": {
           "type": "boolean",
-          "title": "启用实验性操控试金石",
-          "description": "默认关闭（纯只读）。开启后才允许手动触发 arknights_task_probe（仅放行不耗理智的 StartUp 与需确认的 CloseDown，绝不代打）。",
+          "title": "启用实验性操控总开关",
+          "description": "默认关闭（纯只读）。开启后才允许手动触发 arknights_task_probe（StartUp 与需确认的 CloseDown），也是 fight_enabled 的前置总开关。",
           "x-title-i18n": {
-            "zh-CN": "启用实验性操控试金石",
-            "en": "Enable Experimental Control Probe"
+            "zh-CN": "启用实验性操控总开关",
+            "en": "Enable Experimental Control Gate"
           },
           "x-description-i18n": {
-            "zh-CN": "默认关闭（纯只读）。开启后才允许手动触发 arknights_task_probe（仅放行不耗理智的 StartUp 与需确认的 CloseDown，绝不代打）。",
-            "en": "Disabled by default (read-only). When enabled, allows manual arknights_task_probe calls (StartUp / confirmed CloseDown only; never combat or farming)."
+            "zh-CN": "默认关闭（纯只读）。开启后才允许手动触发 arknights_task_probe（StartUp 与需确认的 CloseDown），也是 fight_enabled 的前置总开关。",
+            "en": "Disabled by default (read-only). When enabled, allows manual arknights_task_probe calls (StartUp / confirmed CloseDown) and acts as the master gate for fight_enabled."
+          },
+          "default": false
+        },
+        "fight_enabled": {
+          "type": "boolean",
+          "title": "启用实验性白名单刷关",
+          "description": "默认关闭。需同时开启 control_enabled 后，才允许通过 arknights_fight_probe 提交白名单关卡刷关任务（仅 ADB、需确认、硬锁 stone=0 与理智药上限）。",
+          "x-title-i18n": {
+            "zh-CN": "启用实验性白名单刷关",
+            "en": "Enable Experimental Allowlisted Fight"
+          },
+          "x-description-i18n": {
+            "zh-CN": "默认关闭。需同时开启 control_enabled 后，才允许通过 arknights_fight_probe 提交白名单关卡刷关任务（仅 ADB、需确认、硬锁 stone=0 与理智药上限）。",
+            "en": "Disabled by default. Requires control_enabled=true to submit allowlisted Fight jobs via arknights_fight_probe (ADB-only, confirmation required, stone=0 and medicine cap enforced)."
           },
           "default": false
         },

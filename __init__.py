@@ -85,6 +85,7 @@ TIMEOUT_RECOGNIZE: Final = 60
 TIMEOUT_RECONNECT: Final = 45
 TIMEOUT_REPAIR: Final = 280
 TIMEOUT_TASK_PROBE: Final = 120
+TIMEOUT_FIGHT_PROBE: Final = 30
 
 # --- 引擎自身的两个超时（秒）---
 # 这两个数不属于"入口预算"，它们是 `MaaRuntime` 的**内部**超时，但决定用户体感：
@@ -131,6 +132,7 @@ UPLOAD_TIMEOUT: Final = 10.0
 _CONFIG_KEYS: Final = (
     "connect_mode",
     "control_enabled",
+    "fight_enabled",
     "adb_address",
     "adb_path",
     "adb_connect_config",
@@ -329,6 +331,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
         钩子内部原来没有任何超时，而宿主只有 1.5s 就会 ``terminate()`` —— 超时后宿主
         杀掉整个进程，比我们自己"放弃等待 + 记一条 warning"要糟得多。
         """
+        if self._service is not None:
+            self._service.cancel_fight_worker_nowait()
         try:
             await asyncio.wait_for(self._shutdown_inner(), timeout=SHUTDOWN_BUDGET)
         except (asyncio.TimeoutError, TimeoutError):
@@ -661,7 +665,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="操控试金石",
         description="（实验性）下发一个不耗理智的试金石任务并回报状态：StartUp=回到主界面；"
         "CloseDown=关闭游戏客户端，必须 confirm=true 且仅 ADB 模式。需要配置 control_enabled=true。"
-        "不是 llm_tool：模型不可调用。",
+        "Fight 刷关请用 arknights_fight_probe。不是 llm_tool：模型不可调用。",
     )
     async def arknights_task_probe(
         self,
@@ -676,6 +680,50 @@ class ArknightsNekoCompanion(NekoPluginBase):
             return self._no_service(tool_name="arknights_task_probe", args=args)
         outcome = await service.handle_task_probe(task=args["task"], confirm=confirm_flag)
         return self._trace_call("arknights_task_probe", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 9：白名单刷关队列（非 llm_tool，受 control_enabled + fight_enabled 双门禁保护）
+    # ------------------------------------------------------------------
+    @plugin_entry(
+        id="arknights_fight_probe",
+        timeout=TIMEOUT_FIGHT_PROBE,
+        name="刷关队列",
+        description="（实验性）白名单关卡串行刷关入口：action=submit/status/cancel；"
+        "submit 必须 confirm=true、仅 ADB 模式、固定 stone=0 且受白名单关卡与理智药上限约束，"
+        "入队即返回，进度与终态通过消息推送。需要同时打开 control_enabled=true 与 fight_enabled=true。"
+        "不是 llm_tool：模型不可调用。",
+    )
+    async def arknights_fight_probe(
+        self,
+        action: str = "submit",
+        stage: str = "",
+        times: Any = 1,
+        medicine: Any = 0,
+        confirm: bool = False,
+        job_id: str = "",
+        **_: Any,
+    ) -> Any:
+        confirm_flag = _as_bool(confirm, False)
+        args = {
+            "action": str(action or "submit"),
+            "stage": str(stage or ""),
+            "times": times,
+            "medicine": medicine,
+            "confirm": confirm_flag,
+            "job_id": str(job_id or ""),
+        }
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_fight_probe", args=args)
+        outcome = await service.handle_fight(
+            action=args["action"],
+            stage=args["stage"],
+            times=times,
+            medicine=medicine,
+            confirm=confirm_flag,
+            job_id=args["job_id"],
+        )
+        return self._trace_call("arknights_fight_probe", args, outcome)
 
     # ------------------------------------------------------------------
     # Hosted UI 只读面板上下文（与 plugin.toml [[plugin.ui.panel]] context="dashboard" 对应）

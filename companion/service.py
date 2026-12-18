@@ -64,6 +64,13 @@ from ..maa.errors import (
     CaptureFormatUnexpected,
     EngineError,
     EngineNotReady,
+    TaskParamsInvalid,
+)
+from ..maa.fight import (
+    FightJob,
+    FightJobState,
+    FightQueue,
+    FightRequest,
 )
 from ..maa.win32 import (
     DEFAULT_WIN32_KEYBOARD_METHOD,
@@ -881,6 +888,9 @@ class CompanionService:
         "_last_stage_view",
         "_last_roguelike_view",
         "_store_set",
+        "_fight_queue",
+        "_fight_worker",
+        "_fight_med_seq",
     )
 
     def __init__(
@@ -941,6 +951,9 @@ class CompanionService:
         self._last_capture_view: dict[str, Any] | None = None
         self._last_stage_view: dict[str, Any] | None = None
         self._last_roguelike_view: dict[str, Any] | None = None
+        self._fight_queue = FightQueue()
+        self._fight_worker: asyncio.Task[None] | None = None
+        self._fight_med_seq: int = 0
 
     # ------------------------------------------------------------------
     # 业务入口（7 个，与 __init__.py 的 entry 一一对应）
@@ -1461,10 +1474,25 @@ class CompanionService:
         if not as_bool(config.get("control_enabled"), False):
             diagnostics["reason"] = "control_disabled"
             text = (
-                "操控试金石默认关闭喵；如需启用，请在插件设置里把 control_enabled 打开（设为 true），"
-                "目前仅放行不耗理智的 StartUp / CloseDown，绝不代打。"
+                "操控功能默认关闭喵；如需启用，请在插件设置里把 control_enabled 打开（设为 true）。"
             )
             parts: list[MessagePart] = [_text(text)]
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=tuple(steps),
+            )
+
+        if task_name == "Fight":
+            diagnostics["reason"] = "use_fight_entry"
+            text = (
+                "刷关请走 arknights_fight_probe 入口喵"
+                "（那里有关卡白名单、理智药上限和排队取消）。"
+            )
+            parts = [_text(text)]
             return StatusOutcome(
                 ok=False,
                 snapshot=self._snapshot(),
@@ -1565,6 +1593,384 @@ class CompanionService:
             user_text=text,
             diagnostics=diagnostics,
             steps=tuple(steps),
+        )
+
+    def _fight_gates_open(self) -> tuple[bool, str, str]:
+        config = self._config()
+        if not as_bool(config.get("control_enabled"), False):
+            return (
+                False,
+                "control_disabled",
+                "操控总开关默认关闭喵；请先在插件设置里打开 control_enabled，再打开 fight_enabled。",
+            )
+        if not as_bool(config.get("fight_enabled"), False):
+            return (
+                False,
+                "fight_disabled",
+                "刷关功能默认关闭喵；如需启用，请在插件设置里把 fight_enabled 打开（设为 true）。",
+            )
+        return True, "", ""
+
+    def _on_fight_event(self, job: FightJob, event: Any) -> None:
+        phase = getattr(getattr(event, "phase", None), "value", None)
+        run_id = sanitize_maa_text(str(getattr(event, "run_id", "") or ""), limit=16)
+        if run_id and not job.run_id:
+            job.run_id = run_id
+        if phase == "started":
+            self._push_sync(
+                [_text(
+                    f"开始刷「{job.request.stage}」啦喵"
+                    f"（目标 {job.request.times} 把，理智药上限 {job.request.medicine}）。"
+                )],
+                source="arknights_fight_probe",
+                visibility=("chat",),
+                ai_behavior="read",
+                priority=2,
+                dedupe_key=f"fight:{job.job_id}:start",
+            )
+        elif phase == "progress":
+            detail = getattr(event, "detail", None)
+            if isinstance(detail, Mapping) and detail.get("what") == "UseMedicine":
+                self._fight_med_seq += 1
+                used = detail.get("medicine_used", 0)
+                self._push_sync(
+                    [_text(
+                        f"刷「{job.request.stage}」吃了个理智药喵"
+                        f"（已用 {used}/{job.request.medicine}）。"
+                    )],
+                    source="arknights_fight_probe",
+                    visibility=("chat",),
+                    ai_behavior="read",
+                    priority=2,
+                    dedupe_key=f"fight:{job.job_id}:med:{self._fight_med_seq}",
+                )
+
+    def _ensure_fight_worker(self) -> None:
+        loop = asyncio.get_running_loop()
+        worker = self._fight_worker
+        if worker is not None and not worker.done():
+            try:
+                if worker.get_loop() is loop:
+                    return
+            except Exception:  # noqa: BLE001
+                pass
+            if self._fight_queue.running is not None:
+                self._fight_queue.finish(
+                    self._fight_queue.running,
+                    state=FightJobState.FAILED,
+                    error_code="task.interrupted",
+                )
+        self._fight_worker = loop.create_task(
+            self._fight_worker_main(),
+            name="arknights-fight-worker",
+        )
+
+    async def _fight_worker_main(self) -> None:
+        try:
+            while self._fight_queue.pending_count > 0:
+                gates_ok, reason, _msg = self._fight_gates_open()
+                if not gates_ok:
+                    self._fight_queue.abort_pending(reason)
+                    break
+                job = self._fight_queue.start_next()
+                if job is None:
+                    break
+                ok_to_continue = await self._run_fight_job(job)
+                if not ok_to_continue:
+                    self._fight_queue.abort_pending("prior_failure")
+                    break
+        except asyncio.CancelledError:
+            if self._fight_queue.running is not None:
+                self._fight_queue.finish(
+                    self._fight_queue.running,
+                    state=FightJobState.FAILED,
+                    error_code="task.interrupted",
+                )
+            self._fight_queue.abort_pending("shutdown")
+            raise
+
+    async def _run_fight_job(self, job: FightJob) -> bool:
+        run_task = getattr(self._runtime, "run_task", None)
+        if not callable(run_task):
+            self._fight_queue.finish(
+                job,
+                state=FightJobState.FAILED,
+                error_code="task.engine_error",
+            )
+            return False
+        try:
+            result = await run_task(
+                "Fight",
+                client_type="Official",
+                confirm=True,
+                fight=job.request,
+                on_status=lambda ev: self._on_fight_event(job, ev),
+            )
+        except EngineError as exc:
+            code = exc.code.value if exc.code else "task.engine_error"
+            self._fight_queue.finish(job, state=FightJobState.FAILED, error_code=code)
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            await self._push(
+                parts,
+                source="arknights_fight_probe",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+                dedupe_key=f"fight:{job.job_id}:err:{code}",
+            )
+            return False
+        except Exception:  # noqa: BLE001
+            logger.exception("fight job %s raised non-EngineError", job.job_id)
+            self._fight_queue.finish(
+                job,
+                state=FightJobState.FAILED,
+                error_code="task.engine_error",
+            )
+            await self._push(
+                [_text(f"刷「{job.request.stage}」时出了点意外喵，后面的排队我也先取消了。")],
+                source="arknights_fight_probe",
+                visibility=("chat",),
+                ai_behavior="respond",
+                priority=4,
+                dedupe_key=f"fight:{job.job_id}:err:unexpected",
+            )
+            return False
+
+        job.run_id = sanitize_maa_text(str(getattr(result, "run_id", "") or ""), limit=16)
+        summary = getattr(result, "fight", None)
+        status_str = str(getattr(result, "status", "succeeded"))
+        battles = summary.battles_done if summary is not None else 0
+        med_used = summary.medicine_used if summary is not None else 0
+        if status_str == "stopped":
+            self._fight_queue.finish(job, state=FightJobState.STOPPED, summary=summary)
+            text = (
+                f"「{job.request.stage}」已停下喵：已打 {battles}/{job.request.times} 把，"
+                f"用了 {med_used} 个理智药。"
+            )
+            await self._push(
+                [_text(text)],
+                source="arknights_fight_probe",
+                visibility=("chat",),
+                ai_behavior="respond",
+                priority=3,
+                dedupe_key=f"fight:{job.job_id}:done",
+            )
+            return True
+
+        self._fight_queue.finish(job, state=FightJobState.SUCCEEDED, summary=summary)
+        text = (
+            f"「{job.request.stage}」刷完啦喵：打了 {battles}/{job.request.times} 把，"
+            f"用了 {med_used} 个理智药。"
+        )
+        await self._push(
+            [_text(text)],
+            source="arknights_fight_probe",
+            visibility=("chat",),
+            ai_behavior="respond",
+            priority=3,
+            dedupe_key=f"fight:{job.job_id}:done",
+        )
+        return True
+
+    def cancel_fight_worker_nowait(self) -> None:
+        """关机前立刻清空等待队列并取消后台刷关 worker（不阻塞）。"""
+        self._fight_queue.abort_pending("shutdown")
+        worker = self._fight_worker
+        if worker is not None and not worker.done():
+            try:
+                worker.cancel()
+            except RuntimeError:
+                pass
+
+    async def handle_fight(
+        self,
+        *,
+        action: str = "submit",
+        stage: str = "",
+        times: Any = 1,
+        medicine: Any = 0,
+        confirm: bool = False,
+        job_id: str = "",
+    ) -> StatusOutcome:
+        """（实验性）白名单关卡串行刷关入口：``submit`` / ``status`` / ``cancel``。"""
+        act = str(action or "submit").strip().lower()
+        diagnostics: dict[str, Any] = {"action": act}
+
+        if act == "status":
+            q = self._fight_queue.snapshot()
+            running = q["running"]
+            pending = q["pending"]
+            if running is not None:
+                text = (
+                    f"正在刷「{running['stage']}」（目标 {running['times']} 把，"
+                    f"理智药上限 {running['medicine']}）；排队中 {len(pending)} 个喵。"
+                )
+            elif pending:
+                text = f"队列里有 {len(pending)} 个刷关任务等着跑喵。"
+            else:
+                text = "当前没有运行中或排队的刷关任务喵。"
+            diagnostics["queue"] = q
+            return StatusOutcome(
+                ok=True,
+                snapshot=self._snapshot(),
+                parts=(_text(text),),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=("status",),
+            )
+
+        if act == "cancel":
+            target_id = sanitize_maa_text(str(job_id or "").strip(), limit=16) or None
+            cancelled, running_job = self._fight_queue.cancel(target_id, reason="user")
+            stop_sent = False
+            if running_job is not None:
+                stop_task = getattr(self._runtime, "stop_task", None)
+                if callable(stop_task):
+                    try:
+                        stop_sent = bool(await stop_task("user"))
+                    except Exception:  # noqa: BLE001
+                        logger.debug("stop_task failed during fight cancel", exc_info=True)
+            if stop_sent and cancelled:
+                text = (
+                    f"已叫停正在刷的「{running_job.request.stage}」，"
+                    f"并取消了 {len(cancelled)} 个排队任务喵。"
+                )
+            elif stop_sent and running_job is not None:
+                text = f"已叫停正在刷的「{running_job.request.stage}」喵，等引擎收尾。"
+            elif cancelled:
+                text = f"已取消 {len(cancelled)} 个排队的刷关任务喵。"
+            else:
+                text = "当前没有可取消的刷关任务喵。"
+            if stop_sent or cancelled:
+                await self._push(
+                    [_text(text)],
+                    source="arknights_fight_probe",
+                    visibility=("chat",),
+                    ai_behavior="read",
+                    priority=3,
+                )
+            diagnostics.update({
+                "cancelled": [j.job_id for j in cancelled],
+                "stop_sent": stop_sent,
+                "running_job_id": running_job.job_id if running_job is not None else "",
+            })
+            return StatusOutcome(
+                ok=True,
+                snapshot=self._snapshot(),
+                parts=(_text(text),),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=("cancel",),
+            )
+
+        if act != "submit":
+            exc = TaskParamsInvalid(task_type="Fight", reason="bad_action")
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_fight_probe",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({"pushed": pushed, "reason": reason, "error_code": exc.code.value})
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        gates_ok, gate_reason, gate_text = self._fight_gates_open()
+        if not gates_ok:
+            diagnostics["reason"] = gate_reason
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=(_text(gate_text),),
+                user_text=gate_text,
+                diagnostics=diagnostics,
+            )
+
+        run_task = getattr(self._runtime, "run_task", None)
+        if not callable(run_task):
+            diagnostics["reason"] = "task_not_supported"
+            text = "当前引擎运行时还不支持刷关任务下发喵。"
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=(_text(text),),
+                user_text=text,
+                diagnostics=diagnostics,
+            )
+
+        confirm_flag = as_bool(confirm, False)
+        diagnostics["confirm"] = confirm_flag
+        try:
+            if not confirm_flag:
+                raise TaskParamsInvalid(task_type="Fight", reason="confirm_required")
+            if resolve_connect_spec(self._config()).mode == "win32":
+                raise TaskParamsInvalid(task_type="Fight", reason="mode_unsupported")
+            req = FightRequest.parse(stage, times, medicine, task_type="Fight")
+            job, pos = self._fight_queue.submit(req)
+        except EngineError as exc:
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_fight_probe",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": reason,
+                "error_code": exc.code.value if exc.code else None,
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        self._ensure_fight_worker()
+        text = (
+            f"已把「{req.stage}」×{req.times}（理智药上限 {req.medicine}，源石=0）"
+            f"放进刷关队列啦喵（编号 {job.job_id}，排第 {pos} 位）。"
+        )
+        parts = [_text(text)]
+        pushed, reason = await self._push(
+            parts,
+            source="arknights_fight_probe",
+            visibility=("chat",),
+            ai_behavior="read",
+            priority=2,
+            dedupe_key=f"fight:{job.job_id}:queued",
+        )
+        diagnostics.update({
+            "pushed": pushed,
+            "reason": reason,
+            "job_id": job.job_id,
+            "position": pos,
+            "stage": req.stage,
+            "times": req.times,
+            "medicine": req.medicine,
+        })
+        return StatusOutcome(
+            ok=True,
+            snapshot=self._snapshot(),
+            parts=tuple(parts),
+            user_text=text,
+            diagnostics=diagnostics,
+            steps=("enqueued",),
         )
 
     async def handle_engine_repair(self, *, clean: bool = False) -> StatusOutcome:
@@ -2614,19 +3020,64 @@ class CompanionService:
             el = raw_task.get("elapsed_s")
             if isinstance(el, (int, float)) and not isinstance(el, bool) and math.isfinite(float(el)):
                 safe_task["elapsed_s"] = round(float(el), 3)
+            raw_fight = raw_task.get("fight")
+            if isinstance(raw_fight, Mapping):
+                safe_fight: dict[str, Any] = {}
+                for fk_str, flim in (("stage", 16), ("observed_stage", 16)):
+                    fv = raw_fight.get(fk_str)
+                    if isinstance(fv, str):
+                        safe_fight[fk_str] = sanitize_maa_text(fv, limit=flim)
+                for fk_int in (
+                    "times_requested",
+                    "battles_done",
+                    "medicine_used",
+                    "expiring_used",
+                    "drop_errors",
+                ):
+                    fvi = raw_fight.get(fk_int)
+                    if isinstance(fvi, int) and not isinstance(fvi, bool):
+                        safe_fight[fk_int] = fvi
+                sb = raw_fight.get("sanity_before")
+                if sb is None or (isinstance(sb, int) and not isinstance(sb, bool)):
+                    safe_fight["sanity_before"] = sb
+                if safe_fight:
+                    safe_task["fight"] = safe_fight
             raw_last = raw_task.get("last")
             if isinstance(raw_last, Mapping):
-                safe_task["last"] = {
+                safe_last: dict[str, Any] = {
                     "run_id": sanitize_maa_text(str(raw_last.get("run_id") or ""), limit=16),
                     "task_type": sanitize_maa_text(str(raw_last.get("task_type") or ""), limit=32),
                     "status": sanitize_maa_text(str(raw_last.get("status") or ""), limit=16),
                     "stage": sanitize_maa_text(str(raw_last.get("stage") or ""), limit=64),
                 }
+                raw_last_fight = raw_last.get("fight")
+                if isinstance(raw_last_fight, Mapping):
+                    safe_last["fight"] = {
+                        "battles_done": (
+                            raw_last_fight["battles_done"]
+                            if isinstance(raw_last_fight.get("battles_done"), int)
+                            and not isinstance(raw_last_fight.get("battles_done"), bool)
+                            else 0
+                        ),
+                        "medicine_used": (
+                            raw_last_fight["medicine_used"]
+                            if isinstance(raw_last_fight.get("medicine_used"), int)
+                            and not isinstance(raw_last_fight.get("medicine_used"), bool)
+                            else 0
+                        ),
+                        "stop_reason": sanitize_maa_text(
+                            str(raw_last_fight.get("stop_reason") or ""),
+                            limit=32,
+                        ),
+                    }
+                safe_task["last"] = safe_last
             raw_err = raw_task.get("error")
             if isinstance(raw_err, Mapping) and raw_err.get("code"):
                 safe_task["error_code"] = sanitize_maa_text(str(raw_err.get("code")), limit=64)
             if safe_task:
                 safe["task"] = safe_task
+
+        safe["fight_queue"] = self._fight_queue.snapshot()
 
         # extras 下发结果：None（这次连接没配）/ {"keys", "dispatched", "error"}。
         # 这是"配了 MuMu12 却没生效"在用户侧的**唯一可见证据**（C 侧 void + 静默 return，

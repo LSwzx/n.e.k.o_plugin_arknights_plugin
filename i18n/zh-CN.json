@@ -51,7 +51,8 @@
   "memory.ready": "已记录",
   "memory.none": "暂无",
   "config.connectMode": "连接模式",
-  "config.controlEnabled": "实验性操控试金石",
+  "config.controlEnabled": "实验性操控总开关",
+  "config.fightEnabled": "实验性白名单刷关",
   "config.connectModeAdb": "ADB（模拟器/设备）",
   "config.connectModeWin32": "Win32（PC 端 · 实验性）",
   "config.win32WindowTitle": "PC 端窗口标题",
@@ -62,5 +63,5 @@
   "config.inlineLimit": "内联图片上限",
   "config.enabled": "开启",
   "config.disabled": "关闭",
-  "footer.readonlyTip": "当前面板为只读陪玩视图，不执行任何战斗、基建或代打操作；修改连接与下载参数请前往插件「配置」页。"
+  "footer.readonlyTip": "当前面板为只读陪玩视图，不直接发起操控或刷关任务；修改连接、操控开关与下载参数请前往插件「配置」页。"
 }

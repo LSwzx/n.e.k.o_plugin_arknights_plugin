@@ -11,10 +11,14 @@
 # 切换后需重载插件以切换 PC 端差分资源。
 connect_mode = "adb"
 
-# 是否启用实验性操控试金石任务（默认 false = 纯只读）。
+# 是否启用实验性操控总开关（默认 false = 纯只读）。
 # 开启后才允许通过 arknights_task_probe 下发 StartUp（回到主界面，不启动游戏/不换账号）
-# 或 ADB 模式下带 confirm=true 的 CloseDown；绝不代打。
+# 或 ADB 模式下带 confirm=true 的 CloseDown，也是 fight_enabled 的前置总开关。
 control_enabled = false
+
+# 是否启用实验性白名单刷关队列（默认 false；需同时打开 control_enabled = true）。
+# 开启后才允许通过 arknights_fight_probe 提交白名单关卡刷关任务（仅 ADB、需 confirm=true、固定 stone=0）。
+fight_enabled = false
 
 # 模拟器 / 设备的 ADB 地址，形如 "127.0.0.1:5555"。
 # **留空就是不连**：不会回落到 5555 —— 各家模拟器、同一家不同版本的端口都不一样，
