@@ -583,6 +583,27 @@ def _samples() -> list[tuple[str, Any]]:
         "task.interrupted",
         E.TaskInterrupted(task_type="StartUp", run_id="abcd1234", task_id=1, stage="StartUpBegin"),
     ))
+    out.append((
+        "task.stage_not_allowed",
+        E.TaskStageNotAllowed(
+            task_type="Fight",
+            stage="H7-4",
+            reason="not_in_allowlist",
+            allowlist=("1-7", "CE-5"),
+        ),
+    ))
+    out.append((
+        "task.medicine_over_cap",
+        E.TaskMedicineOverCap(task_type="Fight", requested=5, cap=3, used=0, phase="preflight"),
+    ))
+    out.append((
+        "task.queue_full",
+        E.TaskQueueFull(task_type="Fight", pending=3, max_pending=3),
+    ))
+    out.append((
+        "task.sanity_insufficient",
+        E.TaskSanityInsufficient(task_type="Fight", run_id="abcd1234", stage="1-7", sanity_before=5),
+    ))
     return out
 
 
@@ -638,6 +659,10 @@ _ACTION_RULES: dict[str, tuple[tuple[str, ...], ...]] = {
     "task.link_lost": (("arknights_reconnect",),),
     "task.engine_error": (("arknights_status",), ("重试",)),
     "task.interrupted": (("确认后再试",),),
+    "task.stage_not_allowed": (("1-7",), ("别的关我不接",)),
+    "task.medicine_over_cap": (("上限",), ("源石",)),
+    "task.queue_full": (("arknights_fight_probe",), ("cancel",)),
+    "task.sanity_insufficient": (("理智",), ("源石",)),
 }
 
 #: S02 的**负向**锁：这些词一旦出现就说明归因猜错了。
@@ -674,6 +699,9 @@ _RESPOND_CODES = frozenset({
     "task.timeout",
     "task.link_lost",
     "task.engine_error",
+    "task.stage_not_allowed",
+    "task.medicine_over_cap",
+    "task.sanity_insufficient",
 })
 #: §3.5.1「priority」列，逐码抄下来；带 kind 的码只在**表里显式点名**的地方例外。
 _PRIORITY: dict[str, int] = {
@@ -714,6 +742,10 @@ _PRIORITY: dict[str, int] = {
     "task.link_lost": 5,
     "task.engine_error": 4,
     "task.interrupted": 3,
+    "task.stage_not_allowed": 6,
+    "task.medicine_over_cap": 6,
+    "task.queue_full": 3,
+    "task.sanity_insufficient": 3,
     "guard.task_not_allowed": 6,
     "guard.engine_not_ready": 3,
 }

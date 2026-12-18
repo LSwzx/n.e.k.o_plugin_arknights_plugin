@@ -228,7 +228,7 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
     ),
     # --- 门禁（安全边界，不是故障） ---
     ErrorCode.TASK_NOT_ALLOWED: ErrorCopy(
-        text="这个我不能做喵（战斗、刷本这类我不代打；目前只放行不耗理智的试金石任务）",
+        text="这个我不能做喵（基建、招募、商店这类我不代打；刷关只放行你确认过的白名单关卡）",
         hint="",
         ai_behavior="respond",
         priority=6,
@@ -291,16 +291,16 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
         ai_behavior="respond",
         priority=4,
     ),
-    # --- 操控任务（试金石任务） ---
+    # --- 操控任务（试金石任务与 Fight 刷关） ---
     ErrorCode.TASK_PARAMS_INVALID: ErrorCopy(
         text="这个任务的参数我不收喵（超出了允许范围）",
-        hint="只认白名单里的任务和参数；账号、关卡、理智药这类我一律不接。",
+        hint="只认白名单里的任务和参数；账号我一律不接；关卡和理智药只认白名单和上限。",
         ai_behavior="respond",
         priority=6,
     ),
     ErrorCode.TASK_BUSY: ErrorCopy(
         text="上一件事还没收尾喵（{task_type}）",
-        hint="等它结束再试；停止入口会在后续版本提供。",
+        hint="等它结束再试；刷关任务可以用 arknights_fight_probe 的 cancel 停掉。",
         ai_behavior="read",
         priority=3,
     ),
@@ -339,6 +339,30 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
         text="「{task_type}」被中途打断了喵（不是我主动停的）",
         hint="看看是不是有别的操作动了引擎；确认后再试。",
         ai_behavior="read",
+        priority=3,
+    ),
+    ErrorCode.TASK_STAGE_NOT_ALLOWED: ErrorCopy(
+        text="这一关「{stage}」不在我能刷的名单里喵",
+        hint="只放行这些关卡：{allowlist}；别的关我不接。",
+        ai_behavior="respond",
+        priority=6,
+    ),
+    ErrorCode.TASK_MEDICINE_OVER_CAP: ErrorCopy(
+        text="理智药一次我最多只用 {cap} 个喵（要的是 {requested} 个）",
+        hint="把 medicine 调到上限以内再来；源石我一律不碰。",
+        ai_behavior="respond",
+        priority=6,
+    ),
+    ErrorCode.TASK_QUEUE_FULL: ErrorCopy(
+        text="排队的刷关任务已经满了喵（最多排 {max_pending} 个）",
+        hint="等前面的打完，或者先用 arknights_fight_probe 的 cancel 取消再提交。",
+        ai_behavior="read",
+        priority=3,
+    ),
+    ErrorCode.TASK_SANITY_INSUFFICIENT: ErrorCopy(
+        text="理智不够，「{task_type}」一把都没打成喵",
+        hint="等理智回复，或者把 medicine 调高一点（不超过上限）再来；源石我不碰。",
+        ai_behavior="respond",
         priority=3,
     ),
 }
@@ -491,6 +515,24 @@ def render_error(
         task_type=sanitize_maa_text(str(getattr(exc, "task_type", "") or "任务"), limit=32),
         stage=sanitize_maa_text(str(getattr(exc, "stage", "") or "未知"), limit=64),
         reason=sanitize_maa_text(str(getattr(exc, "reason", "") or "未知"), limit=32),
+        allowlist=" / ".join(
+            sanitize_maa_text(str(x), limit=16) for x in getattr(exc, "allowlist", ())
+        ) or "…",
+        requested=(
+            "?"
+            if getattr(exc, "requested", None) is None or getattr(exc, "requested", None) == ""
+            else str(getattr(exc, "requested"))
+        ),
+        cap=(
+            "?"
+            if getattr(exc, "cap", None) is None or getattr(exc, "cap", None) == ""
+            else str(getattr(exc, "cap"))
+        ),
+        max_pending=(
+            "?"
+            if getattr(exc, "max_pending", None) is None or getattr(exc, "max_pending", None) == ""
+            else str(getattr(exc, "max_pending"))
+        ),
     )
 
     parts: list[MessagePart] = []

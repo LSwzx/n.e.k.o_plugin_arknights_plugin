@@ -82,6 +82,10 @@ __all__ = [
     "TaskLinkLost",
     "TaskEngineError",
     "TaskInterrupted",
+    "TaskStageNotAllowed",
+    "TaskMedicineOverCap",
+    "TaskQueueFull",
+    "TaskSanityInsufficient",
 ]
 
 
@@ -143,6 +147,10 @@ class ErrorCode(enum.Enum):
     TASK_LINK_LOST: Final = "task.link_lost"
     TASK_ENGINE_ERROR: Final = "task.engine_error"
     TASK_INTERRUPTED: Final = "task.interrupted"
+    TASK_STAGE_NOT_ALLOWED: Final = "task.stage_not_allowed"
+    TASK_MEDICINE_OVER_CAP: Final = "task.medicine_over_cap"
+    TASK_QUEUE_FULL: Final = "task.queue_full"
+    TASK_SANITY_INSUFFICIENT: Final = "task.sanity_insufficient"
 
 
 # ---------------------------------------------------------------------------
@@ -238,6 +246,10 @@ TASK_CODES: Final[frozenset[ErrorCode]] = frozenset({
     ErrorCode.TASK_LINK_LOST,
     ErrorCode.TASK_ENGINE_ERROR,
     ErrorCode.TASK_INTERRUPTED,
+    ErrorCode.TASK_STAGE_NOT_ALLOWED,
+    ErrorCode.TASK_MEDICINE_OVER_CAP,
+    ErrorCode.TASK_QUEUE_FULL,
+    ErrorCode.TASK_SANITY_INSUFFICIENT,
 })
 """操控任务家族（独立于 ``CAPTURE_CODES``）。"""
 
@@ -1101,4 +1113,99 @@ class TaskInterrupted(EngineError):
             run_id=run_id,
             task_id=int(task_id),
             stage=stage,
+        )
+
+
+class TaskStageNotAllowed(EngineError):
+    """刷关关卡为空、格式非法、不在白名单内，或运行期回传关卡漂移。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_STAGE_NOT_ALLOWED
+    _DISPLAY_FIELDS = ("task_type", "reason")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        stage: str,
+        reason: str,
+        allowlist: Sequence[str] = (),
+    ) -> None:
+        clipped_stage = str(stage)[:32]
+        super().__init__(
+            f"task stage not allowed: task_type={task_type!r} stage={clipped_stage!r} reason={reason!r}",
+            task_type=task_type,
+            stage=clipped_stage,
+            reason=reason,
+            allowlist=tuple(allowlist),
+        )
+
+
+class TaskMedicineOverCap(EngineError):
+    """理智药请求超过硬上限，或运行期实际耗药越界。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_MEDICINE_OVER_CAP
+    _DISPLAY_FIELDS = ("task_type", "requested", "cap", "phase")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        requested: int,
+        cap: int,
+        used: int = 0,
+        phase: str = "preflight",
+    ) -> None:
+        super().__init__(
+            f"task medicine over cap: task_type={task_type!r} requested={requested!r} "
+            f"cap={cap!r} used={used!r} phase={phase!r}",
+            task_type=task_type,
+            requested=int(requested),
+            cap=int(cap),
+            used=int(used),
+            phase=phase,
+        )
+
+
+class TaskQueueFull(EngineError):
+    """串行刷关队列等待位已满。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_QUEUE_FULL
+    _DISPLAY_FIELDS = ("task_type", "pending", "max_pending")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        pending: int,
+        max_pending: int,
+    ) -> None:
+        super().__init__(
+            f"task queue full: task_type={task_type!r} pending={pending!r} max_pending={max_pending!r}",
+            task_type=task_type,
+            pending=int(pending),
+            max_pending=int(max_pending),
+        )
+
+
+class TaskSanityInsufficient(EngineError):
+    """理智不足导致刷关一把未完成。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_SANITY_INSUFFICIENT
+    _DISPLAY_FIELDS = ("task_type", "stage")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str,
+        stage: str = "",
+        sanity_before: int | None = None,
+    ) -> None:
+        super().__init__(
+            f"task sanity insufficient: task_type={task_type!r} run_id={run_id!r} "
+            f"stage={stage!r} sanity_before={sanity_before!r}",
+            task_type=task_type,
+            run_id=run_id,
+            stage=stage,
+            sanity_before=sanity_before,
         )
