@@ -1385,3 +1385,15 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | L20 | `test_l20_startup_config_dump_failure_does_not_freeze_ready_and_retries` | test_lifecycle.py |
 | L21 | `test_l21_upload_wire_calls_host_with_keyword_only_mime` | test_lifecycle.py |
 | L22 | `test_l22_config_change_with_mapping_but_no_whitelisted_keys_keeps_current` | test_lifecycle.py |
+| TK16 | `test_tk16_fight_request_three_guardrails_and_param_builder` | test_task.py |
+| TK17 | `test_tk17_fight_happy_path_extra_info_and_summary` | test_task.py |
+| TK18 | `test_tk18_fight_runtime_guard_stage_mismatch_trips_and_stops` | test_task.py |
+| TK19 | `test_tk19_fight_runtime_guard_medicine_overrun_and_expiring_trips` | test_task.py |
+| TK20 | `test_tk20_fight_sanity_insufficient_zero_battles_raises` | test_task.py |
+| TK21 | `test_tk21_fight_partial_sanity_exhausted_returns_summary` | test_task.py |
+| TK22 | `test_tk22_fight_malformed_extra_info_never_crashes_or_leaks_item_name` | test_task.py |
+| TK23 | `test_tk23_fight_queue_serial_fifo_capacity_and_fail_stop` | test_task.py |
+| TK24 | `test_tk24_fight_cancel_pending_and_running_job` | test_task.py |
+| TK25 | `test_tk25_fight_entry_gates_confirm_win32_and_not_llm_tool` | test_task.py |
+| TK26 | `test_tk26_fight_task_probe_redirects_to_fight_entry_and_snapshot_safe` | test_task.py |
+| TK27 | `test_tk27_fight_shutdown_cancels_worker_and_readonly_unchanged` | test_task.py |

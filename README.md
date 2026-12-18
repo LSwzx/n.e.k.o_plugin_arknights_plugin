@@ -4,13 +4,13 @@
 插件进程内通过 `ctypes` 加载 [MaaAssistantArknights (MAA)](https://github.com/MaaAssistantArknights/MaaAssistantArknights)
 的 `MaaCore` 动态库，提供当前画面截图、引擎状态、关卡分析、肉鸽建议与陪玩记忆。
 
-> ⚠️ **安全边界：默认只读，本插件不代打。**
-> 不执行战斗、不改客户端、不注入、不修改内存，**也不调用** `LinkStart` / `Fight` /
-> `Infrast` / `Recruit` / `Mall` / `Award` / `Copilot` 等任何"会改变账号状态"的任务。
+> ⚠️ **安全边界：默认只读，实验性操控受多道门禁保护。**
+> 不改客户端、不注入、不修改内存，**也不调用** `LinkStart` / `Infrast` /
+> `Recruit` / `Mall` / `Award` / `Copilot` 等未放行任务。
 > 只读白名单仍是四项：`Screencap` / `OperBox` / `Depot` / `Debug`（`Recruit` 仍被显式排除）；
-> 另有独立成档的**两项实验性操控试金石任务**（`StartUp` 不启动游戏、不换账号，仅回到主界面；
-> `CloseDown` 仅 ADB 模式且须 `confirm=true`），默认受 `control_enabled = false` 门禁关闭，
-> 且入口 `arknights_task_probe` **不是** `llm_tool`（模型不可调用）。
+> 独立成档的操控入口均**不是** `llm_tool`（模型不可调用）且默认关闭：
+> 1. `arknights_task_probe`（受 `control_enabled = false` 门禁保护）：仅放行 `StartUp`（不启动游戏、不换账号，仅回到主界面）与 `CloseDown`（仅 ADB 模式且须 `confirm=true`）；
+> 2. `arknights_fight_probe`（受 `control_enabled = false` 与 `fight_enabled = false` 双门禁保护）：仅放行白名单关卡（`1-7` / `CE-5` / `LS-5` / `CA-5` / `SK-5` / `AP-5`）串行刷关，仅 ADB 模式、须 `confirm=true`、固定 `stone=0` / `expiring_medicine=0`、理智药上限 3、支持 `status` / `cancel` 与运行期熔断。
 >
 > **关于"点击"的准确说明**：`OperBox`（干员列表）与 `Depot`（仓库）的任务链由 MAA 在
 > 游戏内**点击或滑动**，用来打开对应页面并翻页识别。它们只做页面浏览与识别，不进入
@@ -217,12 +217,13 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 
 ## 配置
 
-配置有十六个键（`plugin.toml` 的 `[arknights]` 段，或插件设置页）：
+配置有十七个键（`plugin.toml` 的 `[arknights]` 段，或插件设置页）：
 
 ```toml
 [arknights]
 connect_mode = "adb"          # "adb"（模拟器/手机）或 "win32"（Windows PC 端，实验性，切换后需重载）
-control_enabled = false       # 实验性操控试金石开关（默认 false=纯只读；开启后仅放行 StartUp / 确认后的 CloseDown，绝不代打）
+control_enabled = false       # 实验性操控总开关（默认 false=纯只读；开启后允许 arknights_task_probe，也是 fight_enabled 前置总开关）
+fight_enabled = false         # 实验性白名单刷关队列开关（默认 false；需同时开启 control_enabled，仅 ADB 模式、固定 stone=0）
 adb_address = ""              # 模拟器地址，如 "127.0.0.1:5555"
 adb_path = ""                 # adb 可执行文件；留空用 MAA 内置的 adb
 adb_connect_config = "General"  # 连接配置名：General / MuMuEmulator12 / LDPlayer / …
