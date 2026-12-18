@@ -5,8 +5,8 @@
 * 只做「线程 → 事件循环」与「call_id → Future」两件事；
 * 所有超时、取消、迟到事件的处置都在本类，外部看不到线程；
 * **不推进 EngineState，不出文案，不碰 ctypes**（C 调用全部经由 ``wrapper``）；
-* 只读白名单的第一层守卫在本类（runtime 再防一层）；第二档「操控试金石」
-  （``CONTROL_TASK_SPECS``）独立成表，与只读白名单完全隔离。
+* 只读白名单的第一层守卫在本类（runtime 再防一层）；第二档「操控任务」
+  （``CONTROL_TASK_SPECS``，含 ``StartUp`` / ``CloseDown`` / ``Fight``）独立成表，与只读白名单完全隔离。
 
 三条结构性事实（决定了本文件的形状）
 ------------------------------------
@@ -60,13 +60,27 @@ from .errors import (
     TaskEngineError,
     TaskInterrupted,
     TaskLinkLost,
+    TaskMedicineOverCap,
     TaskNotAllowed,
     TaskParamsInvalid,
     TaskRejected,
+    TaskSanityInsufficient,
+    TaskStageNotAllowed,
     TaskTimeout,
     Win32AttachFailed,
     Win32AttachTimeout,
     Win32WindowNotFound,
+)
+from .fight import (
+    FIGHT_DEADLINE_CAP_S,
+    FIGHT_MEDICINE_CAP,
+    FIGHT_RUNTIME_GUARDS,
+    FIGHT_STAGE_ALLOWLIST,
+    FIGHT_STALL_S,
+    FightAccumulator,
+    FightRequest,
+    FightSummary,
+    build_fight_params,
 )
 from .wrapper import (
     PNG_SIGNATURE,
@@ -93,6 +107,8 @@ __all__ = [
     "TaskPhase",
     "TaskEvent",
     "TaskResult",
+    "FightRequest",
+    "FightSummary",
     "ResolutionStatus",
     "LinkState",
     "Resolution",
@@ -127,15 +143,17 @@ ALLOWED_CLIENT_TYPES: Final[frozenset[str]] = frozenset({"Official"})
 
 @dataclass(frozen=True, slots=True)
 class ControlTaskSpec:
-    """操控试金石任务规格：参数与超时硬编码，调用方不得覆盖。"""
+    """操控任务规格：参数与超时硬编码，调用方不得覆盖。"""
 
     task_type: str
-    risk: str                              # "low" | "disruptive"
+    risk: str                              # "low" | "disruptive" | "consumes_sanity"
     deadline_s: float                      # 整轮硬上限
     stall_s: float                         # 连续无任务事件多久算卡死
     fixed_params: Mapping[str, Any]        # 写死的参数，调用方不能覆盖
     adb_only: bool = False
     needs_confirm: bool = False
+    params_kind: str = ""                  # "" | "fight"
+    forward_client_type: bool = True
 
 
 CONTROL_TASK_SPECS: Final[Mapping[str, ControlTaskSpec]] = {
@@ -154,6 +172,17 @@ CONTROL_TASK_SPECS: Final[Mapping[str, ControlTaskSpec]] = {
         {"enable": True},
         adb_only=True,
         needs_confirm=True,
+    ),
+    "Fight": ControlTaskSpec(
+        "Fight",
+        "consumes_sanity",
+        FIGHT_DEADLINE_CAP_S,
+        FIGHT_STALL_S,
+        {},
+        adb_only=True,
+        needs_confirm=True,
+        params_kind="fight",
+        forward_client_type=False,
     ),
 }
 TASK_SETTLE_GRACE_S: Final[float] = 2.0      # 终态后等 AllTasksCompleted 的最长时间
@@ -181,6 +210,7 @@ class TaskPhase(enum.Enum):
     QUEUED = "queued"
     STARTED = "started"
     SUBTASK = "subtask"
+    PROGRESS = "progress"
     RECONNECTING = "reconnecting"
     COMPLETED = "completed"
     FAILED = "failed"
@@ -217,6 +247,7 @@ class TaskResult:
     events: int
     all_completed_seen: bool
     stop_confirmed: bool | None
+    fight: FightSummary | None = None
 
 
 @dataclass(slots=True)
@@ -238,6 +269,8 @@ class _TaskRun:
     stop_requested: bool = False
     all_completed_seen: bool = False
     gate_held: bool = False
+    fight: FightAccumulator | None = None
+    guard_reason: str = ""
 
 STATE_ABSENT: Final[str] = "absent"
 """``EngineState`` 七态之一（adapter 不能 import runtime：runtime 会 import adapter，成环）。
@@ -899,6 +932,12 @@ class MaaAdapter:
                 "all_completed_seen": last.all_completed_seen,
                 "stop_confirmed": last.stop_confirmed,
             }
+            if last.fight is not None:
+                last_dict["fight"] = {
+                    "battles_done": last.fight.battles_done,
+                    "medicine_used": last.fight.medicine_used,
+                    "stop_reason": last.fight.stop_reason,
+                }
         elapsed = 0.0
         if run is not None and self._loop is not None:
             try:
@@ -914,6 +953,7 @@ class MaaAdapter:
             "elapsed_s": round(elapsed, 3),
             "events": run.events if run is not None else 0,
             "stop_pending": stop_pending,
+            "fight": run.fight.snapshot() if (run is not None and run.fight is not None) else None,
             "last": last_dict,
         }
 
@@ -923,6 +963,8 @@ class MaaAdapter:
         client_type: str,
         confirm: bool,
         mode: str,
+        *,
+        fight: FightRequest | None = None,
     ) -> ControlTaskSpec:
         """P3 白名单与参数预检（0 次 C 调用）。"""
         spec = CONTROL_TASK_SPECS.get(task_type)
@@ -941,6 +983,24 @@ class MaaAdapter:
         if spec.adb_only and str(mode or "adb").strip().lower() == "win32":
             raise self._fault(
                 TaskParamsInvalid(task_type=task_type, reason="mode_unsupported")
+            )
+        if spec.params_kind == "fight":
+            if not isinstance(fight, FightRequest):
+                raise self._fault(
+                    TaskParamsInvalid(task_type=task_type, reason="fight_params_required")
+                )
+            try:
+                FightRequest.parse(
+                    fight.stage,
+                    fight.times,
+                    fight.medicine,
+                    task_type=task_type,
+                )
+            except EngineError as exc:
+                raise self._fault(exc) from None
+        elif fight is not None:
+            raise self._fault(
+                TaskParamsInvalid(task_type=task_type, reason="unexpected_fight_params")
             )
         return spec
 
@@ -1006,12 +1066,13 @@ class MaaAdapter:
         client_type: str = "Official",
         confirm: bool = False,
         mode: str = "adb",
+        fight: FightRequest | None = None,
         on_status: Callable[[TaskEvent], None] | None = None,
         deadline_s: float | None = None,
     ) -> TaskResult:
-        """下发并等待一个白名单试金石任务，回传结构化状态与终态结果。"""
+        """下发并等待一个白名单操控任务，回传结构化状态与终态结果。"""
         self.bind_loop()
-        spec = self._validate_control_task(task_type, client_type, confirm, mode)
+        spec = self._validate_control_task(task_type, client_type, confirm, mode, fight=fight)
         self._preflight_run(task_type)
         if not self._run_gate.acquire(blocking=False):
             active_id = self._run.run_id if self._run is not None else ""
@@ -1032,13 +1093,26 @@ class MaaAdapter:
             stopped_evt=asyncio.Event(),
             all_done_evt=asyncio.Event(),
             gate_held=True,
+            fight=FightAccumulator(fight) if fight is not None else None,
         )
         # 必须先登记 self._run 再 append/start（此后到 await 之前无 await，不会让出事件循环）。
         self._run = run
+        if spec.params_kind == "fight":
+            assert fight is not None
+            params_dict = build_fight_params(fight)
+        else:
+            params_dict = dict(spec.fixed_params)
+            if spec.forward_client_type:
+                params_dict["client_type"] = client_type
         params = json.dumps(
-            {**spec.fixed_params, "client_type": client_type},
+            params_dict,
             ensure_ascii=False,
             separators=(",", ":"),
+        )
+        eff_deadline = (
+            deadline_s
+            if deadline_s is not None
+            else (fight.deadline_s() if fight is not None else None)
         )
         try:
             task_id = self._wrapper.append_task(self._handle, task_type, params)
@@ -1053,7 +1127,7 @@ class MaaAdapter:
                 raise self._fault(
                     TaskBusy(task_type=task_type, reason="start_rejected", active_run_id="")
                 )
-            verdict = await self._wait_run(run, deadline_s)
+            verdict = await self._wait_run(run, eff_deadline)
             return await self._conclude(run, verdict)
         except asyncio.CancelledError:
             self._stop_quiet()
@@ -1151,8 +1225,44 @@ class MaaAdapter:
         kind, info = verdict
         loop = self._loop
         elapsed = max(0.0, (loop.time() - run.started_at) if loop is not None else 0.0)
+        if kind == "guard_trip":
+            await self._request_stop(run)
+            reason = str(info.get("reason") or run.guard_reason or "")
+            acc = run.fight
+            if reason == "stage_mismatch":
+                raise self._fault(
+                    TaskStageNotAllowed(
+                        task_type=run.task_type,
+                        stage=acc.observed_stage if acc is not None else "",
+                        reason="runtime_mismatch",
+                        allowlist=sorted(FIGHT_STAGE_ALLOWLIST),
+                    )
+                )
+            used = (acc.medicine_used + acc.expiring_used) if acc is not None else 0
+            requested = acc.req.medicine if acc is not None else 0
+            raise self._fault(
+                TaskMedicineOverCap(
+                    task_type=run.task_type,
+                    requested=requested,
+                    cap=FIGHT_MEDICINE_CAP,
+                    used=used,
+                    phase="runtime",
+                )
+            )
         if kind == "completed":
             await self._settle(run)
+            fight_summary: FightSummary | None = None
+            if run.fight is not None:
+                fight_summary = run.fight.summary(outcome="completed")
+                if fight_summary.battles_done == 0 and fight_summary.saw_sanity_prompt:
+                    raise self._fault(
+                        TaskSanityInsufficient(
+                            task_type=run.task_type,
+                            run_id=run.run_id,
+                            stage=fight_summary.stage,
+                            sanity_before=fight_summary.sanity_before,
+                        )
+                    )
             result = TaskResult(
                 run_id=run.run_id,
                 task_type=run.task_type,
@@ -1163,6 +1273,7 @@ class MaaAdapter:
                 events=run.events,
                 all_completed_seen=run.all_completed_seen,
                 stop_confirmed=None,
+                fight=fight_summary,
             )
             self._last_task = result
             return result
@@ -1179,6 +1290,9 @@ class MaaAdapter:
             )
         if kind == "stopped":
             if run.stop_requested:
+                fight_summary = (
+                    run.fight.summary(outcome="stopped") if run.fight is not None else None
+                )
                 result = TaskResult(
                     run_id=run.run_id,
                     task_type=run.task_type,
@@ -1189,6 +1303,7 @@ class MaaAdapter:
                     events=run.events,
                     all_completed_seen=run.all_completed_seen,
                     stop_confirmed=True,
+                    fight=fight_summary,
                 )
                 self._last_task = result
                 return result
@@ -1372,13 +1487,34 @@ class MaaAdapter:
             self._emit_task(run, TaskPhase.STARTED, msg)
         elif msg in (AsstMsg.SUB_TASK_START, AsstMsg.SUB_TASK_COMPLETED, AsstMsg.SUB_TASK_ERROR):
             subtask = str(raw.get("subtask") or "")
+            cand: str | None = None
             if subtask == "ProcessTask":
                 details = raw.get("details")
                 if isinstance(details, Mapping):
-                    cand = details.get("task")
-                    if isinstance(cand, str) and _STAGE_RE.fullmatch(cand):
+                    raw_cand = details.get("task")
+                    if isinstance(raw_cand, str) and _STAGE_RE.fullmatch(raw_cand):
+                        cand = raw_cand
                         run.stage = cand
+            if run.fight is not None:
+                if msg == AsstMsg.SUB_TASK_ERROR:
+                    run.fight.on_subtask_error(subtask)
+                elif cand is not None:
+                    run.fight.on_process_task(cand)
             self._emit_task(run, TaskPhase.SUBTASK, msg, detail={"subtask": subtask[:32]})
+        elif msg == AsstMsg.SUB_TASK_EXTRA_INFO and run.fight is not None:
+            what = event.what or ""
+            progress, guard = run.fight.on_extra(what, event.details)
+            if progress is not None:
+                self._emit_task(run, TaskPhase.PROGRESS, msg, detail=progress)
+            if guard and FIGHT_RUNTIME_GUARDS:
+                run.guard_reason = guard
+                self._emit_task(
+                    run,
+                    TaskPhase.FAILED,
+                    msg,
+                    detail={"why_code": f"guard_{guard}"},
+                )
+                self._resolve_task(run, "guard_trip", {"reason": guard})
         elif msg == AsstMsg.TASK_CHAIN_COMPLETED:
             self._emit_task(run, TaskPhase.COMPLETED, msg)
             self._resolve_task(run, "completed", {})
