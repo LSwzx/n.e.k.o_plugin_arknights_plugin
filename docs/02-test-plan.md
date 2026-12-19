@@ -1398,3 +1398,17 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | TK26 | `test_tk26_fight_task_probe_redirects_to_fight_entry_and_snapshot_safe` | test_task.py |
 | TK27 | `test_tk27_fight_shutdown_cancels_worker_and_readonly_unchanged` | test_task.py |
 | TK28 | `test_tk28_major_fixes_aclose_idle_mutex_stop_pending_and_session_binding` | test_task.py |
+| TK29 | `test_tk29_fight_intent_store_single_slot_ttl_and_atomic_take` | test_task.py |
+| TK30 | `test_tk30_cards_html_escape_actions_and_no_script` | test_task.py |
+| TK31 | `test_tk31_entry_contracts_llm_tool_and_ui_action_ids` | test_task.py |
+| TK32 | `test_tk32_fight_request_gates_zero_side_effects` | test_task.py |
+| TK33 | `test_tk33_fight_request_success_card_single_slot_and_fallback` | test_task.py |
+| TK34 | `test_tk34_fight_confirm_approve_reject_double_click_expired_and_bad_decision` | test_task.py |
+| TK35 | `test_tk35_fight_confirm_rechecks_and_no_revival` | test_task.py |
+| TK36 | `test_tk36_fight_confirm_session_binding_end_to_end` | test_task.py |
+| TK37 | `test_tk37_fight_panel_ui_submit_and_stop_scopes` | test_task.py |
+| TK38 | `test_tk38_fight_single_queue_all_three_origins_serial` | test_task.py |
+| TK39 | `test_tk39_dashboard_context_control_fight_events_and_intent_isolation` | test_task.py |
+| TK40 | `test_tk40_frontend_static_contracts_and_action_ids` | test_task.py |
+| TK41 | `test_tk41_source_scan_no_bypass_and_pure_imports` | test_task.py |
+| TK42 | `test_tk42_confirm_error_codes_copy_and_closed_reasons` | test_task.py |
