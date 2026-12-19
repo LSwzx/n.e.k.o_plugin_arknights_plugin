@@ -365,6 +365,18 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
         ai_behavior="respond",
         priority=3,
     ),
+    ErrorCode.TASK_CONFIRM_PENDING: ErrorCopy(
+        text="已经有一张刷关确认卡在等玩家点了喵（还剩 {expires_in_s} 秒）",
+        hint="先让玩家确认或取消那一张；不要重复发起，也不要替玩家点确认。",
+        ai_behavior="read",
+        priority=3,
+    ),
+    ErrorCode.TASK_CONFIRM_EXPIRED: ErrorCopy(
+        text="这张刷关确认卡已经失效了喵",
+        hint="确认卡只在 {ttl_s} 秒内有效、只能点一次；想刷的话请让我重新发起一张。",
+        ai_behavior="read",
+        priority=3,
+    ),
 }
 
 STATE_TEXT: Final[Mapping[str, str]] = {
@@ -532,6 +544,16 @@ def render_error(
             "?"
             if getattr(exc, "max_pending", None) is None or getattr(exc, "max_pending", None) == ""
             else str(getattr(exc, "max_pending"))
+        ),
+        expires_in_s=(
+            "?"
+            if getattr(exc, "expires_in_s", None) is None or getattr(exc, "expires_in_s", None) == ""
+            else str(getattr(exc, "expires_in_s"))
+        ),
+        ttl_s=(
+            "?"
+            if getattr(exc, "ttl_s", None) is None or getattr(exc, "ttl_s", None) == ""
+            else str(getattr(exc, "ttl_s"))
         ),
     )
 

@@ -86,6 +86,8 @@ __all__ = [
     "TaskMedicineOverCap",
     "TaskQueueFull",
     "TaskSanityInsufficient",
+    "TaskConfirmPending",
+    "TaskConfirmExpired",
 ]
 
 
@@ -151,6 +153,8 @@ class ErrorCode(enum.Enum):
     TASK_MEDICINE_OVER_CAP: Final = "task.medicine_over_cap"
     TASK_QUEUE_FULL: Final = "task.queue_full"
     TASK_SANITY_INSUFFICIENT: Final = "task.sanity_insufficient"
+    TASK_CONFIRM_PENDING: Final = "task.confirm_pending"
+    TASK_CONFIRM_EXPIRED: Final = "task.confirm_expired"
 
 
 # ---------------------------------------------------------------------------
@@ -250,6 +254,8 @@ TASK_CODES: Final[frozenset[ErrorCode]] = frozenset({
     ErrorCode.TASK_MEDICINE_OVER_CAP,
     ErrorCode.TASK_QUEUE_FULL,
     ErrorCode.TASK_SANITY_INSUFFICIENT,
+    ErrorCode.TASK_CONFIRM_PENDING,
+    ErrorCode.TASK_CONFIRM_EXPIRED,
 })
 """操控任务家族（独立于 ``CAPTURE_CODES``）。"""
 
@@ -1208,4 +1214,46 @@ class TaskSanityInsufficient(EngineError):
             run_id=run_id,
             stage=stage,
             sanity_before=sanity_before,
+        )
+
+
+class TaskConfirmPending(EngineError):
+    """当前已有一张未过期的刷关确认卡在等玩家点击（单槽拒重发）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_CONFIRM_PENDING
+    _DISPLAY_FIELDS = ("task_type", "expires_in_s")
+
+    def __init__(self, *, task_type: str, expires_in_s: int) -> None:
+        super().__init__(
+            f"task confirm pending: task_type={task_type!r} expires_in_s={expires_in_s!r}",
+            task_type=task_type,
+            expires_in_s=int(expires_in_s),
+        )
+
+
+class TaskConfirmExpired(EngineError):
+    """确认卡不存在、已处理、已过期或设备会话已变化。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_CONFIRM_EXPIRED
+    _DISPLAY_FIELDS = ("task_type", "reason")
+    VALID_REASONS: ClassVar[frozenset[str]] = frozenset({
+        "unknown",
+        "resolved",
+        "expired",
+        "session_changed",
+    })
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        reason: str,
+        ttl_s: int = 120,
+    ) -> None:
+        safe_reason = reason if reason in self.VALID_REASONS else "unknown"
+        super().__init__(
+            f"task confirm expired: task_type={task_type!r} reason={safe_reason!r} ttl_s={ttl_s!r}",
+            task_type=task_type,
+            reason=safe_reason,
+            ttl_s=int(ttl_s),
         )

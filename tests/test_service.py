@@ -604,6 +604,14 @@ def _samples() -> list[tuple[str, Any]]:
         "task.sanity_insufficient",
         E.TaskSanityInsufficient(task_type="Fight", run_id="abcd1234", stage="1-7", sanity_before=5),
     ))
+    out.append((
+        "task.confirm_pending",
+        E.TaskConfirmPending(task_type="Fight", expires_in_s=88),
+    ))
+    out.append((
+        "task.confirm_expired",
+        E.TaskConfirmExpired(task_type="Fight", reason="expired", ttl_s=120),
+    ))
     return out
 
 
@@ -663,6 +671,8 @@ _ACTION_RULES: dict[str, tuple[tuple[str, ...], ...]] = {
     "task.medicine_over_cap": (("上限",), ("源石",)),
     "task.queue_full": (("arknights_fight_probe",), ("cancel",)),
     "task.sanity_insufficient": (("理智",), ("源石",)),
+    "task.confirm_pending": (("确认",), ("不要重复",)),
+    "task.confirm_expired": (("重新发起",), ("有效",)),
 }
 
 #: S02 的**负向**锁：这些词一旦出现就说明归因猜错了。
@@ -746,6 +756,8 @@ _PRIORITY: dict[str, int] = {
     "task.medicine_over_cap": 6,
     "task.queue_full": 3,
     "task.sanity_insufficient": 3,
+    "task.confirm_pending": 3,
+    "task.confirm_expired": 3,
     "guard.task_not_allowed": 6,
     "guard.engine_not_ready": 3,
 }
