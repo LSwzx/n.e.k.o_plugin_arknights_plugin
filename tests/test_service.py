@@ -3426,7 +3426,7 @@ async def test_s33_config_schema_and_readonly_hosted_ui_panel():
                 f"字段 {key} 缺少 {i18n_field} 中英文文案"
             )
 
-    # 2) plugin.toml Hosted UI 声明：最小只读权限，无 action:call
+    # 2) plugin.toml Hosted UI 声明：只读展示 + 刷关操控动作（需 action:call）
     ui_cfg = manifest.get("plugin", {}).get("ui", {})
     assert ui_cfg.get("enabled") is True
     panels = ui_cfg.get("panel", [])
@@ -3435,7 +3435,7 @@ async def test_s33_config_schema_and_readonly_hosted_ui_panel():
     assert panel.get("id") == "companion"
     assert panel.get("entry") == "ui/panel.tsx"
     assert panel.get("context") == "dashboard"
-    assert panel.get("permissions") == ["state:read", "config:read"]
+    assert panel.get("permissions") == ["state:read", "config:read", "action:call"]
 
     # 3) ui/panel.tsx 仅从 @neko/plugin-ui 导入，且全部 t(...) key 在 zh-CN / en 中存在
     tsx_path = PLUGIN_ROOT / "ui" / "panel.tsx"
