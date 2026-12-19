@@ -79,14 +79,6 @@ from ..maa.fight import (
     FightQueue,
     FightRequest,
 )
-from .cards import confirm_card_actions, render_confirm_card, render_resolved_card
-from .fight_intent import (
-    FIGHT_EVENTS_RING,
-    FIGHT_INTENT_TTL_S,
-    FightIntent,
-    FightIntentStore,
-    IntentState,
-)
 from ..maa.win32 import (
     DEFAULT_WIN32_KEYBOARD_METHOD,
     DEFAULT_WIN32_MOUSE_METHOD,
@@ -97,6 +89,7 @@ from ..maa.win32 import (
     WIN32_SCREENCAP_METHODS,
     Win32ConnectParams,
 )
+from .cards import confirm_card_actions, render_confirm_card, render_resolved_card
 from .copy import (
     _PROGRESS_PHASE_TEXT,
     DEFAULT_LOAD_TIMEOUT,
@@ -110,6 +103,13 @@ from .copy import (
     _text,
     push_meta,
     render_error,
+)
+from .fight_intent import (
+    FIGHT_EVENTS_RING,
+    FIGHT_INTENT_TTL_S,
+    FightIntent,
+    FightIntentStore,
+    IntentState,
 )
 from .kb import (
     _PRTS_SYNC_LOCK,

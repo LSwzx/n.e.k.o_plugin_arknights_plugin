@@ -131,9 +131,10 @@ class FightIntentStore:
             if raw_id:
                 for item in self._recent:
                     if secrets.compare_digest(item.intent_id, raw_id):
+                        reason = "expired" if item.state is IntentState.EXPIRED else "resolved"
                         raise TaskConfirmExpired(
                             task_type="Fight",
-                            reason="resolved",
+                            reason=reason,
                             ttl_s=int(self._ttl),
                         )
             raise TaskConfirmExpired(

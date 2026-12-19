@@ -20,11 +20,13 @@
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import ctypes
 import importlib
 import importlib.util
 import json
+import re
 import sys
 import tempfile
 import types
@@ -1776,6 +1778,925 @@ async def test_tk28_major_fixes_aclose_idle_mutex_stop_pending_and_session_bindi
         assert srt.ran == ["1-7"]
         recent = [(j["stage"], j["state"], j["cancel_reason"]) for j in svc._fight_queue.snapshot()["recent"]]
         assert ("CE-5", "cancelled", "session_changed") in recent
+
+
+def _intent_mod() -> Any:
+    _ensure_stub_pkg()
+    return importlib.import_module("arknights_plugin.companion.fight_intent")
+
+
+def _cards_mod() -> Any:
+    _ensure_stub_pkg()
+    return importlib.import_module("arknights_plugin.companion.cards")
+
+
+def _load_plugin_module(tag: str) -> Any:
+    fake_sdk.install()
+    spec = importlib.util.spec_from_file_location(
+        f"arknights_plugin._entry_{tag}",
+        PLUGIN_ROOT / "__init__.py",
+        submodule_search_locations=[str(PLUGIN_ROOT)],
+    )
+    assert spec is not None and spec.loader is not None
+    plugin_mod = importlib.util.module_from_spec(spec)
+    plugin_mod.__package__ = "arknights_plugin"
+    spec.loader.exec_module(plugin_mod)
+    return plugin_mod
+
+
+@case("TK29", "fight", "intent")
+def test_tk29_fight_intent_store_single_slot_ttl_and_atomic_take():
+    """TK29 · FightIntentStore 单槽、假时钟 TTL、原子 take、cancel_all 与 recent_view 隔离。"""
+    E, _, _, _, _, _ = _mods()
+    FM = _fight_mod()
+    IM = _intent_mod()
+
+    now = [100.0]
+    store = IM.FightIntentStore(ttl_s=120.0, clock=lambda: now[0])
+    req = FM.FightRequest.parse("1-7", 2, 1)
+
+    i1 = store.create(req, session_id=1)
+    assert len(i1.intent_id) >= 22
+    pv = store.pending_view()
+    assert pv is not None and pv["intent_id"] == i1.intent_id and pv["stage"] == "1-7"
+
+    try:
+        store.create(req, session_id=1)
+        raise AssertionError("单槽非空时 create 应抛 TaskConfirmPending")
+    except E.TaskConfirmPending as exc:
+        assert exc.expires_in_s == 120
+
+    now[0] += 121.0
+    i2 = store.create(req, session_id=1)
+    assert i2.intent_id != i1.intent_id and len(i2.intent_id) >= 22
+
+    taken = store.take(i2.intent_id)
+    assert taken is i2
+    store.archive(taken, IM.IntentState.APPROVED)
+    try:
+        store.take(i2.intent_id)
+        raise AssertionError("重复 take 应抛 resolved")
+    except E.TaskConfirmExpired as exc:
+        assert exc.reason == "resolved"
+
+    try:
+        store.take("not-a-real-id")
+        raise AssertionError("乱 id 应抛 unknown")
+    except E.TaskConfirmExpired as exc:
+        assert exc.reason == "unknown"
+
+    i3 = store.create(req, session_id=1)
+    now[0] += 125.0
+    try:
+        store.take(i3.intent_id)
+        raise AssertionError("过期 take 应抛 expired")
+    except E.TaskConfirmExpired as exc:
+        assert exc.reason == "expired"
+
+    i4 = store.create(req, session_id=1)
+    cancelled = store.cancel_all("shutdown")
+    assert cancelled == [i4] and store.pending_view() is None
+    rv = store.recent_view()
+    assert rv and all("intent_id" not in item for item in rv)
+    assert i4.intent_id not in json.dumps(rv, ensure_ascii=False)
+
+
+@case("TK30", "fight", "cards")
+def test_tk30_cards_html_escape_actions_and_no_script():
+    """TK30 · cards.py HTML 转义、无脚本无 onclick、confirm_card_actions 精确双键与纯文本 summary。"""
+    FM = _fight_mod()
+    IM = _intent_mod()
+    CM = _cards_mod()
+
+    bad_req = FM.FightRequest(stage="<script>alert(1)</script>", times=2, medicine=1)
+    intent = IM.FightIntent(
+        intent_id="tok_1234567890123456789012",
+        request=bad_req,
+        session_id=1,
+        created_at=0.0,
+        expires_at=120.0,
+    )
+    body_html, css, summary = CM.render_confirm_card(intent, ttl_s=120.0)
+    assert "<script>" not in body_html and "&lt;script&gt;" in body_html
+    assert "onclick" not in body_html.lower()
+    assert 'data-neko-action="approve"' in body_html and 'data-neko-action="reject"' in body_html
+    assert "源石 0" in body_html and "仅 ADB" in body_html and css
+    assert "需玩家点确认" in summary
+
+    actions = CM.confirm_card_actions(intent.intent_id)
+    assert set(actions) == {"approve", "reject"}
+    assert actions["approve"] == {
+        "entry": "arknights_fight_confirm",
+        "args": {"intent_id": intent.intent_id, "decision": "approve"},
+    }
+    assert actions["reject"] == {
+        "entry": "arknights_fight_confirm",
+        "args": {"intent_id": intent.intent_id, "decision": "reject"},
+    }
+
+    res_html, res_summary = CM.render_resolved_card(intent, "已确认<img src=x>")
+    assert "<script>" not in res_html and "<img" not in res_html and "data-neko-action" not in res_html
+    assert "已确认" in res_summary
+
+
+@case("TK31", "fight", "entry_contract")
+async def test_tk31_entry_contracts_llm_tool_and_ui_action_ids():
+    """TK31 · 入口契约：arknights_request_fight schema 与 3 参过滤；ui.action id == entry id 且无 llm_tool。"""
+    FM = _fight_mod()
+    plugin_mod = _load_plugin_module("tk31")
+    cls = plugin_mod.ArknightsNekoCompanion
+
+    req_fn = getattr(cls, "arknights_request_fight")
+    req_marks = getattr(req_fn, "__neko_decorators__", {})
+    assert "plugin_entry" in req_marks and "llm_tool" in req_marks
+    assert req_marks["llm_tool"]["name"] == "arknights_request_fight"
+    assert req_marks["plugin_entry"]["timeout"] == 30 <= 300
+    params = req_marks["llm_tool"]["parameters"]
+    assert set(params["properties"]) == {"stage", "times", "medicine"}
+    assert params["required"] == ["stage"]
+    assert params["properties"]["stage"]["enum"] == sorted(FM.FIGHT_STAGE_ALLOWLIST)
+    for forbidden in ("confirm", "stone", "drops", "expiring_medicine", "client_type"):
+        assert forbidden not in params["properties"]
+
+    for name in ("arknights_fight_confirm", "arknights_fight_ui_submit", "arknights_fight_ui_stop"):
+        fn = getattr(cls, name)
+        marks = getattr(fn, "__neko_decorators__", {})
+        ui_meta = getattr(fn, "__neko_ui_action__", None)
+        assert ui_meta is not None and ui_meta["id"] == marks["plugin_entry"]["id"] == name
+        assert "llm_tool" not in marks
+
+    for name in ("arknights_fight_probe", "arknights_task_probe"):
+        marks = getattr(getattr(cls, name), "__neko_decorators__", {})
+        assert "llm_tool" not in marks
+    assert getattr(getattr(cls, "dashboard_context"), "__neko_ui_action__", None) is None
+
+    seen: list[dict[str, Any]] = []
+
+    class _SpyService:
+        async def handle_fight_request(self, **kw: Any) -> Any:
+            seen.append(dict(kw))
+            return _mods()[4].FightIntentOutcome(ok=True, user_text="ok", stage="1-7", times=1, medicine=0)
+
+    inst = object.__new__(cls)
+    inst._config = {}
+    inst._service = _SpyService()
+    inst._booted = True
+    inst._ready_service = lambda: asyncio.sleep(0, result=inst._service)
+    await inst.arknights_request_fight(stage="1-7", times=1, medicine=0, confirm=True, stone=5)
+    assert seen == [{"stage": "1-7", "times": 1, "medicine": 0}]
+
+
+@case("TK32", "fight", "request_gates")
+async def test_tk32_fight_request_gates_zero_side_effects():
+    """TK32 · handle_fight_request 九类门禁/预检拒绝：0 run_task、0 create_card、0 推送、空 intent 槽。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    FM = _fight_mod()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    run_calls = 0
+    card_calls = 0
+    pushed: list[dict[str, Any]] = []
+
+    class _RT:
+        def __init__(self) -> None:
+            self.state = type("_S", (), {"value": "ready"})()
+            self.download_progress = None
+            self.session_id = 1
+            self._connect_inflight = False
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": self.state.value, "download_progress": None}
+
+        async def run_task(self, *a: Any, **kw: Any) -> Any:
+            nonlocal run_calls
+            run_calls += 1
+
+    async def _create_card(**kw: Any) -> Any:
+        nonlocal card_calls
+        card_calls += 1
+        return fake_sdk.FakeCard(kw)
+
+    rt = _RT()
+    cfg: dict[str, Any] = {"control_enabled": False, "fight_enabled": False, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk32-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: (pushed.append(dict(kw)) or {"submitted": True}),
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            create_card=_create_card,
+            config_get=lambda: dict(cfg),
+        )
+
+        o = await svc.handle_fight_request(stage="1-7")
+        assert o.ok is False and o.reason == "control_disabled"
+
+        cfg["control_enabled"] = True
+        o = await svc.handle_fight_request(stage="1-7")
+        assert o.ok is False and o.reason == "fight_disabled"
+
+        cfg["fight_enabled"] = True
+        cfg["connect_mode"] = "win32"
+        o = await svc.handle_fight_request(stage="1-7")
+        assert o.ok is False and o.reason == "task.params_invalid"
+        cfg["connect_mode"] = "adb"
+
+        rt.state.value = "loaded"
+        o = await svc.handle_fight_request(stage="1-7")
+        assert o.ok is False and o.reason == "guard.engine_not_ready"
+        rt.state.value = "ready"
+
+        rt._connect_inflight = True
+        o = await svc.handle_fight_request(stage="1-7")
+        assert o.ok is False and o.reason == "task.busy"
+        rt._connect_inflight = False
+
+        assert (await svc.handle_fight_request(stage="H7-4")).reason == "task.stage_not_allowed"
+        assert (await svc.handle_fight_request(stage="1-7", medicine=4)).reason == "task.medicine_over_cap"
+        assert (await svc.handle_fight_request(stage="1-7", times=11)).reason == "task.params_invalid"
+
+        for st in ("1-7", "CE-5", "LS-5"):
+            svc._fight_queue.submit(FM.FightRequest.parse(st, 1, 0), session_id=1)
+        assert (await svc.handle_fight_request(stage="CA-5")).reason == "task.queue_full"
+
+        assert run_calls == 0 and card_calls == 0 and pushed == [] and svc._fight_intents.pending_view() is None
+
+
+@case("TK33", "fight", "request_success")
+async def test_tk33_fight_request_success_card_single_slot_and_fallback():
+    """TK33 · handle_fight_request 成功发卡、单槽拒重发、to_entry_dict 隔离 intent_id、卡片失败文字降级。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    CM = _cards_mod()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    cards: list[Any] = []
+    pushed: list[dict[str, Any]] = []
+    card_mode = ["ok"]
+
+    class _RT:
+        state = type("_S", (), {"value": "ready"})()
+        download_progress = None
+        session_id = 1
+        _connect_inflight = False
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "download_progress": None}
+
+        async def run_task(self, *a: Any, **kw: Any) -> Any:
+            raise AssertionError("request 不应调 run_task")
+
+    async def _create_card(**kw: Any) -> Any:
+        if card_mode[0] == "raise":
+            raise RuntimeError("card down")
+        if card_mode[0] == "none":
+            return None
+        c = fake_sdk.FakeCard(kw)
+        cards.append(c)
+        return c
+
+    with tempfile.TemporaryDirectory(prefix="neko-tk33-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=_RT(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: (pushed.append(dict(kw)) or {"submitted": True}),
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            create_card=_create_card,
+            config_get=lambda: {"control_enabled": True, "fight_enabled": True},
+        )
+
+        o1 = await svc.handle_fight_request(stage="1-7", times=2, medicine=1)
+        assert o1.ok is True and o1.card_shown is True
+        assert len(cards) == 1 and svc._fight_queue.pending_count == 0
+        pv = svc._fight_intents.pending_view()
+        assert pv is not None
+        assert cards[0].payload["actions"] == CM.confirm_card_actions(pv["intent_id"])
+
+        entry_dict = o1.to_entry_dict()
+        assert entry_dict["status"] == "awaiting_player_confirmation"
+        assert pv["intent_id"] not in json.dumps(entry_dict, ensure_ascii=False)
+
+        o2 = await svc.handle_fight_request(stage="CE-5", times=1, medicine=0)
+        assert o2.ok is False and o2.reason == "task.confirm_pending" and len(cards) == 1
+
+        for mode in ("raise", "none"):
+            svc._fight_intents.cancel_all("test")
+            pushed.clear()
+            card_mode[0] = mode
+            of = await svc.handle_fight_request(stage="1-7", times=1, medicine=0)
+            assert of.ok is True and of.card_shown is False
+            pv2 = svc._fight_intents.pending_view()
+            assert pv2 is not None and len(pushed) == 1
+            assert pv2["intent_id"] not in json.dumps(pushed[0], ensure_ascii=False)
+
+
+@case("TK34", "fight", "confirm_main")
+async def test_tk34_fight_confirm_approve_reject_double_click_expired_and_bad_decision():
+    """TK34 · handle_fight_confirm 主路径：approve/reject/重复点/过期/乱 id/非法 decision。"""
+    _, _, adp_mod, _, svc_mod, _ = _mods()
+    FM = _fight_mod()
+    IM = _intent_mod()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    now = [10.0]
+    run_calls: list[tuple[str, dict[str, Any]]] = []
+
+    class _RT:
+        state = type("_S", (), {"value": "ready"})()
+        download_progress = None
+        session_id = 7
+        _connect_inflight = False
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "download_progress": None}
+
+        async def run_task(self, task_type: str, **kw: Any) -> Any:
+            run_calls.append((task_type, dict(kw)))
+            req = kw["fight"]
+            return adp_mod.TaskResult(
+                run_id="rc1",
+                task_type="Fight",
+                task_id=1,
+                status="succeeded",
+                stage="Fight",
+                elapsed_s=0.1,
+                events=1,
+                all_completed_seen=True,
+                stop_confirmed=None,
+                fight=FM.FightSummary(
+                    stage=req.stage,
+                    times_requested=req.times,
+                    medicine_requested=req.medicine,
+                    battles_done=req.times,
+                    medicine_used=0,
+                    expiring_used=0,
+                    sanity_before=100,
+                    sanity_cost=6,
+                    drops=(),
+                    drop_errors=0,
+                    saw_sanity_prompt=False,
+                    stop_reason="times_reached",
+                    observed_stage="",
+                ),
+            )
+
+    cards: list[Any] = []
+
+    async def _cc(**kw: Any) -> Any:
+        c = fake_sdk.FakeCard(kw)
+        cards.append(c)
+        return c
+
+    with tempfile.TemporaryDirectory(prefix="neko-tk34-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=_RT(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            create_card=_cc,
+            config_get=lambda: {"control_enabled": True, "fight_enabled": True},
+        )
+        svc._fight_intents = IM.FightIntentStore(ttl_s=120.0, clock=lambda: now[0])
+
+        await svc.handle_fight_request(stage="1-7", times=2, medicine=1)
+        iid1 = svc._fight_intents.pending_view()["intent_id"]
+        c_ok = await svc.handle_fight_confirm(intent_id=iid1, decision="approve")
+        assert c_ok.ok is True and c_ok.diagnostics["origin"] == "llm"
+        assert cards[-1].updates and cards[-1].updates[-1]["actions"] == {}
+        if svc._fight_worker is not None:
+            await svc._fight_worker
+        assert len(run_calls) == 1
+        assert run_calls[0][0] == "Fight" and run_calls[0][1]["confirm"] is True
+        assert run_calls[0][1]["fight"] == FM.FightRequest(stage="1-7", times=2, medicine=1)
+        assert svc._fight_queue.snapshot()["recent"][-1]["origin"] == "llm"
+
+        c_dup = await svc.handle_fight_confirm(intent_id=iid1, decision="approve")
+        assert c_dup.ok is False and c_dup.diagnostics["expired_reason"] == "resolved"
+        assert len(run_calls) == 1
+
+        await svc.handle_fight_request(stage="CE-5", times=1, medicine=0)
+        iid2 = svc._fight_intents.pending_view()["intent_id"]
+        c_rej = await svc.handle_fight_confirm(intent_id=iid2, decision="reject")
+        assert c_rej.ok is True and len(run_calls) == 1
+        assert cards[-1].updates and cards[-1].updates[-1]["actions"] == {}
+
+        await svc.handle_fight_request(stage="LS-5", times=1, medicine=0)
+        iid3 = svc._fight_intents.pending_view()["intent_id"]
+        now[0] += 130.0
+        c_exp = await svc.handle_fight_confirm(intent_id=iid3, decision="approve")
+        assert c_exp.ok is False and c_exp.diagnostics["expired_reason"] == "expired"
+
+        c_unk = await svc.handle_fight_confirm(intent_id="bad_id", decision="approve")
+        assert c_unk.ok is False and c_unk.diagnostics["expired_reason"] == "unknown"
+        c_dec = await svc.handle_fight_confirm(intent_id="bad_id", decision="yes")
+        assert c_dec.ok is False and c_dec.diagnostics["error_code"] == "task.params_invalid"
+
+
+@case("TK35", "fight", "confirm_recheck")
+async def test_tk35_fight_confirm_rechecks_and_no_revival():
+    """TK35 · confirm 复查（关开关/换会话/重连中/队列满）全部拒绝且旧意图绝不复活。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    FM = _fight_mod()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    run_calls = 0
+
+    class _RT:
+        def __init__(self) -> None:
+            self.state = type("_S", (), {"value": "ready"})()
+            self.download_progress = None
+            self.session_id = 1
+            self._connect_inflight = False
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "download_progress": None}
+
+        async def run_task(self, *a: Any, **kw: Any) -> Any:
+            nonlocal run_calls
+            run_calls += 1
+
+    rt = _RT()
+    cfg = {"control_enabled": True, "fight_enabled": True}
+    with tempfile.TemporaryDirectory(prefix="neko-tk35-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            config_get=lambda: dict(cfg),
+        )
+
+        await svc.handle_fight_request(stage="1-7", times=1, medicine=0)
+        iid = svc._fight_intents.pending_view()["intent_id"]
+        cfg["fight_enabled"] = False
+        r = await svc.handle_fight_confirm(intent_id=iid, decision="approve")
+        assert r.ok is False and r.diagnostics["reason"] == "fight_disabled"
+        cfg["fight_enabled"] = True
+        assert (await svc.handle_fight_confirm(intent_id=iid, decision="approve")).diagnostics["expired_reason"] == "resolved"
+
+        await svc.handle_fight_request(stage="1-7", times=1, medicine=0)
+        iid = svc._fight_intents.pending_view()["intent_id"]
+        rt.session_id = 2
+        r = await svc.handle_fight_confirm(intent_id=iid, decision="approve")
+        assert r.ok is False and r.diagnostics["error_code"] == "task.confirm_expired"
+        assert (await svc.handle_fight_confirm(intent_id=iid, decision="approve")).diagnostics["expired_reason"] == "resolved"
+
+        await svc.handle_fight_request(stage="1-7", times=1, medicine=0)
+        iid = svc._fight_intents.pending_view()["intent_id"]
+        rt._connect_inflight = True
+        r = await svc.handle_fight_confirm(intent_id=iid, decision="approve")
+        assert r.ok is False and r.diagnostics["error_code"] == "task.busy"
+        rt._connect_inflight = False
+        assert (await svc.handle_fight_confirm(intent_id=iid, decision="approve")).diagnostics["expired_reason"] == "resolved"
+
+        await svc.handle_fight_request(stage="1-7", times=1, medicine=0)
+        iid = svc._fight_intents.pending_view()["intent_id"]
+        for st in ("CE-5", "LS-5", "CA-5"):
+            svc._fight_queue.submit(FM.FightRequest.parse(st, 1, 0), session_id=2)
+        r = await svc.handle_fight_confirm(intent_id=iid, decision="approve")
+        assert r.ok is False and r.diagnostics["error_code"] == "task.queue_full"
+        svc._fight_queue.abort_pending("clear")
+        assert (await svc.handle_fight_confirm(intent_id=iid, decision="approve")).diagnostics["expired_reason"] == "resolved"
+
+        assert run_calls == 0
+
+
+@case("TK36", "fight", "session_binding")
+async def test_tk36_fight_confirm_session_binding_end_to_end():
+    """TK36 · 确认时会话一致，入队后开跑前会话变更 → _run_fight_job 取消且 0 次 run_task。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    run_calls = 0
+
+    class _RT:
+        def __init__(self) -> None:
+            self.state = type("_S", (), {"value": "ready"})()
+            self.download_progress = None
+            self.session_id = 10
+            self._connect_inflight = False
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "download_progress": None}
+
+        async def run_task(self, *a: Any, **kw: Any) -> Any:
+            nonlocal run_calls
+            run_calls += 1
+
+    rt = _RT()
+    with tempfile.TemporaryDirectory(prefix="neko-tk36-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            config_get=lambda: {"control_enabled": True, "fight_enabled": True},
+        )
+        await svc.handle_fight_request(stage="1-7", times=1, medicine=0)
+        iid = svc._fight_intents.pending_view()["intent_id"]
+        c_ok = await svc.handle_fight_confirm(intent_id=iid, decision="approve")
+        assert c_ok.ok is True
+        rt.session_id = 11
+        if svc._fight_worker is not None:
+            await svc._fight_worker
+        assert run_calls == 0
+        recent = svc._fight_queue.snapshot()["recent"]
+        assert recent and recent[-1]["cancel_reason"] == "session_changed"
+
+
+@case("TK37", "fight", "panel_entry")
+async def test_tk37_fight_panel_ui_submit_and_stop_scopes():
+    """TK37 · 面板 submit/stop 入口：origin=='panel'、门禁关闭 0 run_task、stop all/current/bad 与关开关仍可停。"""
+    _, _, adp_mod, _, svc_mod, _ = _mods()
+    FM = _fight_mod()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+    plugin_mod = _load_plugin_module("tk37")
+
+    stop_evt = asyncio.Event()
+    stop_calls: list[str] = []
+    ran: list[str] = []
+
+    class _RT:
+        state = type("_S", (), {"value": "ready"})()
+        download_progress = None
+        session_id = 1
+        _connect_inflight = False
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "download_progress": None}
+
+        async def run_task(self, task_type: str, **kw: Any) -> Any:
+            req = kw["fight"]
+            ran.append(req.stage)
+            if req.stage == "1-7":
+                await stop_evt.wait()
+                return adp_mod.TaskResult(
+                    run_id="rp",
+                    task_type="Fight",
+                    task_id=1,
+                    status="stopped",
+                    stage="Fight",
+                    elapsed_s=0.1,
+                    events=1,
+                    all_completed_seen=False,
+                    stop_confirmed=True,
+                    fight=FM.FightSummary(
+                        stage=req.stage,
+                        times_requested=req.times,
+                        medicine_requested=req.medicine,
+                        battles_done=0,
+                        medicine_used=0,
+                        expiring_used=0,
+                        sanity_before=None,
+                        sanity_cost=None,
+                        drops=(),
+                        drop_errors=0,
+                        saw_sanity_prompt=False,
+                        stop_reason="stopped",
+                        observed_stage="",
+                    ),
+                )
+            return adp_mod.TaskResult(
+                run_id="rp2",
+                task_type="Fight",
+                task_id=2,
+                status="succeeded",
+                stage="Fight",
+                elapsed_s=0.1,
+                events=1,
+                all_completed_seen=True,
+                stop_confirmed=None,
+            )
+
+        async def stop_task(self, reason: str = "user") -> bool:
+            stop_calls.append(reason)
+            stop_evt.set()
+            return True
+
+    cfg = {"control_enabled": False, "fight_enabled": False}
+    with tempfile.TemporaryDirectory(prefix="neko-tk37-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=_RT(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            config_get=lambda: dict(cfg),
+        )
+        inst = object.__new__(plugin_mod.ArknightsNekoCompanion)
+        inst._config = {}
+        inst._service = svc
+        inst._booted = True
+        inst._ready_service = lambda: asyncio.sleep(0, result=svc)
+
+        denied = await inst.arknights_fight_ui_submit(stage="1-7", times=1, medicine=0)
+        assert not denied.is_ok() and ran == []
+
+        cfg["control_enabled"] = True
+        cfg["fight_enabled"] = True
+        ok1 = await inst.arknights_fight_ui_submit(stage="1-7", times=2, medicine=0)
+        assert ok1.is_ok()
+        await asyncio.sleep(0.02)
+        ok2 = await inst.arknights_fight_ui_submit(stage="CE-5", times=1, medicine=0)
+        assert ok2.is_ok()
+        assert svc._fight_queue.running is not None and svc._fight_queue.running.origin == "panel"
+
+        bad_sc = await svc.handle_fight_stop(scope="x")
+        assert bad_sc.ok is False and bad_sc.diagnostics["error_code"] == "task.params_invalid"
+
+        cfg["fight_enabled"] = False
+        st_cur = await inst.arknights_fight_ui_stop(scope="current")
+        assert st_cur.is_ok() and stop_calls == ["user"]
+        if svc._fight_worker is not None:
+            await svc._fight_worker
+
+        cfg["fight_enabled"] = True
+        stop_evt.clear()
+        stop_calls.clear()
+        await inst.arknights_fight_ui_submit(stage="1-7", times=1, medicine=0)
+        await asyncio.sleep(0.02)
+        await inst.arknights_fight_ui_submit(stage="LS-5", times=1, medicine=0)
+        st_all = await inst.arknights_fight_ui_stop(scope="all")
+        assert st_all.is_ok() and stop_calls == ["user"]
+        if svc._fight_worker is not None:
+            await svc._fight_worker
+        assert svc._fight_queue.pending_count == 0
+
+
+@case("TK38", "fight", "single_queue")
+async def test_tk38_fight_single_queue_all_three_origins_serial():
+    """TK38 · panel / manual / llm 三入口共用同一串行队列：最大并发恒 1、按入队顺序执行。"""
+    _, _, adp_mod, _, svc_mod, _ = _mods()
+    FM = _fight_mod()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    active = 0
+    max_active = 0
+    order: list[str] = []
+
+    class _RT:
+        state = type("_S", (), {"value": "ready"})()
+        download_progress = None
+        session_id = 1
+        _connect_inflight = False
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "download_progress": None}
+
+        async def run_task(self, task_type: str, **kw: Any) -> Any:
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            req = kw["fight"]
+            order.append(req.stage)
+            await asyncio.sleep(0.02)
+            active -= 1
+            return adp_mod.TaskResult(
+                run_id="r38",
+                task_type="Fight",
+                task_id=1,
+                status="succeeded",
+                stage="Fight",
+                elapsed_s=0.02,
+                events=1,
+                all_completed_seen=True,
+                stop_confirmed=None,
+                fight=FM.FightSummary(
+                    stage=req.stage,
+                    times_requested=req.times,
+                    medicine_requested=req.medicine,
+                    battles_done=1,
+                    medicine_used=0,
+                    expiring_used=0,
+                    sanity_before=100,
+                    sanity_cost=6,
+                    drops=(),
+                    drop_errors=0,
+                    saw_sanity_prompt=False,
+                    stop_reason="times_reached",
+                    observed_stage="",
+                ),
+            )
+
+    with tempfile.TemporaryDirectory(prefix="neko-tk38-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=_RT(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            config_get=lambda: {"control_enabled": True, "fight_enabled": True},
+        )
+
+        assert (await svc.handle_fight(action="submit", stage="1-7", times=1, confirm=True, origin="panel")).ok
+        assert (await svc.handle_fight(action="submit", stage="CE-5", times=1, confirm=True, origin="manual")).ok
+        assert (await svc.handle_fight_request(stage="LS-5", times=1, medicine=0)).ok
+        iid = svc._fight_intents.pending_view()["intent_id"]
+        assert (await svc.handle_fight_confirm(intent_id=iid, decision="approve")).ok
+
+        if svc._fight_worker is not None:
+            await svc._fight_worker
+
+        assert max_active == 1
+        assert order == ["1-7", "CE-5", "LS-5"]
+        origins = [j["origin"] for j in svc._fight_queue.snapshot()["recent"]]
+        assert origins == ["panel", "manual", "llm"]
+
+
+@case("TK39", "fight", "dashboard_context")
+async def test_tk39_dashboard_context_control_fight_events_and_intent_isolation():
+    """TK39 · dashboard_context 键集、block_reason 组合、事件环防冲刷、intent_id 绝不外泄。"""
+    _, _, adp_mod, _, svc_mod, _ = _mods()
+    FM = _fight_mod()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    class _RT:
+        def __init__(self) -> None:
+            self.state = type("_S", (), {"value": "ready"})()
+            self.download_progress = None
+            self.session_id = 1
+            self._connect_inflight = False
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": self.state.value, "download_progress": None}
+
+        async def run_task(self, *a: Any, **kw: Any) -> Any:
+            return None
+
+    rt = _RT()
+    cfg: dict[str, Any] = {"control_enabled": False, "fight_enabled": False, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk39-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            config_get=lambda: dict(cfg),
+        )
+
+        assert (await svc.build_dashboard_context())["control"]["block_reason"] == "control_disabled"
+        cfg["control_enabled"] = True
+        assert (await svc.build_dashboard_context())["control"]["block_reason"] == "fight_disabled"
+        cfg["fight_enabled"] = True
+        cfg["connect_mode"] = "win32"
+        assert (await svc.build_dashboard_context())["control"]["block_reason"] == "win32_unsupported"
+        cfg["connect_mode"] = "adb"
+        rt.state.value = "loaded"
+        assert (await svc.build_dashboard_context())["control"]["block_reason"] == "not_ready"
+        rt.state.value = "ready"
+
+        await svc.handle_fight_request(stage="1-7", times=1, medicine=0)
+        dash = await svc.build_dashboard_context()
+        iid = dash["fight"]["pending_intent"]["intent_id"]
+        assert iid and str(root) not in json.dumps(dash, ensure_ascii=False)
+        assert iid not in json.dumps(svc._snapshot(), ensure_ascii=False)
+        st = await svc.handle_status()
+        assert iid not in json.dumps(st.to_entry_dict(), ensure_ascii=False)
+
+        cfg["fight_enabled"] = False
+        assert (await svc.build_dashboard_context())["fight"]["pending_intent"] is None
+
+        job = FM.FightJob(job_id="j1", request=FM.FightRequest.parse("1-7", 1, 0))
+        svc._on_fight_event(
+            job,
+            adp_mod.TaskEvent(
+                run_id="r",
+                task_type="Fight",
+                task_id=1,
+                phase=adp_mod.TaskPhase.PROGRESS,
+                stage="1-7",
+                elapsed_s=1.0,
+                msg=20003,
+                detail={"what": "StageDrops", "battles_done": 1},
+            ),
+        )
+        for _ in range(100):
+            svc._on_fight_event(
+                job,
+                adp_mod.TaskEvent(
+                    run_id="r",
+                    task_type="Fight",
+                    task_id=1,
+                    phase=adp_mod.TaskPhase.SUBTASK,
+                    stage="1-7",
+                    elapsed_s=1.0,
+                    msg=20001,
+                    detail={"subtask": "ProcessTask"},
+                ),
+            )
+        events = (await svc.build_dashboard_context())["fight"]["events"]
+        assert len(events) == 1 and events[0]["phase"] == "progress"
+
+
+@case("TK40", "fight", "frontend_contract")
+def test_tk40_frontend_static_contracts_and_action_ids():
+    """TK40 · 前端静态契约：三权限、仅 @neko/plugin-ui、无 dangerouslySetInnerHTML、i18n 全覆盖、setInterval 守卫。"""
+    import tomllib
+
+    manifest = tomllib.loads((PLUGIN_ROOT / "plugin.toml").read_text(encoding="utf-8"))
+    panel = manifest["plugin"]["ui"]["panel"][0]
+    assert panel["permissions"] == ["state:read", "config:read", "action:call"]
+
+    tsx = (PLUGIN_ROOT / "ui" / "panel.tsx").read_text(encoding="utf-8")
+    imports = re.findall(r'from\s+["\']([^"\']+)["\']', tsx)
+    assert imports and all(src == "@neko/plugin-ui" for src in imports)
+    assert "dangerouslySetInnerHTML" not in tsx
+    assert "typeof setInterval" in tsx
+
+    zh = json.loads((PLUGIN_ROOT / "i18n" / "zh-CN.json").read_text(encoding="utf-8"))
+    en = json.loads((PLUGIN_ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))
+    used_keys = set(re.findall(r'\bt\(\s*"([^"]+)"', tsx))
+    assert not (used_keys - set(zh)) and not (used_keys - set(en))
+
+    action_ids = set(re.findall(r'a\.id\s*===\s*"([^"]+)"', tsx))
+    assert action_ids <= {
+        "arknights_fight_ui_submit",
+        "arknights_fight_confirm",
+        "arknights_fight_ui_stop",
+    }
+
+    plugin_mod = _load_plugin_module("tk40")
+    cls = plugin_mod.ArknightsNekoCompanion
+    for aid in action_ids:
+        fn = getattr(cls, aid)
+        assert fn.__neko_ui_action__["id"] == fn.__neko_decorators__["plugin_entry"]["id"] == aid
+
+
+@case("TK41", "fight", "no_bypass")
+async def test_tk41_source_scan_no_bypass_and_pure_imports():
+    """TK41 · AST 源码扫描：无旁路调用 run_task/_fight_queue.submit；fight_intent/cards 纯同步；execute_automation 不变。"""
+    svc_src = (PLUGIN_ROOT / "companion" / "service.py").read_text(encoding="utf-8")
+    tree = ast.parse(svc_src)
+
+    run_task_callers: set[str] = set()
+    submit_callers: set[str] = set()
+
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in ast.walk(node):
+                if isinstance(sub, ast.Call):
+                    if isinstance(sub.func, ast.Name) and sub.func.id == "run_task":
+                        run_task_callers.add(node.name)
+                    elif isinstance(sub.func, ast.Attribute) and sub.func.attr == "run_task":
+                        run_task_callers.add(node.name)
+                    elif (
+                        isinstance(sub.func, ast.Attribute)
+                        and sub.func.attr == "submit"
+                        and isinstance(sub.func.value, ast.Attribute)
+                        and sub.func.value.attr == "_fight_queue"
+                    ):
+                        submit_callers.add(node.name)
+
+    assert run_task_callers == {"handle_task_probe", "_run_fight_job"}, f"意外 run_task 调用点：{run_task_callers}"
+    assert submit_callers == {"_enqueue_fight"}, f"意外 _fight_queue.submit 调用点：{submit_callers}"
+
+    for rel in ("companion/fight_intent.py", "companion/cards.py"):
+        mod_tree = ast.parse((PLUGIN_ROOT / rel).read_text(encoding="utf-8"))
+        for node in ast.walk(mod_tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert not any(bad in alias.name for bad in ("asyncio", "plugin.sdk", "runtime", "adapter"))
+            elif isinstance(node, ast.ImportFrom):
+                mod_name = node.module or ""
+                assert not any(bad in mod_name for bad in ("asyncio", "plugin.sdk", "runtime", "adapter"))
+
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+    res_ro = await logic_mod.execute_automation(logic_mod.AutomationRequest(kind="screencap"))
+    assert res_ro.ok is False and res_ro.reason == "not_implemented"
+    res_fight = await logic_mod.execute_automation(logic_mod.AutomationRequest(kind="Fight"))
+    assert res_fight.ok is False and res_fight.reason == "task_not_allowed"
+
+
+@case("TK42", "fight", "confirm_errors")
+def test_tk42_confirm_error_codes_copy_and_closed_reasons():
+    """TK42 · 2 个新错误码入 TASK_CODES、文案不含路径、渲染 expires_in_s/ttl_s、reason 闭集。"""
+    E, _, _, _, _, copy_mod = _mods()
+    assert E.ErrorCode.TASK_CONFIRM_PENDING in E.TASK_CODES
+    assert E.ErrorCode.TASK_CONFIRM_EXPIRED in E.TASK_CODES
+
+    e1 = E.TaskConfirmPending(task_type="Fight", expires_in_s=77)
+    e2 = E.TaskConfirmExpired(task_type="Fight", reason="expired", ttl_s=120)
+    e_bad = E.TaskConfirmExpired(task_type="Fight", reason="C:\\Users\\leak", ttl_s=120)
+    assert e_bad.reason == "unknown"
+    assert e_bad.reason in E.TaskConfirmExpired.VALID_REASONS
+
+    t1 = "\n".join(p["text"] for p in copy_mod.render_error(e1))
+    t2 = "\n".join(p["text"] for p in copy_mod.render_error(e2))
+    assert "77" in t1 and "120" in t2
+    assert "C:\\Users" not in t1 and "C:\\Users" not in t2
 
 
 if __name__ == "__main__":
