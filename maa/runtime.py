@@ -2219,6 +2219,11 @@ class MaaRuntime:
                 self._last_error = exc
                 self._drop_session()
                 raise
+            except asyncio.CancelledError:
+                self._drop_session()
+                if self._state is EngineState.READY:
+                    self._set_state(EngineState.LOADED)
+                raise
             finally:
                 self._connect_inflight = False
 
@@ -2254,6 +2259,11 @@ class MaaRuntime:
         except EngineError as exc:
             self._last_error = exc
             self._drop_session()
+            raise
+        except asyncio.CancelledError:
+            self._drop_session()
+            if self._state is EngineState.READY:
+                self._set_state(EngineState.LOADED)
             raise
         finally:
             self._connect_inflight = False

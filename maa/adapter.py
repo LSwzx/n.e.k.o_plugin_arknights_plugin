@@ -952,8 +952,7 @@ class MaaAdapter:
     def task_snapshot(self) -> dict[str, Any]:
         """操控任务诊断快照（闭集标量，不含 MAA 原文或本地路径）。"""
         run = self._run
-        now = time.monotonic()
-        stop_pending = bool(self._stop_pending_run_id and now < self._stop_pending_until)
+        stop_pending = self.task_stop_pending
         last = self._last_task
         last_dict: dict[str, Any] | None = None
         if last is not None:
@@ -1074,18 +1073,14 @@ class MaaAdapter:
                     active_run_id=self._run.run_id,
                 )
             )
-        if self._stop_pending_run_id:
-            if time.monotonic() < self._stop_pending_until:
-                raise self._fault(
-                    TaskBusy(
-                        task_type=task_type,
-                        reason="stop_pending",
-                        active_run_id=self._stop_pending_run_id,
-                    )
+        if self.task_stop_pending:
+            raise self._fault(
+                TaskBusy(
+                    task_type=task_type,
+                    reason="stop_pending",
+                    active_run_id=self._stop_pending_run_id,
                 )
-            self._stop_pending_run_id = ""
-            self._stop_pending_task_id = 0
-            self._stop_pending_until = 0.0
+            )
         try:
             running = self._wrapper.is_running(self._handle)
         except MaaCallError:

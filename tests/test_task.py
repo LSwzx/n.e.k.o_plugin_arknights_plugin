@@ -1668,6 +1668,35 @@ async def test_tk28_major_fixes_aclose_idle_mutex_stop_pending_and_session_bindi
         except E.TaskBusy as exc:
             assert exc.reason == "connect_during_run"
 
+        # stop_pending TTL 到期但 AsstRunning 仍为 1 → snapshot 与 _preflight_run 统一保持 stop_pending，且不破坏后续 capture 拦截
+        adp3._stop_pending_until = 0.0
+        fake3.running_returns = 1
+        assert adp3.task_snapshot()["stop_pending"] is True
+        try:
+            await adp3.run_task("StartUp")
+            raise AssertionError("TTL 到期且 AsstRunning=1 时 run_task 应仍报 stop_pending")
+        except E.TaskBusy as exc:
+            assert exc.reason == "stop_pending"
+        assert adp3.task_busy is True and adp3.task_snapshot()["stop_pending"] is True
+        try:
+            await rt.capture()
+            raise AssertionError("AsstRunning=1 期间 capture 应仍被 stop_pending 拦住")
+        except E.TaskBusy as exc:
+            assert exc.reason == "capture_during_run"
+        fake3.running_returns = 0
+        assert adp3.task_stop_pending is False and adp3.task_snapshot()["stop_pending"] is False
+
+        # 真实重连中途被取消 → 旧 READY 会话失效（退回 LOADED），防止旧会话确认被沿用到新设备
+        connect_task = asyncio.create_task(rt.connect_forced(address="127.0.0.1:5556"))
+        await asyncio.sleep(0.02)
+        connect_task.cancel()
+        try:
+            await connect_task
+            raise AssertionError("取消重连应抛 CancelledError")
+        except asyncio.CancelledError:
+            pass
+        assert rt.state is rt_mod.EngineState.LOADED and rt._connected_params is None
+
         # 4) Major 5: Fight 确认绑定 session_id，未 READY / 重连中拒收；排队期间会话变更自动取消
         gate = asyncio.Event()
 
