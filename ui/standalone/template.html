@@ -204,6 +204,7 @@
 <body>
   <div class="container">
     <div class="banner" id="static-banner"></div>
+    <div class="alert-danger" id="parse-error-banner" style="display:none"></div>
     <div class="header">
       <div>
         <h1 id="page-title"></h1>
@@ -217,14 +218,14 @@
     </div>
 
     <div class="tabs" role="tablist">
-      <button class="tab-btn active" type="button" data-tab="help" id="tab-btn-help"></button>
-      <button class="tab-btn" type="button" data-tab="config" id="tab-btn-config"></button>
-      <button class="tab-btn" type="button" data-tab="snapshot" id="tab-btn-snapshot"></button>
+      <button class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="panel-help" data-tab="help" id="tab-btn-help"></button>
+      <button class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-config" data-tab="config" id="tab-btn-config"></button>
+      <button class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-snapshot" data-tab="snapshot" id="tab-btn-snapshot"></button>
     </div>
 
-    <section class="tab-panel active" id="panel-help"></section>
-    <section class="tab-panel" id="panel-config"></section>
-    <section class="tab-panel" id="panel-snapshot"></section>
+    <section class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-help" id="panel-help"></section>
+    <section class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-config" id="panel-config"></section>
+    <section class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-snapshot" id="panel-snapshot"></section>
 
     <div class="footer-tip" id="footer-tip"></div>
   </div>
@@ -275,10 +276,13 @@
         "standalone.snapshot.stages": "白名单关卡",
         "standalone.snapshot.timesMax": "单次最多次数",
         "standalone.snapshot.medCap": "理智药上限",
+        "standalone.snapshot.stone": "源石",
         "standalone.snapshot.queueCap": "最大排队数",
         "standalone.snapshot.intentTtl": "确认卡有效期",
         "standalone.snapshot.noImgNote": "为避免离线裂图与外链请求，静态预览页不渲染截图 URL，仅展示元数据。",
         "standalone.snapshot.empty": "暂无数据",
+        "standalone.parseError": "内联数据解析失败：{ids}（页面显示可能不完整，请重新运行 build_standalone.py）",
+        // 以下键是 PR #4 合并前的临时兜底；PR #4 合并后 INLINED_DICT（来自 i18n/*.json）会自动覆盖它们。
         "overview.modeControl": "陪玩 + 实验性操控",
         "fight.form.stoneNever": "永不使用（固定 0）",
         "fight.blocked.control": "操控总开关未打开（control_enabled=false）",
@@ -345,10 +349,13 @@
         "standalone.snapshot.stages": "Allowlisted Stages",
         "standalone.snapshot.timesMax": "Max Runs",
         "standalone.snapshot.medCap": "Medicine Cap",
+        "standalone.snapshot.stone": "Originite Prime",
         "standalone.snapshot.queueCap": "Max Pending",
         "standalone.snapshot.intentTtl": "Confirm Card TTL",
         "standalone.snapshot.noImgNote": "Screenshot URLs are intentionally not rendered in static offline mode; metadata only.",
         "standalone.snapshot.empty": "No data",
+        "standalone.parseError": "Failed to parse inline JSON: {ids} (please re-run build_standalone.py)",
+        // Pre-PR #4 fallbacks; overridden by INLINED_DICT (from i18n/*.json) once PR #4 merges.
         "overview.modeControl": "Companion + Experimental Control",
         "fight.form.stoneNever": "Never used (locked to 0)",
         "fight.blocked.control": "Control master gate is off (control_enabled=false)",
@@ -380,10 +387,24 @@
       }
     };
 
+    var parseErrors = [];
     function parseInline(id, fallback) {
       var el = document.getElementById(id);
-      if (!el || !el.textContent) return fallback;
-      try { return JSON.parse(el.textContent); } catch (e) { return fallback; }
+      if (!el || !el.textContent) {
+        parseErrors.push(id);
+        return fallback;
+      }
+      try {
+        return JSON.parse(el.textContent);
+      } catch (e) {
+        parseErrors.push(id);
+        return fallback;
+      }
+    }
+
+    function fmtNum(v, suffix) {
+      if (typeof v === "number" && !isNaN(v)) return String(v) + (suffix || "");
+      return "-";
     }
 
     var SCHEMA_BUNDLE = parseInline("inline-schema", { properties: {}, toml_defaults: {} });
@@ -585,24 +606,28 @@
       html += "<h3>" + esc(t("standalone.snapshot.fightLimitsTitle")) + "</h3>";
       html += kvHtml([
         [t("standalone.snapshot.stages"), Array.isArray(limits.stages) ? limits.stages.join(" / ") : "-"],
-        [t("standalone.snapshot.timesMax"), String(limits.times_max || 10)],
-        [t("standalone.snapshot.medCap"), String(limits.medicine_cap !== undefined ? limits.medicine_cap : 3) + " · " + t("fight.form.stoneNever")],
-        [t("standalone.snapshot.queueCap"), String(limits.queue_max_pending || 3)],
-        [t("standalone.snapshot.intentTtl"), String(limits.intent_ttl_s || 120) + "s"]
+        [t("standalone.snapshot.timesMax"), fmtNum(limits.times_max)],
+        [t("standalone.snapshot.medCap"), fmtNum(limits.medicine_cap)],
+        [t("standalone.snapshot.stone"), t("fight.form.stoneNever")],
+        [t("standalone.snapshot.queueCap"), fmtNum(limits.queue_max_pending)],
+        [t("standalone.snapshot.intentTtl"), fmtNum(limits.intent_ttl_s, "s")]
       ]);
 
       html += "<h3>" + esc(t("fight.progress.title")) + "</h3>";
-      if (running || (task && task.active)) {
+      if (running || (task && (task.active || task.stop_pending))) {
         var tf = (task && task.fight) || {};
         var done = tf.battles_done !== undefined ? tf.battles_done : (running && running.battles_done) || 0;
         var target = Math.max(1, tf.times_requested || (running && running.times) || 1);
         var pct = Math.min(100, Math.round(100 * done / target));
         html += '<div class="progress-bar"><div class="progress-fill" style="width:' + pct + '%"></div></div>';
+        if (task && task.stop_pending) {
+          html += '<div><span class="badge badge-warning">' + esc(t("fight.progress.stopping")) + "</span></div>";
+        }
         html += kvHtml([
           [t("fight.progress.battles"), done + " / " + target],
-          [t("fight.progress.medicine"), String(tf.medicine_used || 0) + " / " + String((running && running.medicine) || 0)],
-          [t("fight.progress.sanity"), tf.sanity_before !== null && tf.sanity_before !== undefined ? String(tf.sanity_before) : "-"],
-          [t("fight.progress.elapsed"), Math.round((task && task.elapsed_s) || 0) + "s"]
+          [t("fight.progress.medicine"), fmtNum(tf.medicine_used) + " / " + fmtNum(running && running.medicine)],
+          [t("fight.progress.sanity"), fmtNum(tf.sanity_before)],
+          [t("fight.progress.elapsed"), fmtNum(task && typeof task.elapsed_s === "number" ? Math.round(task.elapsed_s) : undefined, "s")]
         ]);
       } else {
         html += '<div class="muted">' + esc(t("fight.progress.idle")) + "</div>";
@@ -713,6 +738,13 @@
     function renderAll() {
       document.documentElement.lang = locale;
       document.getElementById("static-banner").textContent = t("standalone.banner");
+      var errEl = document.getElementById("parse-error-banner");
+      if (parseErrors.length > 0) {
+        errEl.style.display = "block";
+        errEl.textContent = t("standalone.parseError", { ids: parseErrors.join(", ") });
+      } else {
+        errEl.style.display = "none";
+      }
       document.getElementById("page-title").textContent = t("panel.title");
       document.getElementById("page-subtitle").textContent = t("panel.subtitle");
       document.getElementById("tab-btn-help").textContent = t("standalone.tab.help");
@@ -741,7 +773,9 @@
       tabButtons[i].addEventListener("click", function () {
         var target = this.getAttribute("data-tab");
         for (var j = 0; j < tabButtons.length; j++) {
-          tabButtons[j].classList.toggle("active", tabButtons[j].getAttribute("data-tab") === target);
+          var isSel = tabButtons[j].getAttribute("data-tab") === target;
+          tabButtons[j].classList.toggle("active", isSel);
+          tabButtons[j].setAttribute("aria-selected", isSel ? "true" : "false");
         }
         var panels = document.querySelectorAll(".tab-panel");
         for (var k = 0; k < panels.length; k++) {
@@ -757,19 +791,6 @@
     });
 
     renderAll();
-
-    // Optional HTTP-mode enhancement: only when served via http(s), never on file://
-    if (window.location && window.location.protocol && window.location.protocol.indexOf("http") === 0 && typeof window.fetch === "function") {
-      window.fetch("./snapshot.json")
-        .then(function (resp) { return resp.ok ? resp.json() : null; })
-        .then(function (data) {
-          if (data && typeof data === "object") {
-            SNAPSHOT = data;
-            renderAll();
-          }
-        })
-        .catch(function () {});
-    }
   })();
   </script>
 </body>

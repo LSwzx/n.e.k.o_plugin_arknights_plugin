@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import sys
 import tomllib
 from collections.abc import Mapping
@@ -43,7 +44,20 @@ I18N_PREFIXES = (
     "footer.",
 )
 I18N_EXACT = frozenset({"fight.form.stoneNever"})
-FORBIDDEN_TOKENS = ("intent_id", "D:\\", "C:\\", "D:/", "C:/", "http://", "https://")
+FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("intent_id", re.compile(r"intent_id")),
+    ("windows_drive_path", re.compile(r"(?<![A-Za-z0-9_])[A-Za-z]:[\\/]")),
+    ("unc_path", re.compile(r"\\\\[A-Za-z0-9_.-]+\\")),
+    ("unix_abs_path", re.compile(r"/(?:home|Users|tmp|var|opt|root|etc|mnt)/")),
+    ("http_url", re.compile(r"https?://", re.IGNORECASE)),
+)
+_EXTERNAL_REF_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("external_src", re.compile(r"""\bsrc\s*=\s*["']https?:""", re.IGNORECASE)),
+    ("external_href", re.compile(r"""\bhref\s*=\s*["']https?:""", re.IGNORECASE)),
+    ("es_module", re.compile(r"""type\s*=\s*["']module["']""", re.IGNORECASE)),
+)
+_INLINE_MARKER_RE = re.compile(r"/\*__INLINE:(SCHEMA|DICT|SNAPSHOT)__\*/")
+_EXPORTED_AT_RE = re.compile(r'"exported_at":"[^"]*"')
 
 
 def load_schema() -> dict[str, Any]:
@@ -94,11 +108,29 @@ def _sanitize_snapshot(data: dict[str, Any]) -> dict[str, Any]:
 
 def _scan_forbidden(serialized: str) -> list[tuple[str, int]]:
     hits: list[tuple[str, int]] = []
-    for token in FORBIDDEN_TOKENS:
-        idx = serialized.find(token)
-        if idx != -1:
-            hits.append((token, idx))
+    for label, pattern in FORBIDDEN_PATTERNS:
+        match = pattern.search(serialized)
+        if match is not None:
+            hits.append((label, match.start()))
     return hits
+
+
+def _validate_template_i18n(template: str, inlined_dict: Mapping[str, Mapping[str, str]]) -> None:
+    """Verify every literal t('...') key in template exists in both zh-CN and en."""
+    used_keys = set(re.findall(r'\bt\(\s*"([^"]+)"', template))
+    standalone_keys = set(re.findall(r'"((?:standalone|overview|fight)\.[A-Za-z0-9_.]+)"\s*:', template))
+    for locale in ("zh-CN", "en"):
+        available = set(inlined_dict.get(locale, ())) | standalone_keys
+        missing = sorted(used_keys - available)
+        if missing:
+            raise SystemExit(f"ERROR: template uses missing i18n key(s) for {locale}: {missing}")
+
+
+def _validate_rendered_html(html: str) -> None:
+    for label, pattern in _EXTERNAL_REF_PATTERNS:
+        match = pattern.search(html)
+        if match is not None:
+            raise SystemExit(f"ERROR: rendered HTML contains forbidden {label} at offset {match.start()}")
 
 
 def load_snapshot(path: Path) -> dict[str, Any]:
@@ -125,21 +157,27 @@ def load_snapshot(path: Path) -> dict[str, Any]:
 
 
 def _inline_json(obj: Any) -> str:
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
 
 
 def render(template: str, data: Mapping[str, Any]) -> str:
-    """Replace the three /*__INLINE:...__*/ placeholders with escaped JSON."""
-    rendered = template
-    replacements = {
-        "/*__INLINE:SCHEMA__*/": _inline_json(data["schema"]),
-        "/*__INLINE:DICT__*/": _inline_json(data["dict"]),
-        "/*__INLINE:SNAPSHOT__*/": _inline_json(data["snapshot"]),
+    """Replace all three /*__INLINE:...__*/ placeholders in a single pass."""
+    mapping = {
+        "SCHEMA": _inline_json(data["schema"]),
+        "DICT": _inline_json(data["dict"]),
+        "SNAPSHOT": _inline_json(data["snapshot"]),
     }
-    for marker, payload in replacements.items():
-        if marker not in rendered:
-            raise ValueError(f"missing placeholder in template: {marker}")
-        rendered = rendered.replace(marker, payload, 1)
+    found: set[str] = set()
+
+    def _sub(match: re.Match[str]) -> str:
+        name = match.group(1)
+        found.add(name)
+        return mapping[name]
+
+    rendered = _INLINE_MARKER_RE.sub(_sub, template)
+    missing = sorted(set(mapping) - found)
+    if missing:
+        raise ValueError(f"missing placeholder(s) in template: {missing}")
     return rendered
 
 
@@ -151,21 +189,26 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     template = DEFAULT_TEMPLATE.read_text(encoding="utf-8")
+    inlined_dict = load_i18n()
+    _validate_template_i18n(template, inlined_dict)
     html = render(
         template,
         {
             "schema": load_schema(),
-            "dict": load_i18n(),
+            "dict": inlined_dict,
             "snapshot": load_snapshot(args.snapshot),
         },
     )
+    _validate_rendered_html(html)
 
     if args.check:
         if not args.out.is_file():
             print(f"MISSING: {args.out}", file=sys.stderr)
             return 1
         existing = args.out.read_text(encoding="utf-8")
-        if existing != html:
+        norm_existing = _EXPORTED_AT_RE.sub('"exported_at":"<ts>"', existing)
+        norm_html = _EXPORTED_AT_RE.sub('"exported_at":"<ts>"', html)
+        if norm_existing != norm_html:
             print(f"OUT OF DATE: {args.out} differs from generated output", file=sys.stderr)
             return 1
         print(f"OK: {args.out} is up to date")
