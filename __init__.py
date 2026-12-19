@@ -842,9 +842,20 @@ class ArknightsNekoCompanion(NekoPluginBase):
         stage: str = "",
         times: Any = 1,
         medicine: Any = 0,
+        session_id: Any = None,
         **_: Any,
     ) -> Any:
-        args = {"stage": str(stage or "")[:32], "times": times, "medicine": medicine}
+        expected_sid: int | None = None
+        if isinstance(session_id, int) and not isinstance(session_id, bool):
+            expected_sid = session_id
+        elif isinstance(session_id, str) and session_id.strip().isdigit():
+            expected_sid = int(session_id.strip())
+        args = {
+            "stage": str(stage or "")[:32],
+            "times": times,
+            "medicine": medicine,
+            "session_id": expected_sid,
+        }
         service = await self._ready_service()
         if service is None:
             return self._no_service(tool_name="arknights_fight_ui_submit", args=args)
@@ -855,6 +866,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
             medicine=medicine,
             confirm=True,
             origin="panel",
+            expected_session_id=expected_sid,
         )
         return self._trace_call("arknights_fight_ui_submit", args, outcome)
 
@@ -921,6 +933,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
             "control": {
                 "control_enabled": False,
                 "fight_enabled": False,
+                "session_id": None,
                 "can_submit": False,
                 "block_reason": "control_disabled",
                 "limits": {},

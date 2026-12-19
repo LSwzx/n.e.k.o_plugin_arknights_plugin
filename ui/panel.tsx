@@ -84,6 +84,7 @@ type ControlView = {
   fight_enabled?: boolean
   mode?: string
   runtime_ready?: boolean
+  session_id?: number | null
   can_submit?: boolean
   block_reason?: string
   limits?: {
@@ -306,7 +307,12 @@ function FightControlCard(props: PluginSurfaceProps<CompanionDashboardState>) {
                 action={submitAct}
                 label={t("fight.form.submit")}
                 tone="primary"
-                values={{ stage, times: Number(times), medicine: Number(medicine) }}
+                values={{
+                  stage,
+                  times: Number(times),
+                  medicine: Number(medicine),
+                  session_id: control.session_id ?? null,
+                }}
                 confirm={t("fight.confirmSubmit")}
                 onError={(e) => setActionError(e?.message || "")}
               />

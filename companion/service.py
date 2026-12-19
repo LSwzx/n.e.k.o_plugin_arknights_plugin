@@ -1996,6 +1996,7 @@ class CompanionService:
         confirm: bool = False,
         job_id: str = "",
         origin: str = "manual",
+        expected_session_id: int | None = None,
     ) -> StatusOutcome:
         """（实验性）白名单关卡串行刷关入口：``submit`` / ``status`` / ``cancel``。"""
         origin = origin if origin in ("manual", "panel", "llm") else "manual"
@@ -2119,6 +2120,15 @@ class CompanionService:
             if not confirm_flag:
                 raise TaskParamsInvalid(task_type="Fight", reason="confirm_required")
             req, session_id = self._fight_preflight(stage, times, medicine)
+            if session_id is not None and (
+                (origin == "panel" and expected_session_id is None)
+                or (expected_session_id is not None and expected_session_id != session_id)
+            ):
+                raise TaskConfirmExpired(
+                    task_type="Fight",
+                    reason="session_changed",
+                    ttl_s=int(FIGHT_INTENT_TTL_S),
+                )
             job, pos = self._enqueue_fight(req, session_id, origin=origin)
         except EngineError as exc:
             parts = self._render_error(exc)
@@ -2740,6 +2750,12 @@ class CompanionService:
                 "fight_enabled": fight_on,
                 "mode": mode,
                 "runtime_ready": state == "ready",
+                "session_id": (
+                    getattr(self._runtime, "session_id", None)
+                    if isinstance(getattr(self._runtime, "session_id", None), int)
+                    and not isinstance(getattr(self._runtime, "session_id", None), bool)
+                    else None
+                ),
                 "can_submit": block == "",
                 "block_reason": block,
                 "limits": {

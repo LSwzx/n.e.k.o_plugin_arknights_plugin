@@ -2402,12 +2402,18 @@ async def test_tk37_fight_panel_ui_submit_and_stop_scopes():
         denied = await inst.arknights_fight_ui_submit(stage="1-7", times=1, medicine=0)
         assert not denied.is_ok() and ran == []
 
+        # 打开门禁后：缺少 session_id 或旧 session_id 均被拒绝（0 run_task）
         cfg["control_enabled"] = True
         cfg["fight_enabled"] = True
-        ok1 = await inst.arknights_fight_ui_submit(stage="1-7", times=2, medicine=0)
+        stale_missing = await inst.arknights_fight_ui_submit(stage="1-7", times=1, medicine=0)
+        assert not stale_missing.is_ok() and ran == []
+        stale_old = await inst.arknights_fight_ui_submit(stage="1-7", times=1, medicine=0, session_id=999)
+        assert not stale_old.is_ok() and ran == []
+
+        ok1 = await inst.arknights_fight_ui_submit(stage="1-7", times=2, medicine=0, session_id=1)
         assert ok1.is_ok()
         await asyncio.sleep(0.02)
-        ok2 = await inst.arknights_fight_ui_submit(stage="CE-5", times=1, medicine=0)
+        ok2 = await inst.arknights_fight_ui_submit(stage="CE-5", times=1, medicine=0, session_id=1)
         assert ok2.is_ok()
         assert svc._fight_queue.running is not None and svc._fight_queue.running.origin == "panel"
 
@@ -2423,9 +2429,9 @@ async def test_tk37_fight_panel_ui_submit_and_stop_scopes():
         cfg["fight_enabled"] = True
         stop_evt.clear()
         stop_calls.clear()
-        await inst.arknights_fight_ui_submit(stage="1-7", times=1, medicine=0)
+        await inst.arknights_fight_ui_submit(stage="1-7", times=1, medicine=0, session_id=1)
         await asyncio.sleep(0.02)
-        await inst.arknights_fight_ui_submit(stage="LS-5", times=1, medicine=0)
+        await inst.arknights_fight_ui_submit(stage="LS-5", times=1, medicine=0, session_id=1)
         st_all = await inst.arknights_fight_ui_stop(scope="all")
         assert st_all.is_ok() and stop_calls == ["user"]
         if svc._fight_worker is not None:
@@ -2499,7 +2505,7 @@ async def test_tk38_fight_single_queue_all_three_origins_serial():
             config_get=lambda: {"control_enabled": True, "fight_enabled": True},
         )
 
-        assert (await svc.handle_fight(action="submit", stage="1-7", times=1, confirm=True, origin="panel")).ok
+        assert (await svc.handle_fight(action="submit", stage="1-7", times=1, confirm=True, origin="panel", expected_session_id=1)).ok
         assert (await svc.handle_fight(action="submit", stage="CE-5", times=1, confirm=True, origin="manual")).ok
         assert (await svc.handle_fight_request(stage="LS-5", times=1, medicine=0)).ok
         iid = svc._fight_intents.pending_view()["intent_id"]
@@ -2560,6 +2566,7 @@ async def test_tk39_dashboard_context_control_fight_events_and_intent_isolation(
 
         await svc.handle_fight_request(stage="1-7", times=1, medicine=0)
         dash = await svc.build_dashboard_context()
+        assert dash["control"]["session_id"] == 1
         iid = dash["fight"]["pending_intent"]["intent_id"]
         assert iid and str(root) not in json.dumps(dash, ensure_ascii=False)
         assert iid not in json.dumps(svc._snapshot(), ensure_ascii=False)
