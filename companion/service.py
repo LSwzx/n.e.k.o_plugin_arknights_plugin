@@ -55,6 +55,7 @@ import math
 import random
 import re
 import time
+from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,13 +66,26 @@ from ..maa.errors import (
     EngineError,
     EngineNotReady,
     TaskBusy,
+    TaskConfirmExpired,
     TaskParamsInvalid,
 )
 from ..maa.fight import (
+    FIGHT_EXTRA_WHATS,
+    FIGHT_MEDICINE_CAP,
+    FIGHT_STAGE_ALLOWLIST,
+    FIGHT_TIMES_MAX,
     FightJob,
     FightJobState,
     FightQueue,
     FightRequest,
+)
+from .cards import confirm_card_actions, render_confirm_card, render_resolved_card
+from .fight_intent import (
+    FIGHT_EVENTS_RING,
+    FIGHT_INTENT_TTL_S,
+    FightIntent,
+    FightIntentStore,
+    IntentState,
 )
 from ..maa.win32 import (
     DEFAULT_WIN32_KEYBOARD_METHOD,
@@ -130,8 +144,11 @@ __all__ = [
     "MessagePart",
     "ErrorCopy",
     "RuntimePort",
+    "CardHandle",
+    "CreateCardFn",
     "CaptureOutcome",
     "StatusOutcome",
+    "FightIntentOutcome",
     "StageOutcome",
     "AdviceOutcome",
     "MemoryOutcome",
@@ -178,6 +195,29 @@ StoreSetPort = Callable[[str, Any], Awaitable[None]]
 
 ConfigPort = Callable[[], Mapping[str, Any]]
 """``() -> 当前配置快照``。用可调用对象而不是 dict，是为了热更新后不必重建 service。"""
+
+
+class CardHandle(Protocol):
+    async def update(
+        self,
+        *,
+        html: str | None = None,
+        summary: str | None = None,
+        actions: dict[str, Any] | None = None,
+    ) -> None: ...
+
+
+CreateCardFn = Callable[..., Awaitable[CardHandle | None]]
+
+_FIGHT_EVENT_PHASES: Final[frozenset[str]] = frozenset({
+    "started",
+    "progress",
+    "stopping",
+    "stopped",
+    "failed",
+    "link_lost",
+    "completed",
+})
 
 DEFAULT_CONNECT_CONFIG: Final[str] = "General"
 """``AsstAsyncConnect`` 的第 4 个参数的默认值（MAA 自己的默认配置名）。"""
@@ -616,6 +656,37 @@ class StatusOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class FightIntentOutcome:
+    """``arknights_request_fight`` 返回体（只含闭集字段，绝不含 ``intent_id``）。"""
+
+    ok: bool
+    user_text: str
+    reason: str = ""
+    stage: str = ""
+    times: int = 0
+    medicine: int = 0
+    expires_in_s: int = 0
+    card_shown: bool = False
+
+    def to_entry_dict(self) -> dict[str, Any]:
+        return {
+            "status": "awaiting_player_confirmation",
+            "stage": self.stage,
+            "times": self.times,
+            "medicine": self.medicine,
+            "stone": 0,
+            "expires_in_s": self.expires_in_s,
+            "card_shown": self.card_shown,
+            "instruction": (
+                "已向玩家发出确认卡片。玩家点确认前不要说任务已开始；"
+                "不要重复调用本工具；开始和结果会由系统消息通知。"
+            ),
+            "source": "arknights_request_fight",
+            "data_freshness": "live_snapshot_at_call",
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class StageOutcome:
     """关卡分析结果。``ocr_ok=False`` 是**事实**，不是失败。"""
 
@@ -892,6 +963,9 @@ class CompanionService:
         "_fight_queue",
         "_fight_worker",
         "_fight_med_seq",
+        "_create_card",
+        "_fight_intents",
+        "_fight_events",
     )
 
     def __init__(
@@ -904,6 +978,7 @@ class CompanionService:
         data_dir: Path,
         engine_root: Path | None = None,
         upload_image: UploadImageFn | None = None,
+        create_card: CreateCardFn | None = None,
         store_get: StorePort | None = None,
         store_set: StoreSetPort | None = None,
         config_get: ConfigPort | None = None,
@@ -955,6 +1030,9 @@ class CompanionService:
         self._fight_queue = FightQueue()
         self._fight_worker: asyncio.Task[None] | None = None
         self._fight_med_seq: int = 0
+        self._create_card = create_card
+        self._fight_intents = FightIntentStore()
+        self._fight_events: deque[dict[str, Any]] = deque(maxlen=FIGHT_EVENTS_RING)
 
     # ------------------------------------------------------------------
     # 业务入口（7 个，与 __init__.py 的 entry 一一对应）
@@ -1645,6 +1723,44 @@ class CompanionService:
                     priority=2,
                     dedupe_key=f"fight:{job.job_id}:med:{self._fight_med_seq}",
                 )
+        self._record_fight_event(job, event)
+
+    def _record_fight_event(self, job: FightJob, event: Any) -> None:
+        phase = getattr(getattr(event, "phase", None), "value", "")
+        if phase not in _FIGHT_EVENT_PHASES:
+            return
+        detail = getattr(event, "detail", None)
+        what = (
+            detail.get("what")
+            if isinstance(detail, Mapping) and detail.get("what") in FIGHT_EXTRA_WHATS
+            else ""
+        )
+        rec: dict[str, Any] = {
+            "at": int(time.time()),
+            "job_id": job.job_id,
+            "phase": phase,
+            "what": what,
+            "stage": sanitize_maa_text(str(getattr(event, "stage", "") or ""), limit=16),
+        }
+        for k in ("battles_done", "medicine_used", "current_sanity"):
+            v = detail.get(k) if isinstance(detail, Mapping) else None
+            if isinstance(v, int) and not isinstance(v, bool):
+                rec[k] = v
+        self._fight_events.append(rec)
+
+    def _record_fight_event_final(self, job: FightJob, kind: str) -> None:
+        phase = kind if kind in _FIGHT_EVENT_PHASES else "failed"
+        rec: dict[str, Any] = {
+            "at": int(time.time()),
+            "job_id": job.job_id,
+            "phase": phase,
+            "what": "",
+            "stage": sanitize_maa_text(job.request.stage, limit=16),
+        }
+        if job.summary is not None:
+            rec["battles_done"] = job.summary.battles_done
+            rec["medicine_used"] = job.summary.medicine_used
+        self._fight_events.append(rec)
 
     def _ensure_fight_worker(self) -> None:
         loop = asyncio.get_running_loop()
@@ -1704,6 +1820,7 @@ class CompanionService:
                     state=FightJobState.CANCELLED,
                     cancel_reason="session_changed",
                 )
+                self._record_fight_event_final(job, "stopped")
                 await self._push(
                     [_text(
                         "设备连接会话已经变了喵，为防止在新会话里误耗理智，"
@@ -1735,6 +1852,7 @@ class CompanionService:
         except EngineError as exc:
             code = exc.code.value if exc.code else "task.engine_error"
             self._fight_queue.finish(job, state=FightJobState.FAILED, error_code=code)
+            self._record_fight_event_final(job, "failed")
             parts = self._render_error(exc)
             visibility, ai_behavior, priority = push_meta(exc)
             await self._push(
@@ -1753,6 +1871,7 @@ class CompanionService:
                 state=FightJobState.FAILED,
                 error_code="task.engine_error",
             )
+            self._record_fight_event_final(job, "failed")
             await self._push(
                 [_text(f"刷「{job.request.stage}」时出了点意外喵，后面的排队我也先取消了。")],
                 source="arknights_fight_probe",
@@ -1770,6 +1889,7 @@ class CompanionService:
         med_used = summary.medicine_used if summary is not None else 0
         if status_str == "stopped":
             self._fight_queue.finish(job, state=FightJobState.STOPPED, summary=summary)
+            self._record_fight_event_final(job, "stopped")
             text = (
                 f"「{job.request.stage}」已停下喵：已打 {battles}/{job.request.times} 把，"
                 f"用了 {med_used} 个理智药。"
@@ -1785,6 +1905,7 @@ class CompanionService:
             return True
 
         self._fight_queue.finish(job, state=FightJobState.SUCCEEDED, summary=summary)
+        self._record_fight_event_final(job, "completed")
         text = (
             f"「{job.request.stage}」刷完啦喵：打了 {battles}/{job.request.times} 把，"
             f"用了 {med_used} 个理智药。"
@@ -1800,7 +1921,8 @@ class CompanionService:
         return True
 
     def cancel_fight_worker_nowait(self) -> None:
-        """关机前立刻清空等待队列并取消后台刷关 worker（不阻塞）。"""
+        """关机前立刻清空确认意图与等待队列并取消后台刷关 worker（不阻塞）。"""
+        self._fight_intents.cancel_all("shutdown")
         self._fight_queue.abort_pending("shutdown")
         worker = self._fight_worker
         if worker is not None and not worker.done():
@@ -1808,6 +1930,61 @@ class CompanionService:
                 worker.cancel()
             except RuntimeError:
                 pass
+
+    def _fight_preflight(
+        self,
+        stage: Any,
+        times: Any,
+        medicine: Any,
+    ) -> tuple[FightRequest, int | None]:
+        """``submit`` / ``request`` / ``confirm`` 共用的唯一预检点（不碰队列、不调 run_task）。"""
+        if resolve_connect_spec(self._config()).mode == "win32":
+            raise TaskParamsInvalid(task_type="Fight", reason="mode_unsupported")
+        cur_state = self._state_value()
+        if cur_state != "ready":
+            raise EngineNotReady(state=cur_state, required=("ready",))
+        if bool(getattr(self._runtime, "_connect_inflight", False)):
+            raise TaskBusy(task_type="Fight", reason="link_reconnecting", active_run_id="")
+        raw_sid = getattr(self._runtime, "session_id", None)
+        session_id = (
+            raw_sid if isinstance(raw_sid, int) and not isinstance(raw_sid, bool) else None
+        )
+        req = FightRequest.parse(stage, times, medicine, task_type="Fight")
+        self._fight_queue.assert_can_submit()
+        return req, session_id
+
+    def _enqueue_fight(
+        self,
+        req: FightRequest,
+        session_id: int | None,
+        *,
+        origin: str,
+    ) -> tuple[FightJob, int]:
+        """所有触发入口（manual / panel / llm）进队列的唯一函数。"""
+        job, pos = self._fight_queue.submit(req, session_id=session_id, origin=origin)
+        self._ensure_fight_worker()
+        return job, pos
+
+    async def _push_fight_queued(
+        self,
+        job: FightJob,
+        pos: int,
+        req: FightRequest,
+    ) -> tuple[str, list[MessagePart], bool, str | None]:
+        text = (
+            f"已把「{req.stage}」×{req.times}（理智药上限 {req.medicine}，源石=0）"
+            f"放进刷关队列啦喵（编号 {job.job_id}，排第 {pos} 位）。"
+        )
+        parts: list[MessagePart] = [_text(text)]
+        pushed, reason = await self._push(
+            parts,
+            source="arknights_fight_probe",
+            visibility=("chat",),
+            ai_behavior="read",
+            priority=2,
+            dedupe_key=f"fight:{job.job_id}:queued",
+        )
+        return text, parts, pushed, reason
 
     async def handle_fight(
         self,
@@ -1818,8 +1995,10 @@ class CompanionService:
         medicine: Any = 0,
         confirm: bool = False,
         job_id: str = "",
+        origin: str = "manual",
     ) -> StatusOutcome:
         """（实验性）白名单关卡串行刷关入口：``submit`` / ``status`` / ``cancel``。"""
+        origin = origin if origin in ("manual", "panel", "llm") else "manual"
         act = str(action or "submit").strip().lower()
         diagnostics: dict[str, Any] = {"action": act}
 
@@ -1939,19 +2118,8 @@ class CompanionService:
         try:
             if not confirm_flag:
                 raise TaskParamsInvalid(task_type="Fight", reason="confirm_required")
-            if resolve_connect_spec(self._config()).mode == "win32":
-                raise TaskParamsInvalid(task_type="Fight", reason="mode_unsupported")
-            cur_state = self._state_value()
-            if cur_state != "ready":
-                raise EngineNotReady(state=cur_state, required=("ready",))
-            if bool(getattr(self._runtime, "_connect_inflight", False)):
-                raise TaskBusy(task_type="Fight", reason="link_reconnecting", active_run_id="")
-            raw_sid = getattr(self._runtime, "session_id", None)
-            session_id = (
-                raw_sid if isinstance(raw_sid, int) and not isinstance(raw_sid, bool) else None
-            )
-            req = FightRequest.parse(stage, times, medicine, task_type="Fight")
-            job, pos = self._fight_queue.submit(req, session_id=session_id)
+            req, session_id = self._fight_preflight(stage, times, medicine)
+            job, pos = self._enqueue_fight(req, session_id, origin=origin)
         except EngineError as exc:
             parts = self._render_error(exc)
             visibility, ai_behavior, priority = push_meta(exc)
@@ -1976,20 +2144,7 @@ class CompanionService:
                 steps=("rejected",),
             )
 
-        self._ensure_fight_worker()
-        text = (
-            f"已把「{req.stage}」×{req.times}（理智药上限 {req.medicine}，源石=0）"
-            f"放进刷关队列啦喵（编号 {job.job_id}，排第 {pos} 位）。"
-        )
-        parts = [_text(text)]
-        pushed, reason = await self._push(
-            parts,
-            source="arknights_fight_probe",
-            visibility=("chat",),
-            ai_behavior="read",
-            priority=2,
-            dedupe_key=f"fight:{job.job_id}:queued",
-        )
+        text, parts, pushed, reason = await self._push_fight_queued(job, pos, req)
         diagnostics.update({
             "pushed": pushed,
             "reason": reason,
@@ -1998,6 +2153,7 @@ class CompanionService:
             "stage": req.stage,
             "times": req.times,
             "medicine": req.medicine,
+            "origin": origin,
         })
         return StatusOutcome(
             ok=True,
@@ -2007,6 +2163,317 @@ class CompanionService:
             diagnostics=diagnostics,
             steps=("enqueued",),
         )
+
+    async def _present_intent_card(self, intent: FightIntent) -> bool:
+        """展示确认卡片；卡片通道不可用或抛错时降级为不含 ``intent_id`` 的文字提示。"""
+        create_card = self._create_card
+        if callable(create_card):
+            body_html, css, summary = render_confirm_card(intent, ttl_s=FIGHT_INTENT_TTL_S)
+            actions = confirm_card_actions(intent.intent_id)
+            try:
+                card = await create_card(
+                    html=body_html,
+                    css=css,
+                    summary=summary,
+                    actions=actions,
+                )
+            except Exception:  # noqa: BLE001 - 卡片降级为文字提示，不抛错
+                logger.debug("create_card failed; falling back to text push", exc_info=True)
+                card = None
+            if card is not None:
+                intent.card = card
+                return True
+
+        ttl_int = int(FIGHT_INTENT_TTL_S)
+        req = intent.request
+        self._push_sync(
+            [_text(
+                f"我想帮你刷「{req.stage}」×{req.times}（理智药上限 {req.medicine}，源石 0，仅 ADB），"
+                f"请到插件面板的「刷关」区点确认；{ttl_int} 秒内有效。"
+            )],
+            source="arknights_request_fight",
+            visibility=("chat",),
+            ai_behavior="read",
+            priority=3,
+            dedupe_key=f"fight:intent:{intent.intent_id[:8]}",
+        )
+        return False
+
+    async def _update_intent_card(self, intent: FightIntent, headline: str) -> None:
+        card = intent.card
+        if card is None:
+            return
+        body_html, summary = render_resolved_card(intent, headline)
+        try:
+            await card.update(html=body_html, summary=summary, actions={})
+        except Exception:  # noqa: BLE001
+            logger.debug("intent card update failed", exc_info=True)
+
+    async def handle_fight_request(
+        self,
+        *,
+        stage: str = "",
+        times: Any = 1,
+        medicine: Any = 0,
+    ) -> FightIntentOutcome:
+        """``llm_tool`` 路径：只发确认卡，不执行任何任务、不入队。"""
+        gates_ok, gate_reason, gate_text = self._fight_gates_open()
+        if not gates_ok:
+            return FightIntentOutcome(ok=False, user_text=gate_text, reason=gate_reason)
+
+        if not callable(getattr(self._runtime, "run_task", None)):
+            return FightIntentOutcome(
+                ok=False,
+                user_text="当前引擎运行时还不支持刷关任务下发喵。",
+                reason="task_not_supported",
+            )
+
+        self._fight_intents.expire_due()
+        try:
+            req, session_id = self._fight_preflight(stage, times, medicine)
+            intent = self._fight_intents.create(req, session_id=session_id)
+        except EngineError as exc:
+            code = exc.code.value if exc.code else "task.engine_error"
+            return FightIntentOutcome(
+                ok=False,
+                user_text=self._join_text(self._render_error(exc)),
+                reason=code,
+            )
+
+        card_shown = await self._present_intent_card(intent)
+        ttl_int = int(FIGHT_INTENT_TTL_S)
+        return FightIntentOutcome(
+            ok=True,
+            user_text=(
+                f"已向玩家发出「{req.stage}」×{req.times}（理智药最多 {req.medicine}，源石 0）的确认卡片，"
+                f"等待玩家点击确认（{ttl_int} 秒内有效）。"
+            ),
+            stage=req.stage,
+            times=req.times,
+            medicine=req.medicine,
+            expires_in_s=ttl_int,
+            card_shown=card_shown,
+        )
+
+    async def handle_fight_confirm(
+        self,
+        *,
+        intent_id: str = "",
+        decision: str = "",
+    ) -> StatusOutcome:
+        """卡片按钮与面板按钮共用的确认处理。``take`` / 复查 / 入队之间无 ``await``。"""
+        dec = str(decision or "").strip().lower()
+        diagnostics: dict[str, Any] = {"decision": dec}
+        if dec not in ("approve", "reject"):
+            exc = TaskParamsInvalid(task_type="Fight", reason="decision_invalid")
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_fight_confirm",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({"pushed": pushed, "reason": reason, "error_code": exc.code.value})
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        self._fight_intents.expire_due()
+        try:
+            intent = self._fight_intents.take(str(intent_id or ""))
+        except TaskConfirmExpired as exc:
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_fight_confirm",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": reason,
+                "error_code": exc.code.value,
+                "expired_reason": exc.reason,
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("expired",),
+            )
+
+        if dec == "reject":
+            self._fight_intents.archive(intent, IntentState.REJECTED, "user")
+            await self._update_intent_card(intent, "已取消")
+            text = f"好的喵，已经取消了「{intent.request.stage}」×{intent.request.times} 的刷关申请。"
+            parts = [_text(text)]
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_fight_confirm",
+                visibility=("chat",),
+                ai_behavior="read",
+                priority=2,
+                dedupe_key=f"fight:intent:{intent.intent_id[:8]}:rejected",
+            )
+            diagnostics.update({"pushed": pushed, "reason": reason})
+            return StatusOutcome(
+                ok=True,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=("rejected_by_user",),
+            )
+
+        # --- approve 原子段（take / 复查 / 入队之间无 await） ---
+        fail_exc: EngineError | None = None
+        fail_reason = ""
+        fail_text = ""
+        job: FightJob | None = None
+        pos = 0
+        try:
+            gates_ok, gate_reason, gate_text = self._fight_gates_open()
+            if not gates_ok:
+                fail_reason = gate_reason
+                fail_text = gate_text
+                self._fight_intents.archive(intent, IntentState.FAILED, gate_reason)
+            elif not callable(getattr(self._runtime, "run_task", None)):
+                fail_reason = "task_not_supported"
+                fail_text = "当前引擎运行时还不支持刷关任务下发喵。"
+                self._fight_intents.archive(intent, IntentState.FAILED, fail_reason)
+            else:
+                cur_sid = getattr(self._runtime, "session_id", None)
+                if cur_sid != intent.session_id:
+                    raise TaskConfirmExpired(
+                        task_type="Fight",
+                        reason="session_changed",
+                        ttl_s=int(FIGHT_INTENT_TTL_S),
+                    )
+                self._fight_preflight(
+                    intent.request.stage,
+                    intent.request.times,
+                    intent.request.medicine,
+                )
+                job, pos = self._enqueue_fight(
+                    intent.request,
+                    intent.session_id,
+                    origin="llm",
+                )
+                intent.job_id = job.job_id
+                self._fight_intents.archive(intent, IntentState.APPROVED)
+        except EngineError as exc:
+            code = exc.code.value if exc.code else "task.engine_error"
+            self._fight_intents.archive(intent, IntentState.FAILED, code)
+            fail_exc = exc
+            fail_reason = code
+
+        if fail_exc is not None:
+            parts = self._render_error(fail_exc)
+            user_text = self._join_text(parts)
+            await self._update_intent_card(intent, f"没能开始：{fail_reason}")
+            visibility, ai_behavior, priority = push_meta(fail_exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_fight_confirm",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": reason,
+                "error_code": fail_reason,
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=user_text,
+                diagnostics=diagnostics,
+                steps=("failed",),
+            )
+
+        if fail_reason:
+            await self._update_intent_card(intent, f"没能开始：{fail_reason}")
+            diagnostics["reason"] = fail_reason
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=(_text(fail_text),),
+                user_text=fail_text,
+                diagnostics=diagnostics,
+                steps=("failed",),
+            )
+
+        assert job is not None
+        await self._update_intent_card(intent, f"已确认，排第 {pos} 位")
+        text, parts, pushed, reason = await self._push_fight_queued(job, pos, intent.request)
+        diagnostics.update({
+            "pushed": pushed,
+            "reason": reason,
+            "job_id": job.job_id,
+            "position": pos,
+            "stage": intent.request.stage,
+            "times": intent.request.times,
+            "medicine": intent.request.medicine,
+            "origin": "llm",
+        })
+        return StatusOutcome(
+            ok=True,
+            snapshot=self._snapshot(),
+            parts=tuple(parts),
+            user_text=text,
+            diagnostics=diagnostics,
+            steps=("approved", "enqueued"),
+        )
+
+    async def handle_fight_stop(self, *, scope: str = "all") -> StatusOutcome:
+        """面板停止按钮：``all``（清排队并停当前）或 ``current``（只停当前）。不受开关限制。"""
+        sc = str(scope or "all").strip().lower()
+        if sc not in ("all", "current"):
+            exc = TaskParamsInvalid(task_type="Fight", reason="bad_action")
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_fight_ui_stop",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics={"scope": sc, "pushed": pushed, "reason": reason, "error_code": exc.code.value},
+                steps=("rejected",),
+            )
+        if sc == "current":
+            running = self._fight_queue.running
+            if running is None:
+                text = "当前没有正在运行的刷关任务喵。"
+                return StatusOutcome(
+                    ok=True,
+                    snapshot=self._snapshot(),
+                    parts=(_text(text),),
+                    user_text=text,
+                    diagnostics={"scope": "current", "stop_sent": False},
+                    steps=("cancel",),
+                )
+            return await self.handle_fight(action="cancel", job_id=running.job_id)
+        return await self.handle_fight(action="cancel", job_id="")
 
     async def handle_engine_repair(self, *, clean: bool = False) -> StatusOutcome:
         """修复/重下引擎。**不接受 URL、不接受路径**（接口级安全约束，见 C8）。
@@ -2228,6 +2695,23 @@ class CompanionService:
             else None
         )
 
+        self._fight_intents.expire_due()
+        cfg = self._config()
+        ctl_on = as_bool(cfg.get("control_enabled"), False)
+        fight_on = as_bool(cfg.get("fight_enabled"), False)
+        mode = resolve_connect_spec(cfg).mode
+        block = ""
+        if not ctl_on:
+            block = "control_disabled"
+        elif not fight_on:
+            block = "fight_disabled"
+        elif mode == "win32":
+            block = "win32_unsupported"
+        elif state != "ready":
+            block = "not_ready"
+        elif bool(getattr(self._runtime, "_connect_inflight", False)):
+            block = "link_reconnecting"
+
         memory = await self.handle_memory()
         return {
             "service_ready": True,
@@ -2250,6 +2734,28 @@ class CompanionService:
                 "operators_ready": memory.operators_cache is not None,
                 "depot_ready": memory.depot_cache is not None,
                 "state": memory.state,
+            },
+            "control": {
+                "control_enabled": ctl_on,
+                "fight_enabled": fight_on,
+                "mode": mode,
+                "runtime_ready": state == "ready",
+                "can_submit": block == "",
+                "block_reason": block,
+                "limits": {
+                    "stages": sorted(FIGHT_STAGE_ALLOWLIST),
+                    "times_max": FIGHT_TIMES_MAX,
+                    "medicine_cap": FIGHT_MEDICINE_CAP,
+                    "queue_max_pending": self._fight_queue.max_pending,
+                    "intent_ttl_s": int(FIGHT_INTENT_TTL_S),
+                },
+            },
+            "fight": {
+                "queue": snapshot.get("fight_queue") or {},
+                "task": snapshot.get("task"),
+                "pending_intent": self._fight_intents.pending_view() if (ctl_on and fight_on) else None,
+                "recent_intents": self._fight_intents.recent_view(),
+                "events": list(self._fight_events),
             },
         }
 
