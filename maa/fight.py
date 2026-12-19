@@ -537,6 +537,7 @@ class FightJob:
     error_code: str = ""
     cancel_reason: str = ""
     session_id: int | None = None
+    origin: str = "manual"
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -545,6 +546,7 @@ class FightJob:
             "times": self.request.times,
             "medicine": self.request.medicine,
             "state": self.state.value,
+            "origin": self.origin,
             "run_id": self.run_id,
             "error_code": self.error_code,
             "cancel_reason": self.cancel_reason,
@@ -580,19 +582,32 @@ class FightQueue:
     def pending_count(self) -> int:
         return len(self._pending)
 
-    def submit(
-        self,
-        request: FightRequest,
-        *,
-        session_id: int | None = None,
-    ) -> tuple[FightJob, int]:
+    @property
+    def max_pending(self) -> int:
+        return self._max_pending
+
+    def assert_can_submit(self) -> None:
         if len(self._pending) >= self._max_pending:
             raise TaskQueueFull(
                 task_type="Fight",
                 pending=len(self._pending),
                 max_pending=self._max_pending,
             )
-        job = FightJob(job_id=uuid.uuid4().hex[:8], request=request, session_id=session_id)
+
+    def submit(
+        self,
+        request: FightRequest,
+        *,
+        session_id: int | None = None,
+        origin: str = "manual",
+    ) -> tuple[FightJob, int]:
+        self.assert_can_submit()
+        job = FightJob(
+            job_id=uuid.uuid4().hex[:8],
+            request=request,
+            session_id=session_id,
+            origin=origin,
+        )
         self._pending.append(job)
         return job, len(self._pending)
 
