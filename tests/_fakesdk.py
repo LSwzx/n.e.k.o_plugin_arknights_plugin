@@ -310,6 +310,23 @@ class FakeImages:
         return {"type": "image", "mime": mime or "image/png", "bytes": len(payload)}
 
 
+class FakeCard:
+    """``ctx.create_card`` 返回的假卡片句柄，记录每次 ``update`` 调用。"""
+
+    def __init__(self, payload: dict[str, Any]) -> None:
+        self.payload = payload
+        self.updates: list[dict[str, Any]] = []
+
+    async def update(
+        self,
+        *,
+        html: str | None = None,
+        summary: str | None = None,
+        actions: dict[str, Any] | None = None,
+    ) -> None:
+        self.updates.append({"html": html, "summary": summary, "actions": actions})
+
+
 class FakeCtx:
     """宿主上下文的最小替身：三个目录 + config + images。
 
@@ -325,6 +342,7 @@ class FakeCtx:
         dump_delay: float = 0.0,
         dump_error: BaseException | None = None,
         store: Any = None,
+        card_error: BaseException | None = None,
     ) -> None:
         self.root = Path(root)
         self.data_dir = self.root / "data"
@@ -336,6 +354,29 @@ class FakeCtx:
         )
         self.store = store
         self.images = FakeImages()
+        self.cards: list[FakeCard] = []
+        self.card_error = card_error
+
+    async def create_card(
+        self,
+        *,
+        html: str,
+        css: str = "",
+        summary: str = "",
+        actions: dict[str, Any] | None = None,
+        target_lanlan: str | None = None,
+    ) -> FakeCard:
+        if self.card_error is not None:
+            raise self.card_error
+        card = FakeCard({
+            "html": html,
+            "css": css,
+            "summary": summary,
+            "actions": dict(actions or {}),
+            "target_lanlan": target_lanlan,
+        })
+        self.cards.append(card)
+        return card
 
 
 def _ctx_dir(ctx: Any, attr: str, fallback: str) -> Path:

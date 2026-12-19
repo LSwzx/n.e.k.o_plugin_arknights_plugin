@@ -54,6 +54,7 @@ from .companion.service import (
     resolve_connect_spec,
 )
 from .maa.errors import EngineError
+from .maa.fight import FIGHT_STAGE_ALLOWLIST
 from .maa.provision import KNOWN_RELEASES, platform_key
 from .maa.runtime import MaaRuntime
 
@@ -84,6 +85,31 @@ TIMEOUT_CAPTURE: Final = 30
 TIMEOUT_RECOGNIZE: Final = 60
 TIMEOUT_RECONNECT: Final = 45
 TIMEOUT_REPAIR: Final = 280
+TIMEOUT_TASK_PROBE: Final = 120
+TIMEOUT_FIGHT_PROBE: Final = 30
+TIMEOUT_FIGHT_REQUEST: Final = 30
+TIMEOUT_FIGHT_CONFIRM: Final = 30
+TIMEOUT_FIGHT_UI: Final = 30
+
+_FIGHT_REQUEST_SCHEMA: Final = {
+    "type": "object",
+    "properties": {
+        "stage": {
+            "type": "string",
+            "enum": sorted(FIGHT_STAGE_ALLOWLIST),
+            "description": "要刷的关卡代号，只能从列表里选。",
+        },
+        "times": {
+            "type": "integer",
+            "description": "刷几把，1–10，默认 1。",
+        },
+        "medicine": {
+            "type": "integer",
+            "description": "最多允许用几个理智药，0–3，默认 0；源石永远不会用。",
+        },
+    },
+    "required": ["stage"],
+}
 
 # --- 引擎自身的两个超时（秒）---
 # 这两个数不属于"入口预算"，它们是 `MaaRuntime` 的**内部**超时，但决定用户体感：
@@ -129,6 +155,8 @@ UPLOAD_TIMEOUT: Final = 10.0
 # `_connect_quietly()` 共同使用，解析规则只有一份：`companion.service.resolve_connect_params`。
 _CONFIG_KEYS: Final = (
     "connect_mode",
+    "control_enabled",
+    "fight_enabled",
     "adb_address",
     "adb_path",
     "adb_connect_config",
@@ -327,6 +355,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
         钩子内部原来没有任何超时，而宿主只有 1.5s 就会 ``terminate()`` —— 超时后宿主
         杀掉整个进程，比我们自己"放弃等待 + 记一条 warning"要糟得多。
         """
+        if self._service is not None:
+            self._service.cancel_fight_worker_nowait()
         try:
             await asyncio.wait_for(self._shutdown_inner(), timeout=SHUTDOWN_BUDGET)
         except (asyncio.TimeoutError, TimeoutError):
@@ -651,6 +681,224 @@ class ArknightsNekoCompanion(NekoPluginBase):
         return self._trace_call("arknights_engine_repair", args, outcome)
 
     # ------------------------------------------------------------------
+    # 入口 8：操控试金石（非 llm_tool，默认受 control_enabled=false 门禁保护）
+    # ------------------------------------------------------------------
+    @plugin_entry(
+        id="arknights_task_probe",
+        timeout=TIMEOUT_TASK_PROBE,
+        name="操控试金石",
+        description="（实验性）下发一个不耗理智的试金石任务并回报状态：StartUp=回到主界面；"
+        "CloseDown=关闭游戏客户端，必须 confirm=true 且仅 ADB 模式。需要配置 control_enabled=true。"
+        "Fight 刷关请用 arknights_fight_probe。不是 llm_tool：模型不可调用。",
+    )
+    async def arknights_task_probe(
+        self,
+        task: str = "StartUp",
+        confirm: bool = False,
+        **_: Any,
+    ) -> Any:
+        confirm_flag = _as_bool(confirm, False)
+        args = {"task": str(task or "StartUp"), "confirm": confirm_flag}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_task_probe", args=args)
+        outcome = await service.handle_task_probe(task=args["task"], confirm=confirm_flag)
+        return self._trace_call("arknights_task_probe", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 9：白名单刷关队列（非 llm_tool，受 control_enabled + fight_enabled 双门禁保护）
+    # ------------------------------------------------------------------
+    @plugin_entry(
+        id="arknights_fight_probe",
+        timeout=TIMEOUT_FIGHT_PROBE,
+        name="刷关队列",
+        description="（实验性）白名单关卡串行刷关入口：action=submit/status/cancel；"
+        "submit 必须 confirm=true、仅 ADB 模式、固定 stone=0 且受白名单关卡与理智药上限约束，"
+        "入队即返回，进度与终态通过消息推送。需要同时打开 control_enabled=true 与 fight_enabled=true。"
+        "不是 llm_tool：模型不可调用。",
+    )
+    async def arknights_fight_probe(
+        self,
+        action: str = "submit",
+        stage: str = "",
+        times: Any = 1,
+        medicine: Any = 0,
+        confirm: bool = False,
+        job_id: str = "",
+        **_: Any,
+    ) -> Any:
+        confirm_flag = _as_bool(confirm, False)
+        args = {
+            "action": str(action or "submit"),
+            "stage": str(stage or ""),
+            "times": times,
+            "medicine": medicine,
+            "confirm": confirm_flag,
+            "job_id": str(job_id or ""),
+        }
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_fight_probe", args=args)
+        outcome = await service.handle_fight(
+            action=args["action"],
+            stage=args["stage"],
+            times=times,
+            medicine=medicine,
+            confirm=confirm_flag,
+            job_id=args["job_id"],
+        )
+        return self._trace_call("arknights_fight_probe", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 10：对话发起刷关申请（llm_tool，只发确认卡、不直接执行）
+    # ------------------------------------------------------------------
+    @plugin_entry(
+        id="arknights_request_fight",
+        timeout=TIMEOUT_FIGHT_REQUEST,
+        name="申请代打刷关",
+        description="（实验性，消耗理智）向玩家发出刷关确认卡片；玩家点确认前不会执行。"
+        "需要 control_enabled 与 fight_enabled 都为 true。",
+    )
+    @llm_tool(
+        name="arknights_request_fight",
+        timeout=TIMEOUT_FIGHT_REQUEST,
+        parameters=_FIGHT_REQUEST_SCHEMA,
+        description="玩家明确说想让你代打、刷某一关时使用。这一步**只是发起申请**：会向玩家弹出确认卡片，"
+        "玩家点「确认」之前不会开始，也不消耗理智。调用后只能说「我发了确认卡，等你点」，"
+        "不得说成已经开始；同一时间只有一张确认卡，已有待确认时不要重复调用，也不要替玩家确认；"
+        "只能刷列表里的关卡，源石不会使用；功能未开启时会返回提示，按提示告诉玩家去设置里打开。",
+    )
+    async def arknights_request_fight(
+        self,
+        stage: str = "",
+        times: Any = 1,
+        medicine: Any = 0,
+        **_: Any,
+    ) -> Any:
+        args = {"stage": str(stage or "")[:32], "times": times, "medicine": medicine}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_request_fight", args=args)
+        outcome = await service.handle_fight_request(
+            stage=args["stage"],
+            times=times,
+            medicine=medicine,
+        )
+        return self._trace_call("arknights_request_fight", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 11：确认或取消刷关申请（仅给卡片与面板按钮，非 llm_tool）
+    # ------------------------------------------------------------------
+    @ui.action(
+        id="arknights_fight_confirm",
+        label="确认或取消刷关申请",
+        tone="primary",
+        refresh_context=True,
+    )
+    @plugin_entry(
+        id="arknights_fight_confirm",
+        timeout=TIMEOUT_FIGHT_CONFIRM,
+        name="刷关确认",
+        description="（实验性）确认或取消一张待确认的刷关申请，只给确认卡片和面板按钮调用。"
+        "不是 llm_tool：模型不可调用。",
+    )
+    async def arknights_fight_confirm(
+        self,
+        intent_id: str = "",
+        decision: str = "",
+        **_: Any,
+    ) -> Any:
+        args = {
+            "decision": str(decision or "")[:16],
+            "intent_len": len(str(intent_id or "")),
+        }
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_fight_confirm", args=args)
+        outcome = await service.handle_fight_confirm(
+            intent_id=str(intent_id or ""),
+            decision=decision,
+        )
+        return self._trace_call("arknights_fight_confirm", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 12：面板表单提交刷关（非 llm_tool，面板弹窗即玩家确认）
+    # ------------------------------------------------------------------
+    @ui.action(
+        id="arknights_fight_ui_submit",
+        label="提交刷关",
+        tone="primary",
+        refresh_context=True,
+    )
+    @plugin_entry(
+        id="arknights_fight_ui_submit",
+        timeout=TIMEOUT_FIGHT_UI,
+        name="面板提交刷关",
+        description="（实验性）由 Hosted UI 面板提交白名单刷关任务（面板弹窗即玩家确认）。"
+        "不是 llm_tool：模型不可调用。",
+    )
+    async def arknights_fight_ui_submit(
+        self,
+        stage: str = "",
+        times: Any = 1,
+        medicine: Any = 0,
+        session_id: Any = None,
+        **_: Any,
+    ) -> Any:
+        expected_sid: int | None = None
+        if isinstance(session_id, int) and not isinstance(session_id, bool):
+            expected_sid = session_id
+        elif isinstance(session_id, str) and session_id.strip().isdigit():
+            expected_sid = int(session_id.strip())
+        args = {
+            "stage": str(stage or "")[:32],
+            "times": times,
+            "medicine": medicine,
+            "session_id": expected_sid,
+        }
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_fight_ui_submit", args=args)
+        outcome = await service.handle_fight(
+            action="submit",
+            stage=args["stage"],
+            times=times,
+            medicine=medicine,
+            confirm=True,
+            origin="panel",
+            expected_session_id=expected_sid,
+        )
+        return self._trace_call("arknights_fight_ui_submit", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 13：面板停止刷关（非 llm_tool，不受开关限制）
+    # ------------------------------------------------------------------
+    @ui.action(
+        id="arknights_fight_ui_stop",
+        label="停止刷关",
+        tone="danger",
+        refresh_context=True,
+    )
+    @plugin_entry(
+        id="arknights_fight_ui_stop",
+        timeout=TIMEOUT_FIGHT_UI,
+        name="面板停止刷关",
+        description="（实验性）由 Hosted UI 面板停止当前刷关任务或清空队列（不受刷关开关限制）。"
+        "不是 llm_tool：模型不可调用。",
+    )
+    async def arknights_fight_ui_stop(
+        self,
+        scope: str = "all",
+        **_: Any,
+    ) -> Any:
+        args = {"scope": str(scope or "all")[:16]}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_fight_ui_stop", args=args)
+        outcome = await service.handle_fight_stop(scope=args["scope"])
+        return self._trace_call("arknights_fight_ui_stop", args, outcome)
+
+    # ------------------------------------------------------------------
     # Hosted UI 只读面板上下文（与 plugin.toml [[plugin.ui.panel]] context="dashboard" 对应）
     # ------------------------------------------------------------------
     @ui.context(id="dashboard", title="yui 陪玩")
@@ -681,6 +929,21 @@ class ArknightsNekoCompanion(NekoPluginBase):
                 "operators_ready": False,
                 "depot_ready": False,
                 "state": state,
+            },
+            "control": {
+                "control_enabled": False,
+                "fight_enabled": False,
+                "session_id": None,
+                "can_submit": False,
+                "block_reason": "control_disabled",
+                "limits": {},
+            },
+            "fight": {
+                "queue": {},
+                "task": None,
+                "pending_intent": None,
+                "recent_intents": [],
+                "events": [],
             },
         }
 
@@ -1113,6 +1376,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
             data_dir=data_dir,
             engine_root=engine_root,
             upload_image=self._upload_image,
+            create_card=self._create_card_port,
             store_get=self._store.get,
             store_set=self._store.set,                # 陪玩记忆的唯一写路径（last_stage）
             config_get=lambda: self._config,
@@ -1326,6 +1590,20 @@ class ArknightsNekoCompanion(NekoPluginBase):
         if _accepts_kwarg(self.ctx.images.upload, "timeout"):
             kwargs["timeout"] = UPLOAD_TIMEOUT
         return await self.ctx.images.upload(data, **kwargs)
+
+    async def _create_card_port(
+        self,
+        *,
+        html: str,
+        css: str,
+        summary: str,
+        actions: Mapping[str, Any],
+    ) -> Any:
+        """``ctx.create_card`` 的薄包装。能力探测：老 SDK 没有就返回 None，service 会降级为文字提示。"""
+        create = getattr(self.ctx, "create_card", None)
+        if not callable(create):
+            return None
+        return await create(html=html, css=css, summary=summary, actions=dict(actions))
 
     def _startup_data(self) -> dict[str, Any]:
         """startup / status 的兜底载荷：只回**结构化**字段，不回文案、不回路径。

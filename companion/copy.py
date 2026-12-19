@@ -228,7 +228,7 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
     ),
     # --- 门禁（安全边界，不是故障） ---
     ErrorCode.TASK_NOT_ALLOWED: ErrorCopy(
-        text="这个我不能做喵（只帮看，不代打）",
+        text="这个我不能做喵（基建、招募、商店这类我不代打；刷关只放行你确认过的白名单关卡）",
         hint="",
         ai_behavior="respond",
         priority=6,
@@ -290,6 +290,92 @@ _COPY: Final[Mapping[ErrorCode, ErrorCopy]] = {
         hint="在 N.E.K.O 插件中心重载一次明日方舟陪玩插件即可生效。",
         ai_behavior="respond",
         priority=4,
+    ),
+    # --- 操控任务（试金石任务与 Fight 刷关） ---
+    ErrorCode.TASK_PARAMS_INVALID: ErrorCopy(
+        text="这个任务的参数我不收喵（超出了允许范围）",
+        hint="只认白名单里的任务和参数；账号我一律不接；关卡和理智药只认白名单和上限。",
+        ai_behavior="respond",
+        priority=6,
+    ),
+    ErrorCode.TASK_BUSY: ErrorCopy(
+        text="上一件事还没收尾喵（{task_type}）",
+        hint="等它结束再试；刷关任务可以用 arknights_fight_probe 的 cancel 停掉。",
+        ai_behavior="read",
+        priority=3,
+    ),
+    ErrorCode.TASK_REJECTED: ErrorCopy(
+        text="引擎没收下这个任务喵（{task_type}）",
+        hint="多半是引擎版本和任务参数对不上，把 arknights_status 的 state 发我。",
+        ai_behavior="read",
+        priority=4,
+    ),
+    ErrorCode.TASK_CHAIN_ERROR: ErrorCopy(
+        text="「{task_type}」做到「{stage}」这一步出错了喵",
+        hint="看看游戏是不是被公告或更新弹窗挡住，或者游戏没在运行；回到主界面后再试。",
+        ai_behavior="respond",
+        priority=4,
+    ),
+    ErrorCode.TASK_TIMEOUT: ErrorCopy(
+        text="「{task_type}」等了 {timeout_s} 秒还没做完，我先让它停下了喵",
+        hint="游戏可能卡在加载或弹窗；确认画面后再试。",
+        ai_behavior="respond",
+        priority=4,
+    ),
+    ErrorCode.TASK_LINK_LOST: ErrorCopy(
+        text="做「{task_type}」的时候连接断了喵",
+        hint="任务已经叫停；先点 arknights_reconnect 重连，再确认游戏状态。",
+        visibility=("chat", "hud"),
+        ai_behavior="respond",
+        priority=5,
+    ),
+    ErrorCode.TASK_ENGINE_ERROR: ErrorCopy(
+        text="引擎在做「{task_type}」时报了内部错误喵",
+        hint="重试一次；还不行把 arknights_status 的 state 发我。",
+        ai_behavior="respond",
+        priority=4,
+    ),
+    ErrorCode.TASK_INTERRUPTED: ErrorCopy(
+        text="「{task_type}」被中途打断了喵（不是我主动停的）",
+        hint="看看是不是有别的操作动了引擎；确认后再试。",
+        ai_behavior="read",
+        priority=3,
+    ),
+    ErrorCode.TASK_STAGE_NOT_ALLOWED: ErrorCopy(
+        text="这一关「{stage}」不在我能刷的名单里喵",
+        hint="只放行这些关卡：{allowlist}；别的关我不接。",
+        ai_behavior="respond",
+        priority=6,
+    ),
+    ErrorCode.TASK_MEDICINE_OVER_CAP: ErrorCopy(
+        text="理智药一次我最多只用 {cap} 个喵（要的是 {requested} 个）",
+        hint="把 medicine 调到上限以内再来；源石我一律不碰。",
+        ai_behavior="respond",
+        priority=6,
+    ),
+    ErrorCode.TASK_QUEUE_FULL: ErrorCopy(
+        text="排队的刷关任务已经满了喵（最多排 {max_pending} 个）",
+        hint="等前面的打完，或者先用 arknights_fight_probe 的 cancel 取消再提交。",
+        ai_behavior="read",
+        priority=3,
+    ),
+    ErrorCode.TASK_SANITY_INSUFFICIENT: ErrorCopy(
+        text="理智不够，「{task_type}」一把都没打成喵",
+        hint="等理智回复，或者把 medicine 调高一点（不超过上限）再来；源石我不碰。",
+        ai_behavior="respond",
+        priority=3,
+    ),
+    ErrorCode.TASK_CONFIRM_PENDING: ErrorCopy(
+        text="已经有一张刷关确认卡在等玩家点了喵（还剩 {expires_in_s} 秒）",
+        hint="先让玩家确认或取消那一张；不要重复发起，也不要替玩家点确认。",
+        ai_behavior="read",
+        priority=3,
+    ),
+    ErrorCode.TASK_CONFIRM_EXPIRED: ErrorCopy(
+        text="这张刷关确认卡已经失效了喵",
+        hint="确认卡只在 {ttl_s} 秒内有效、只能点一次；想刷的话请让我重新发起一张。",
+        ai_behavior="read",
+        priority=3,
     ),
 }
 
@@ -438,6 +524,37 @@ def render_error(
         title=sanitize_maa_text(str(getattr(exc, "title", "") or "明日方舟"), limit=64),
         current_mode=sanitize_maa_text(str(getattr(exc, "current_mode", "") or "adb"), limit=16),
         requested_mode=sanitize_maa_text(str(getattr(exc, "requested_mode", "") or "win32"), limit=16),
+        task_type=sanitize_maa_text(str(getattr(exc, "task_type", "") or "任务"), limit=32),
+        stage=sanitize_maa_text(str(getattr(exc, "stage", "") or "未知"), limit=64),
+        reason=sanitize_maa_text(str(getattr(exc, "reason", "") or "未知"), limit=32),
+        allowlist=" / ".join(
+            sanitize_maa_text(str(x), limit=16) for x in getattr(exc, "allowlist", ())
+        ) or "…",
+        requested=(
+            "?"
+            if getattr(exc, "requested", None) is None or getattr(exc, "requested", None) == ""
+            else str(getattr(exc, "requested"))
+        ),
+        cap=(
+            "?"
+            if getattr(exc, "cap", None) is None or getattr(exc, "cap", None) == ""
+            else str(getattr(exc, "cap"))
+        ),
+        max_pending=(
+            "?"
+            if getattr(exc, "max_pending", None) is None or getattr(exc, "max_pending", None) == ""
+            else str(getattr(exc, "max_pending"))
+        ),
+        expires_in_s=(
+            "?"
+            if getattr(exc, "expires_in_s", None) is None or getattr(exc, "expires_in_s", None) == ""
+            else str(getattr(exc, "expires_in_s"))
+        ),
+        ttl_s=(
+            "?"
+            if getattr(exc, "ttl_s", None) is None or getattr(exc, "ttl_s", None) == ""
+            else str(getattr(exc, "ttl_s"))
+        ),
     )
 
     parts: list[MessagePart] = []

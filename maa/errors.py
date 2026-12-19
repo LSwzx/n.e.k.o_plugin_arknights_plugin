@@ -46,6 +46,7 @@ __all__ = [
     "PROVISION_CODES",
     "CAPTURE_CODES",
     "RESOURCE_CODES",
+    "TASK_CODES",
     "EngineDownloadFailed",
     "EngineHashMismatch",
     "EngineUnpackFailed",
@@ -73,6 +74,20 @@ __all__ = [
     "Win32AttachFailed",
     "Win32AttachTimeout",
     "Win32ModeRequiresReload",
+    "TaskParamsInvalid",
+    "TaskBusy",
+    "TaskRejected",
+    "TaskChainFailed",
+    "TaskTimeout",
+    "TaskLinkLost",
+    "TaskEngineError",
+    "TaskInterrupted",
+    "TaskStageNotAllowed",
+    "TaskMedicineOverCap",
+    "TaskQueueFull",
+    "TaskSanityInsufficient",
+    "TaskConfirmPending",
+    "TaskConfirmExpired",
 ]
 
 
@@ -124,6 +139,22 @@ class ErrorCode(enum.Enum):
     WIN32_ATTACH_FAILED: Final = "win32.attach_failed"
     WIN32_ATTACH_TIMEOUT: Final = "win32.attach_timeout"
     WIN32_MODE_REQUIRES_RELOAD: Final = "win32.mode_requires_reload"
+
+    # --- 操控任务（试金石任务下发与状态回传） ---
+    TASK_PARAMS_INVALID: Final = "task.params_invalid"
+    TASK_BUSY: Final = "task.busy"
+    TASK_REJECTED: Final = "task.rejected"
+    TASK_CHAIN_ERROR: Final = "task.chain_error"
+    TASK_TIMEOUT: Final = "task.timeout"
+    TASK_LINK_LOST: Final = "task.link_lost"
+    TASK_ENGINE_ERROR: Final = "task.engine_error"
+    TASK_INTERRUPTED: Final = "task.interrupted"
+    TASK_STAGE_NOT_ALLOWED: Final = "task.stage_not_allowed"
+    TASK_MEDICINE_OVER_CAP: Final = "task.medicine_over_cap"
+    TASK_QUEUE_FULL: Final = "task.queue_full"
+    TASK_SANITY_INSUFFICIENT: Final = "task.sanity_insufficient"
+    TASK_CONFIRM_PENDING: Final = "task.confirm_pending"
+    TASK_CONFIRM_EXPIRED: Final = "task.confirm_expired"
 
 
 # ---------------------------------------------------------------------------
@@ -209,6 +240,24 @@ RESOURCE_CODES: Final[frozenset[ErrorCode]] = frozenset({
 **重新下载一次引擎**（``bootstrap(force=True)``），不是查网络、也不是清盘。
 ``service`` 用 ``exc.code in RESOURCE_CODES`` 选那条文案，别按 isinstance 判。
 """
+
+TASK_CODES: Final[frozenset[ErrorCode]] = frozenset({
+    ErrorCode.TASK_PARAMS_INVALID,
+    ErrorCode.TASK_BUSY,
+    ErrorCode.TASK_REJECTED,
+    ErrorCode.TASK_CHAIN_ERROR,
+    ErrorCode.TASK_TIMEOUT,
+    ErrorCode.TASK_LINK_LOST,
+    ErrorCode.TASK_ENGINE_ERROR,
+    ErrorCode.TASK_INTERRUPTED,
+    ErrorCode.TASK_STAGE_NOT_ALLOWED,
+    ErrorCode.TASK_MEDICINE_OVER_CAP,
+    ErrorCode.TASK_QUEUE_FULL,
+    ErrorCode.TASK_SANITY_INSUFFICIENT,
+    ErrorCode.TASK_CONFIRM_PENDING,
+    ErrorCode.TASK_CONFIRM_EXPIRED,
+})
+"""操控任务家族（独立于 ``CAPTURE_CODES``）。"""
 
 
 # ---------------------------------------------------------------------------
@@ -901,4 +950,310 @@ class Win32ModeRequiresReload(EngineError):
             f"win32 mode requires reload: current_mode={current_mode!r} requested_mode={requested_mode!r}",
             current_mode=current_mode,
             requested_mode=requested_mode,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 操控任务异常（8 个叶子异常；why 绝不进 _DISPLAY_FIELDS）
+# ---------------------------------------------------------------------------
+class TaskParamsInvalid(EngineError):
+    """操控任务参数校验失败（客户端类型、缺确认或模式不支持）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_PARAMS_INVALID
+    _DISPLAY_FIELDS = ("task_type", "reason")
+
+    def __init__(self, *, task_type: str, reason: str) -> None:
+        super().__init__(
+            f"task params invalid: task_type={task_type!r} reason={reason!r}",
+            task_type=task_type,
+            reason=reason,
+        )
+
+
+class TaskBusy(EngineError):
+    """已有任务运行、停止未确认、链路重连中或引擎忙（``AsstStart`` 返回 False）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_BUSY
+    _DISPLAY_FIELDS = ("task_type", "reason")
+
+    def __init__(self, *, task_type: str, reason: str, active_run_id: str = "") -> None:
+        super().__init__(
+            f"task busy: task_type={task_type!r} reason={reason!r} active_run_id={active_run_id!r}",
+            task_type=task_type,
+            reason=reason,
+            active_run_id=active_run_id,
+        )
+
+
+class TaskRejected(EngineError):
+    """``AsstAppendTask`` 返回 0（类型或参数 JSON 被引擎拒绝）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_REJECTED
+    _DISPLAY_FIELDS = ("task_type",)
+
+    def __init__(self, *, task_type: str, reason: str = "append_returned_0") -> None:
+        super().__init__(
+            f"task rejected: task_type={task_type!r} reason={reason!r}",
+            task_type=task_type,
+            reason=reason,
+        )
+
+
+class TaskChainFailed(EngineError):
+    """收到 ``TaskChainError (10000)``。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_CHAIN_ERROR
+    _DISPLAY_FIELDS = ("task_type", "stage")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str,
+        task_id: int,
+        stage: str = "",
+        elapsed_s: float = 0.0,
+    ) -> None:
+        super().__init__(
+            f"task chain error: task_type={task_type!r} run_id={run_id!r} task_id={task_id!r} stage={stage!r}",
+            task_type=task_type,
+            run_id=run_id,
+            task_id=int(task_id),
+            stage=stage,
+            elapsed_s=float(elapsed_s),
+        )
+
+
+class TaskTimeout(EngineError):
+    """任务超过硬上限（``deadline``）或连续无事件卡死（``stall``）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_TIMEOUT
+    _DISPLAY_FIELDS = ("task_type", "timeout_s", "kind")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str,
+        task_id: int,
+        timeout_s: float,
+        kind: str,
+        stage: str = "",
+        stop_confirmed: bool = False,
+    ) -> None:
+        super().__init__(
+            f"task timeout: task_type={task_type!r} run_id={run_id!r} kind={kind!r} timeout_s={timeout_s!r}",
+            task_type=task_type,
+            run_id=run_id,
+            task_id=int(task_id),
+            timeout_s=float(timeout_s),
+            kind=kind,
+            stage=stage,
+            stop_confirmed=bool(stop_confirmed),
+        )
+
+
+class TaskLinkLost(EngineError):
+    """预检发现未连接/断链，或任务运行中收到 ``Disconnect``。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_LINK_LOST
+    _DISPLAY_FIELDS = ("task_type", "phase")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str = "",
+        why: str = "",
+        phase: str = "running",
+    ) -> None:
+        super().__init__(
+            f"task link lost: task_type={task_type!r} run_id={run_id!r} phase={phase!r} why={why!r}",
+            task_type=task_type,
+            run_id=run_id,
+            why=why,
+            phase=phase,
+        )
+
+
+class TaskEngineError(EngineError):
+    """任务运行中收到引擎内部故障（msg 0 / 1 / 5）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_ENGINE_ERROR
+    _DISPLAY_FIELDS = ("task_type", "msg")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str,
+        msg: int,
+        why: str = "",
+    ) -> None:
+        super().__init__(
+            f"task engine error: task_type={task_type!r} run_id={run_id!r} msg={msg!r} why={why!r}",
+            task_type=task_type,
+            run_id=run_id,
+            msg=int(msg),
+            why=why,
+        )
+
+
+class TaskInterrupted(EngineError):
+    """收到 ``TaskChainStopped (10004)``，但停止不是由本插件主动发起的。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_INTERRUPTED
+    _DISPLAY_FIELDS = ("task_type",)
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str,
+        task_id: int,
+        stage: str = "",
+    ) -> None:
+        super().__init__(
+            f"task interrupted: task_type={task_type!r} run_id={run_id!r} task_id={task_id!r} stage={stage!r}",
+            task_type=task_type,
+            run_id=run_id,
+            task_id=int(task_id),
+            stage=stage,
+        )
+
+
+class TaskStageNotAllowed(EngineError):
+    """刷关关卡为空、格式非法、不在白名单内，或运行期回传关卡漂移。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_STAGE_NOT_ALLOWED
+    _DISPLAY_FIELDS = ("task_type", "reason")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        stage: str,
+        reason: str,
+        allowlist: Sequence[str] = (),
+    ) -> None:
+        clipped_stage = str(stage)[:32]
+        super().__init__(
+            f"task stage not allowed: task_type={task_type!r} stage={clipped_stage!r} reason={reason!r}",
+            task_type=task_type,
+            stage=clipped_stage,
+            reason=reason,
+            allowlist=tuple(allowlist),
+        )
+
+
+class TaskMedicineOverCap(EngineError):
+    """理智药请求超过硬上限，或运行期实际耗药越界。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_MEDICINE_OVER_CAP
+    _DISPLAY_FIELDS = ("task_type", "requested", "cap", "phase")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        requested: int,
+        cap: int,
+        used: int = 0,
+        phase: str = "preflight",
+    ) -> None:
+        super().__init__(
+            f"task medicine over cap: task_type={task_type!r} requested={requested!r} "
+            f"cap={cap!r} used={used!r} phase={phase!r}",
+            task_type=task_type,
+            requested=int(requested),
+            cap=int(cap),
+            used=int(used),
+            phase=phase,
+        )
+
+
+class TaskQueueFull(EngineError):
+    """串行刷关队列等待位已满。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_QUEUE_FULL
+    _DISPLAY_FIELDS = ("task_type", "pending", "max_pending")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        pending: int,
+        max_pending: int,
+    ) -> None:
+        super().__init__(
+            f"task queue full: task_type={task_type!r} pending={pending!r} max_pending={max_pending!r}",
+            task_type=task_type,
+            pending=int(pending),
+            max_pending=int(max_pending),
+        )
+
+
+class TaskSanityInsufficient(EngineError):
+    """理智不足导致刷关一把未完成。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_SANITY_INSUFFICIENT
+    _DISPLAY_FIELDS = ("task_type", "stage")
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        run_id: str,
+        stage: str = "",
+        sanity_before: int | None = None,
+    ) -> None:
+        super().__init__(
+            f"task sanity insufficient: task_type={task_type!r} run_id={run_id!r} "
+            f"stage={stage!r} sanity_before={sanity_before!r}",
+            task_type=task_type,
+            run_id=run_id,
+            stage=stage,
+            sanity_before=sanity_before,
+        )
+
+
+class TaskConfirmPending(EngineError):
+    """当前已有一张未过期的刷关确认卡在等玩家点击（单槽拒重发）。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_CONFIRM_PENDING
+    _DISPLAY_FIELDS = ("task_type", "expires_in_s")
+
+    def __init__(self, *, task_type: str, expires_in_s: int) -> None:
+        super().__init__(
+            f"task confirm pending: task_type={task_type!r} expires_in_s={expires_in_s!r}",
+            task_type=task_type,
+            expires_in_s=int(expires_in_s),
+        )
+
+
+class TaskConfirmExpired(EngineError):
+    """确认卡不存在、已处理、已过期或设备会话已变化。"""
+
+    code: ClassVar[ErrorCode] = ErrorCode.TASK_CONFIRM_EXPIRED
+    _DISPLAY_FIELDS = ("task_type", "reason")
+    VALID_REASONS: ClassVar[frozenset[str]] = frozenset({
+        "unknown",
+        "resolved",
+        "expired",
+        "session_changed",
+    })
+
+    def __init__(
+        self,
+        *,
+        task_type: str,
+        reason: str,
+        ttl_s: int = 120,
+    ) -> None:
+        safe_reason = reason if reason in self.VALID_REASONS else "unknown"
+        super().__init__(
+            f"task confirm expired: task_type={task_type!r} reason={safe_reason!r} ttl_s={ttl_s!r}",
+            task_type=task_type,
+            reason=safe_reason,
+            ttl_s=int(ttl_s),
         )

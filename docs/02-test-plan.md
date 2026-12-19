@@ -435,7 +435,7 @@ SetConnectionExtras → Connect`。
 | S10 | service | 每个码 | 文案含猫娘口吻标记（称呼/语气词）**且**同时含 S02 的动作信息（同一条断言两个条件） | 只卖萌没信息，或只有冷冰冰的报错 |
 | S11 | service | 模拟 `on_startup` 路径（G5 缓解：启动期只存 pending_notice，不 push） | `on_startup` 期间 `push_message` **零调用**；`ctx.images.upload()` **零调用**（该 API 明确禁止在生命周期钩子里调）；补发发生在第一次业务 entry 内 | 钩子里发消息/传图 → 宿主侧不可预期失败，或启动被判 startup-failed |
 | S12 | service | 触发 `TaskNotAllowed`（如用户说"帮我打这一关"） | 文案**不得含"失败/错误/异常"字样**（它是安全边界，不是故障，说"失败"会让用户以为是 bug 而反复重试）；必须含"不代打"这类边界说明；`ai_behavior == "respond"`（要回话解释，不能只 `read`）；`visibility == ("chat",)`；**不写审计日志为 error 级** | 把安全拒绝报成故障 → 用户反复重试，模型还会道歉说自己坏了 |
-| S13 | service | 调 `service.execute_automation(...)`（`logic.py` 的自动化入口） | **必抛 `NotImplementedError`**；**零副作用**：`push_message` 零调用、`upload` 零调用、adapter 的 `run_task` 零调用、`last_error` 不被改写；异常消息含"初版不支持"类说明 | 这是未来自动化的入口。将来有人把它实现成"真能执行"，这条会**立刻红**——比在 PR 里靠人眼盯可靠 |
+| S13 | service | 调 `service.execute_automation(...)`（`logic.py` 的自动化入口） | **必抛 `NotImplementedError`**；**零副作用**：`push_message` 零调用、`upload` 零调用、adapter 的 `run_task` 零调用、`last_error` 不被改写；异常消息含"初版不支持"类说明（注：实验性试金石 `handle_task_probe` / `arknights_task_probe` 独立走 `CONTROL_TASK_SPECS`，不经由 `execute_automation`） | 这是未来自动化的入口。将来有人把它实现成"真能执行"，这条会**立刻红**——比在 PR 里靠人眼盯可靠 |
 | S14 | service | 资源三兄弟（`ResourceMissing` / `ResourceLoadRejected` / `InstanceCreateFailed`），其中 `ResourceMissing` 的 `expected_dir` **故意不在** `searched` 里；另加"searched 为空"与"searched 里混入用户路径"两个变体 | ① 每条都必须含"国服"/"官服"（`[FACT]` 没有任何 C API 能查客户端，声明只能靠文案）；② **不泄露路径**：只有 `searched` / `engine_root` 这两类**刻意**保留项允许出现在**文案**里（`searched` 是实际找过的落点、`engine_root` 是"把包放哪"；**entry 的 `data` 里一个绝对路径都不带**，A1898 ②/⑧），`expected_dir` / `resource_parent` / `user_dir` 一个字都不许露面；③ **不泄露原生值**：16 进制指针、`2**64-1` 哨兵、`WindowsPath(...)` 的 repr 全禁；④ 正反对照：原始值仍在 `to_dict()['context']` 里；⑤ **反向**：非资源家族（`AdbDisconnected` / `CaptureTimeout`）**不得**带这句话 | 声明不出现在**用户第一次失败**的那条消息里，等于不存在：外服用户会去反复重启、重下引擎、换端口，全都无效。同时"有那句话"不能变成"顺便把路径也甩出去" |
 | S15 | service | ①带 `connect_forced` 的端口替身；②默认配置 vs 显式 `adb_connect_config`+`adb_connect_extras`；③不带该能力的端口替身 + 强制重连抛 `AdbConnectTimeout` | ① 有 `connect_forced` 就**必须**走它（普通 `connect` 零调用），`diagnostics['forced'] is True`，成功文案带分辨率；② 边界：默认配置**不下发** `config`/`extras`（窄接口纪律），显式配置则原样下发（extras 解析成 dict，诊断只记键不记值）；③ 错误输入：无该能力 → 退回普通 `connect()` 且 `diagnostics['forced'] is False`；抛 `EngineError` → 文案渲染 + 恰好 push 一次 + `error_code` | "用户显式点了重连"必须真重连：设备假活时（`READY` 但截图一直超时、没有 `Disconnect` 事件）会被幂等短路折成"什么都没发生"，用户只会认为按钮坏了 |
 | S16 | service | 假 runtime 的 `status_snapshot()` 里塞 `connection_extras` 的四种形态（成功态 / `dispatched=False` / 带路径的 `error`+路径型键名 / `None`），再走 `handle_status()` → `to_entry_dict()` 读 `data` | ① 成功态原样透传（`dispatched`/`keys` 在），`error=None` **不塞**空字段；② `dispatched=False` 与它的 `error` 原因**必须保留**，且诊断词（`rejected`/`failed`）不被消毒吞掉；③ **路径消毒**：`error` 带 `MaaCallError.detail.library_path`（`WindowsPath('C:/…')` repr）与 `D:/Program Files/…`、`keys` 里塞路径型键名 → `data` 里扫不出绝对路径形态、`.dll`/`MaaCore`/`MuMuPlayer`/`WindowsPath`/`Program Files` 全不出现，但 `dispatched` 仍在、键数量不缩水；④ `None` **保留为 `None`**（不是丢键、不是 `{}`），另加边界"runtime 没报该字段 → `data` 里也不许凭空造一个"，错误输入"非 Mapping → 折成 `None` 不炸" | 这个字段是"配了 MuMu12 却没生效"在用户侧**唯一**可见证据（C 侧 void + 静默 return），但它的两个来源都是外部输入：`error` 来自异常原文（`MaaCallError.detail` 里有 `library_path`），`keys` 来自外部配置（`{"C:\\Users\\me": …}` 这种键名并非不可能）。漏消毒 = 把用户机器目录结构送进状态页/模型；消毒过头（丢掉 `dispatched=False` 或整段 error）= 把泄漏换成了失明 |
@@ -1385,3 +1385,30 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | L20 | `test_l20_startup_config_dump_failure_does_not_freeze_ready_and_retries` | test_lifecycle.py |
 | L21 | `test_l21_upload_wire_calls_host_with_keyword_only_mime` | test_lifecycle.py |
 | L22 | `test_l22_config_change_with_mapping_but_no_whitelisted_keys_keeps_current` | test_lifecycle.py |
+| TK16 | `test_tk16_fight_request_three_guardrails_and_param_builder` | test_task.py |
+| TK17 | `test_tk17_fight_happy_path_extra_info_and_summary` | test_task.py |
+| TK18 | `test_tk18_fight_runtime_guard_stage_mismatch_trips_and_stops` | test_task.py |
+| TK19 | `test_tk19_fight_runtime_guard_medicine_overrun_and_expiring_trips` | test_task.py |
+| TK20 | `test_tk20_fight_sanity_insufficient_zero_battles_raises` | test_task.py |
+| TK21 | `test_tk21_fight_partial_sanity_exhausted_returns_summary` | test_task.py |
+| TK22 | `test_tk22_fight_malformed_extra_info_never_crashes_or_leaks_item_name` | test_task.py |
+| TK23 | `test_tk23_fight_queue_serial_fifo_capacity_and_fail_stop` | test_task.py |
+| TK24 | `test_tk24_fight_cancel_pending_and_running_job` | test_task.py |
+| TK25 | `test_tk25_fight_entry_gates_confirm_win32_and_not_llm_tool` | test_task.py |
+| TK26 | `test_tk26_fight_task_probe_redirects_to_fight_entry_and_snapshot_safe` | test_task.py |
+| TK27 | `test_tk27_fight_shutdown_cancels_worker_and_readonly_unchanged` | test_task.py |
+| TK28 | `test_tk28_major_fixes_aclose_idle_mutex_stop_pending_and_session_binding` | test_task.py |
+| TK29 | `test_tk29_fight_intent_store_single_slot_ttl_and_atomic_take` | test_task.py |
+| TK30 | `test_tk30_cards_html_escape_actions_and_no_script` | test_task.py |
+| TK31 | `test_tk31_entry_contracts_llm_tool_and_ui_action_ids` | test_task.py |
+| TK32 | `test_tk32_fight_request_gates_zero_side_effects` | test_task.py |
+| TK33 | `test_tk33_fight_request_success_card_single_slot_and_fallback` | test_task.py |
+| TK34 | `test_tk34_fight_confirm_approve_reject_double_click_expired_and_bad_decision` | test_task.py |
+| TK35 | `test_tk35_fight_confirm_rechecks_and_no_revival` | test_task.py |
+| TK36 | `test_tk36_fight_confirm_session_binding_end_to_end` | test_task.py |
+| TK37 | `test_tk37_fight_panel_ui_submit_and_stop_scopes` | test_task.py |
+| TK38 | `test_tk38_fight_single_queue_all_three_origins_serial` | test_task.py |
+| TK39 | `test_tk39_dashboard_context_control_fight_events_and_intent_isolation` | test_task.py |
+| TK40 | `test_tk40_frontend_static_contracts_and_action_ids` | test_task.py |
+| TK41 | `test_tk41_source_scan_no_bypass_and_pure_imports` | test_task.py |
+| TK42 | `test_tk42_confirm_error_codes_copy_and_closed_reasons` | test_task.py |
