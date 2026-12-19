@@ -186,6 +186,8 @@ CONTROL_TASK_SPECS: Final[Mapping[str, ControlTaskSpec]] = {
     ),
 }
 TASK_SETTLE_GRACE_S: Final[float] = 2.0      # 终态后等 AllTasksCompleted 的最长时间
+TASK_IDLE_GRACE_S: Final[float] = 1.5        # AllTasksCompleted 后等 AsstRunning 归零的最长时间
+TASK_IDLE_POLL_S: Final[float] = 0.05        # 轮询 AsstRunning 归零的间隔
 TASK_STOP_GRACE_S: Final[float] = 3.0        # AsstStop 后等 TaskChainStopped 的最长时间
 TASK_STOP_PENDING_TTL_S: Final[float] = 30.0
 TASK_STALL_POLL_S: Final[float] = 1.0
@@ -433,6 +435,7 @@ class MaaAdapter:
     ) -> None:
         self._wrapper = wrapper
         self._handle = int(handle or 0)
+        self._closed = False
         self._connect_timeout = float(connect_timeout)
         self._capture_timeout = float(capture_timeout)
         self._resolution_grace = float(resolution_grace)
@@ -551,8 +554,18 @@ class MaaAdapter:
         return unsubscribe
 
     async def aclose(self) -> None:
-        """取消全部挂起 Future、清空队列。**不**调 ``AsstDestroy``（那是 runtime 的事）。"""
+        """先吊销本地句柄并标 closed，再取消全部挂起 Future、清空队列。
+
+        **不**调 ``AsstDestroy``（那是 runtime 的事），但必须在唤醒等待者之前撤销
+        ``self._handle``，防止被取消的 ``run_task`` 协程在 ``runtime.destroy()``
+        销毁原生句柄的同时并发调用 ``AsstStop``。
+        """
         with self._lock:
+            self._closed = True
+            self._handle = 0
+            self._stop_pending_run_id = ""
+            self._stop_pending_task_id = 0
+            self._stop_pending_until = 0.0
             slots = list(self._pending.values())
             self._pending.clear()
             self._inbox.clear()
@@ -913,6 +926,29 @@ class MaaAdapter:
         """当前是否有操控任务在飞。"""
         return self._run is not None
 
+    @property
+    def task_stop_pending(self) -> bool:
+        """是否仍处于未确认停止的锁窗内（或锁窗到期但原生任务仍在运行）。"""
+        if self._closed or not self._stop_pending_run_id:
+            return False
+        if time.monotonic() < self._stop_pending_until:
+            return True
+        if self._handle:
+            try:
+                if self._wrapper.is_running(self._handle) is True:
+                    return True
+            except MaaCallError:
+                pass
+        self._stop_pending_run_id = ""
+        self._stop_pending_task_id = 0
+        self._stop_pending_until = 0.0
+        return False
+
+    @property
+    def task_busy(self) -> bool:
+        """任务在飞或处于未确认停止锁窗时返回 ``True``（供 runtime 互斥 capture/connect）。"""
+        return self._run is not None or self.task_stop_pending
+
     def task_snapshot(self) -> dict[str, Any]:
         """操控任务诊断快照（闭集标量，不含 MAA 原文或本地路径）。"""
         run = self._run
@@ -1130,8 +1166,9 @@ class MaaAdapter:
             verdict = await self._wait_run(run, eff_deadline)
             return await self._conclude(run, verdict)
         except asyncio.CancelledError:
-            self._stop_quiet()
-            self._mark_stop_pending(run)
+            if not self._closed:
+                self._stop_quiet()
+                self._mark_stop_pending(run)
             raise
         finally:
             self._release_run(run)
@@ -1202,20 +1239,44 @@ class MaaAdapter:
         )
 
     def _stop_quiet(self) -> None:
-        if not self._handle:
+        if self._closed or not self._handle:
             return
         try:
             self._wrapper.stop_tasks(self._handle)
         except MaaCallError:
             logger.debug("stop_tasks raised during quiet stop", exc_info=True)
 
-    async def _settle(self, run: _TaskRun) -> None:
-        if run.all_completed_seen or run.all_done_evt.is_set():
+    async def _wait_native_idle(self) -> None:
+        """在 ``AllTasksCompleted`` 后做有界等待，直至 ``AsstRunning`` 归零。
+
+        MaaCore v6.22.0 在任务收尾后有约 500ms 延迟才清空 ``m_running``；若不等待，
+        串行队列的下一个 Fight 任务会撞上 ``TaskBusy(engine_running)`` 并误触发 fail-stop。
+        """
+        if self._closed or not self._handle:
             return
-        try:
-            await asyncio.wait_for(run.all_done_evt.wait(), TASK_SETTLE_GRACE_S)
-        except (asyncio.TimeoutError, TimeoutError):
-            pass
+        loop = self._loop
+        if loop is None:
+            return
+        deadline = loop.time() + max(0.0, float(TASK_IDLE_GRACE_S))
+        while not self._closed and self._handle:
+            try:
+                running = self._wrapper.is_running(self._handle)
+            except MaaCallError:
+                return
+            if running is not True:
+                return
+            rem = deadline - loop.time()
+            if rem <= 0:
+                return
+            await asyncio.sleep(min(TASK_IDLE_POLL_S, rem))
+
+    async def _settle(self, run: _TaskRun) -> None:
+        if not (run.all_completed_seen or run.all_done_evt.is_set()):
+            try:
+                await asyncio.wait_for(run.all_done_evt.wait(), TASK_SETTLE_GRACE_S)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+        await self._wait_native_idle()
 
     async def _conclude(
         self,

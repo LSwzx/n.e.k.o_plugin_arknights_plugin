@@ -536,6 +536,7 @@ class FightJob:
     summary: FightSummary | None = None
     error_code: str = ""
     cancel_reason: str = ""
+    session_id: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -579,14 +580,19 @@ class FightQueue:
     def pending_count(self) -> int:
         return len(self._pending)
 
-    def submit(self, request: FightRequest) -> tuple[FightJob, int]:
+    def submit(
+        self,
+        request: FightRequest,
+        *,
+        session_id: int | None = None,
+    ) -> tuple[FightJob, int]:
         if len(self._pending) >= self._max_pending:
             raise TaskQueueFull(
                 task_type="Fight",
                 pending=len(self._pending),
                 max_pending=self._max_pending,
             )
-        job = FightJob(job_id=uuid.uuid4().hex[:8], request=request)
+        job = FightJob(job_id=uuid.uuid4().hex[:8], request=request, session_id=session_id)
         self._pending.append(job)
         return job, len(self._pending)
 

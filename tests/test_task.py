@@ -1569,6 +1569,186 @@ async def test_tk27_fight_shutdown_cancels_worker_and_readonly_unchanged():
         assert q["running"] is None and q["pending"] == []
 
 
+@case("TK28", "fight", "major_regressions")
+async def test_tk28_major_fixes_aclose_idle_mutex_stop_pending_and_session_binding():
+    """TK28 · 回归验证 5 项 Major 修复：aclose 吊销句柄、原生 idle 收尾、双向互斥、stop_pending 拦截与会话绑定。"""
+    E, wrap_mod, adp_mod, rt_mod, svc_mod, _ = _mods()
+    FM = _fight_mod()
+    M = wrap_mod.AsstMsg
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+    prov_mod = importlib.import_module("arknights_plugin.maa.provision")
+
+    # 1) Major 1: aclose() 先吊销句柄再取消等待者，取消路径不得并发调 AsstStop
+    fake1 = F.FakeMaaCore()
+    _, adp1 = _make_adapter(fake1)
+    t = asyncio.create_task(adp1.run_task("StartUp", deadline_s=5.0))
+    await asyncio.sleep(0.02)
+    await adp1.aclose()
+    try:
+        await t
+        raise AssertionError("aclose 后等待者应抛 CancelledError")
+    except asyncio.CancelledError:
+        pass
+    assert fake1.call_log.count("AsstStop") == 0, f"aclose 后不应调用 AsstStop：{fake1.call_log!r}"
+
+    # 2) Major 2: AllTasksCompleted 后 AsstRunning 延迟归零 → _settle 等待归零，下一次 Fight 不撞 engine_running
+    fake2 = F.FakeMaaCore(running_returns=0)
+    _, adp2 = _make_adapter(fake2)
+    req = FM.FightRequest.parse("1-7", 1, 0)
+
+    async def _feed_delayed_idle() -> None:
+        await asyncio.sleep(0.02)
+        tid = adp2._run.task_id if adp2._run is not None else 1
+        fake2.running_returns = 1
+        _emit_real(adp2, M.TASK_CHAIN_START, {"taskchain": "Fight", "taskid": tid})
+        _emit_extra(adp2, tid, "StageDrops", {"stage": {"stageCode": "1-7"}, "stars": 3})
+        _emit_real(adp2, M.TASK_CHAIN_COMPLETED, {"taskchain": "Fight", "taskid": tid})
+        _emit_real(adp2, M.ALL_TASKS_COMPLETED, {"finished_tasks": [tid]})
+        await asyncio.sleep(0.08)
+        fake2.running_returns = 0
+
+    f1 = asyncio.create_task(_feed_delayed_idle())
+    res1 = await adp2.run_task("Fight", confirm=True, fight=req, deadline_s=2.0)
+    await f1
+    assert res1.status == "succeeded" and fake2.running_returns == 0
+
+    # 紧接着第二轮 Fight 不应撞上 TaskBusy(engine_running)
+    f2 = asyncio.create_task(_feed_delayed_idle())
+    res2 = await adp2.run_task("Fight", confirm=True, fight=req, deadline_s=2.0)
+    await f2
+    assert res2.status == "succeeded"
+
+    # 3) Major 3 & Major 4: capture/connect 与 run_task 双向互斥 + stop_pending 锁窗拦住 capture/connect
+    with tempfile.TemporaryDirectory(prefix="neko-tk28-") as td:
+        root = Path(td)
+        rt = rt_mod.MaaRuntime(
+            engine_root=root / "maa",
+            user_dir=root / "user",
+            data_dir=root / "data",
+            cache_dir=root / "cache",
+            release=prov_mod.KNOWN_RELEASES["windows-x64"],
+        )
+        fake3 = F.FakeMaaCore()
+        _, adp3 = _make_adapter(fake3)
+        rt._adapter = adp3
+        rt._state = rt_mod.EngineState.READY
+
+        # capture 进行中 → run_task 抛 TaskBusy(capture_active)
+        rt._capture_inflight = 1
+        try:
+            await rt.run_task("StartUp")
+            raise AssertionError("capture 进行中 run_task 未抛 TaskBusy")
+        except E.TaskBusy as exc:
+            assert exc.reason == "capture_active"
+        finally:
+            rt._capture_inflight = 0
+
+        # connect 进行中 → run_task 抛 TaskBusy(link_reconnecting)
+        rt._connect_inflight = True
+        try:
+            await rt.run_task("StartUp")
+            raise AssertionError("connect 进行中 run_task 未抛 TaskBusy")
+        except E.TaskBusy as exc:
+            assert exc.reason == "link_reconnecting"
+        finally:
+            rt._connect_inflight = False
+
+        # stop_pending 锁窗内（即使 _run 已清空），capture 与 connect 均抛 TaskBusy
+        adp3._stop_pending_run_id = "r_old"
+        adp3._stop_pending_until = 1e18
+        assert adp3.task_active is False and adp3.task_busy is True
+        try:
+            await rt.capture()
+            raise AssertionError("stop_pending 期间 capture 未抛 TaskBusy")
+        except E.TaskBusy as exc:
+            assert exc.reason == "capture_during_run"
+        try:
+            await rt.connect_forced(address="127.0.0.1:5555")
+            raise AssertionError("stop_pending 期间 connect 未抛 TaskBusy")
+        except E.TaskBusy as exc:
+            assert exc.reason == "connect_during_run"
+
+        # 4) Major 5: Fight 确认绑定 session_id，未 READY / 重连中拒收；排队期间会话变更自动取消
+        gate = asyncio.Event()
+
+        class _SessionRuntime:
+            def __init__(self) -> None:
+                self.state = type("_S", (), {"value": "loaded"})()
+                self.download_progress = None
+                self.session_id = 1
+                self._connect_inflight = False
+                self.ran: list[str] = []
+
+            def status_snapshot(self) -> dict[str, Any]:
+                return {"state": self.state.value, "download_progress": None}
+
+            async def run_task(self, task_type: str, **kw: Any) -> Any:
+                req_in = kw["fight"]
+                self.ran.append(req_in.stage)
+                await gate.wait()
+                # 第一单跑完时模拟重连换会话
+                self.session_id = 2
+                return adp_mod.TaskResult(
+                    run_id="rs1",
+                    task_type="Fight",
+                    task_id=1,
+                    status="succeeded",
+                    stage="Fight",
+                    elapsed_s=0.1,
+                    events=1,
+                    all_completed_seen=True,
+                    stop_confirmed=None,
+                    fight=FM.FightSummary(
+                        stage=req_in.stage,
+                        times_requested=req_in.times,
+                        medicine_requested=req_in.medicine,
+                        battles_done=1,
+                        medicine_used=0,
+                        expiring_used=0,
+                        sanity_before=100,
+                        sanity_cost=6,
+                        drops=(),
+                        drop_errors=0,
+                        saw_sanity_prompt=False,
+                        stop_reason="times_reached",
+                        observed_stage="",
+                    ),
+                )
+
+        srt = _SessionRuntime()
+        svc = svc_mod.CompanionService(
+            runtime=srt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            config_get=lambda: {"control_enabled": True, "fight_enabled": True},
+        )
+
+        # 未 READY 时提交被拒
+        not_ready = await svc.handle_fight(action="submit", stage="1-7", times=1, confirm=True)
+        assert not_ready.ok is False and not_ready.diagnostics["error_code"] == "guard.engine_not_ready"
+
+        # READY 但重连中提交被拒
+        srt.state.value = "ready"
+        srt._connect_inflight = True
+        reconn = await svc.handle_fight(action="submit", stage="1-7", times=1, confirm=True)
+        assert reconn.ok is False and reconn.diagnostics["error_code"] == "task.busy"
+        srt._connect_inflight = False
+
+        # 在 session_id=1 上提交两单；第一单结束后 session_id 变为 2 → 第二单因 session_changed 被取消不执行
+        ok1 = await svc.handle_fight(action="submit", stage="1-7", times=1, confirm=True)
+        await asyncio.sleep(0.02)
+        ok2 = await svc.handle_fight(action="submit", stage="CE-5", times=1, confirm=True)
+        assert ok1.ok is True and ok2.ok is True
+        gate.set()
+        if svc._fight_worker is not None:
+            await svc._fight_worker
+        assert srt.ran == ["1-7"]
+        recent = [(j["stage"], j["state"], j["cancel_reason"]) for j in svc._fight_queue.snapshot()["recent"]]
+        assert ("CE-5", "cancelled", "session_changed") in recent
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv[1:]:
         raise SystemExit(R.selftest())

@@ -64,6 +64,7 @@ from ..maa.errors import (
     CaptureFormatUnexpected,
     EngineError,
     EngineNotReady,
+    TaskBusy,
     TaskParamsInvalid,
 )
 from ..maa.fight import (
@@ -1677,7 +1678,12 @@ class CompanionService:
                     break
                 ok_to_continue = await self._run_fight_job(job)
                 if not ok_to_continue:
-                    self._fight_queue.abort_pending("prior_failure")
+                    abort_reason = (
+                        "session_changed"
+                        if job.cancel_reason == "session_changed"
+                        else "prior_failure"
+                    )
+                    self._fight_queue.abort_pending(abort_reason)
                     break
         except asyncio.CancelledError:
             if self._fight_queue.running is not None:
@@ -1690,6 +1696,26 @@ class CompanionService:
             raise
 
     async def _run_fight_job(self, job: FightJob) -> bool:
+        if job.session_id is not None:
+            cur_sid = getattr(self._runtime, "session_id", None)
+            if self._state_value() != "ready" or cur_sid != job.session_id:
+                self._fight_queue.finish(
+                    job,
+                    state=FightJobState.CANCELLED,
+                    cancel_reason="session_changed",
+                )
+                await self._push(
+                    [_text(
+                        "设备连接会话已经变了喵，为防止在新会话里误耗理智，"
+                        "已取消之前确认的刷关任务，请重新确认后再提交。"
+                    )],
+                    source="arknights_fight_probe",
+                    visibility=("chat",),
+                    ai_behavior="respond",
+                    priority=4,
+                    dedupe_key=f"fight:{job.job_id}:session_changed",
+                )
+                return False
         run_task = getattr(self._runtime, "run_task", None)
         if not callable(run_task):
             self._fight_queue.finish(
@@ -1915,8 +1941,17 @@ class CompanionService:
                 raise TaskParamsInvalid(task_type="Fight", reason="confirm_required")
             if resolve_connect_spec(self._config()).mode == "win32":
                 raise TaskParamsInvalid(task_type="Fight", reason="mode_unsupported")
+            cur_state = self._state_value()
+            if cur_state != "ready":
+                raise EngineNotReady(state=cur_state, required=("ready",))
+            if bool(getattr(self._runtime, "_connect_inflight", False)):
+                raise TaskBusy(task_type="Fight", reason="link_reconnecting", active_run_id="")
+            raw_sid = getattr(self._runtime, "session_id", None)
+            session_id = (
+                raw_sid if isinstance(raw_sid, int) and not isinstance(raw_sid, bool) else None
+            )
             req = FightRequest.parse(stage, times, medicine, task_type="Fight")
-            job, pos = self._fight_queue.submit(req)
+            job, pos = self._fight_queue.submit(req, session_id=session_id)
         except EngineError as exc:
             parts = self._render_error(exc)
             visibility, ai_behavior, priority = push_meta(exc)

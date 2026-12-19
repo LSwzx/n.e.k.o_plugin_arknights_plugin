@@ -1397,3 +1397,4 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | TK25 | `test_tk25_fight_entry_gates_confirm_win32_and_not_llm_tool` | test_task.py |
 | TK26 | `test_tk26_fight_task_probe_redirects_to_fight_entry_and_snapshot_safe` | test_task.py |
 | TK27 | `test_tk27_fight_shutdown_cancels_worker_and_readonly_unchanged` | test_task.py |
+| TK28 | `test_tk28_major_fixes_aclose_idle_mutex_stop_pending_and_session_binding` | test_task.py |

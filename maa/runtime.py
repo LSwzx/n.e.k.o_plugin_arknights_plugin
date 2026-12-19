@@ -510,6 +510,9 @@ class MaaRuntime:
         self._state = EngineState.ABSENT
         self._last_error: EngineError | None = None
         self._last_task_error: EngineError | None = None
+        self._session_id: int = 0
+        self._capture_inflight: int = 0
+        self._connect_inflight: bool = False
         self._progress: int | None = None
         # 当前进度所处的阶段（None = 没有正在推进的引导）。与 `_progress` 同生同灭：
         # 它们是一个事实的两半（"到多少" + "在干什么"），清空必须在同一处，
@@ -671,6 +674,11 @@ class MaaRuntime:
     def download_task(self) -> asyncio.Task[None] | None:
         """当前后台引导任务（``None`` 或已完成）。**只读**。"""
         return self._download_task
+
+    @property
+    def session_id(self) -> int:
+        """设备会话代际号：每次真实连接/附着成功进入 READY 递增 1。"""
+        return self._session_id
 
     @property
     def load_inflight(self) -> bool:
@@ -1152,9 +1160,10 @@ class MaaRuntime:
             adapter = self._adapter
             if adapter is None:
                 raise EngineNotReady(state=self._state.value, required=("adapter",))
-            if not ALLOW_CAPTURE_DURING_TASK and adapter.task_active:
+            if not ALLOW_CAPTURE_DURING_TASK and adapter.task_busy:
                 raise TaskBusy(task_type="", reason="capture_during_run", active_run_id="")
             stage = "device/screencap"
+            self._capture_inflight += 1
             try:
                 data = await adapter.capture()
             except (CaptureTimeout, CaptureEmpty, CaptureFailed):
@@ -1174,6 +1183,8 @@ class MaaRuntime:
                         self._sink_to_loaded(gone)
                         raise gone from None
                 raise
+            finally:
+                self._capture_inflight -= 1
         except asyncio.CancelledError:
             if self._trace_is_enabled():
                 trace_logger.info(
@@ -2060,8 +2071,16 @@ class MaaRuntime:
         on_status: Callable[[TaskEvent], None] | None = None,
         deadline_s: float | None = None,
     ) -> TaskResult:
-        """下发并等待一个白名单操控任务（先做 READY 与 Win32 窗口预检，再委托 adapter）。"""
+        """下发并等待一个白名单操控任务（先做 READY、会话互斥与 Win32 窗口预检，再委托 adapter）。"""
+        if self._connect_inflight or self._connect_lock.locked():
+            raise TaskBusy(task_type=task_type, reason="link_reconnecting", active_run_id="")
+        if not ALLOW_CAPTURE_DURING_TASK and self._capture_inflight > 0:
+            raise TaskBusy(task_type=task_type, reason="capture_active", active_run_id="")
         await self.ensure_ready()
+        if self._connect_inflight or self._connect_lock.locked():
+            raise TaskBusy(task_type=task_type, reason="link_reconnecting", active_run_id="")
+        if not ALLOW_CAPTURE_DURING_TASK and self._capture_inflight > 0:
+            raise TaskBusy(task_type=task_type, reason="capture_active", active_run_id="")
         adapter = self._adapter
         if adapter is None:
             raise EngineNotReady(state=self._state.value, required=("adapter",))
@@ -2127,7 +2146,7 @@ class MaaRuntime:
         adapter = self._adapter
         if adapter is None:
             raise EngineNotReady(state=self._state.value, required=("adapter",))
-        if adapter.task_active:
+        if adapter.task_busy:
             raise TaskBusy(task_type="", reason="connect_during_run", active_run_id="")
 
         # `mode=None` 视作旧版窄接口的 ADB 调用：ADB 分支不传 `mode` 以兼容窄接口 `RuntimePort`，
@@ -2181,6 +2200,7 @@ class MaaRuntime:
             self._adb_path = ""
             self._connect_config = "Win32"
             self._extras_status = None
+            self._connect_inflight = True
             try:
                 profile = await adapter.attach_window(
                     hwnd=pf.window.hwnd,
@@ -2199,12 +2219,15 @@ class MaaRuntime:
                 self._last_error = exc
                 self._drop_session()
                 raise
+            finally:
+                self._connect_inflight = False
 
             self._attached_hwnd = pf.window.hwnd
             self._attached_title = effective_title
             self._device = profile
             self._connected_params = request
             self._last_error = None
+            self._session_id += 1
             self._set_state(EngineState.READY)
             return profile
 
@@ -2219,6 +2242,7 @@ class MaaRuntime:
         if extras:
             self._dispatch_connection_extras(config, extras)
 
+        self._connect_inflight = True
         try:
             profile = await adapter.connect(address=address, adb_path=adb_path, config=config)
         except (AdbDisconnected, CaptureTimeout) as exc:
@@ -2231,6 +2255,8 @@ class MaaRuntime:
             self._last_error = exc
             self._drop_session()
             raise
+        finally:
+            self._connect_inflight = False
         self._device = profile
         self._connected_params = request
         # **连上就要清掉上一次的故障**：`_last_error` 在全仓只有赋值、没有清空路径，
@@ -2239,6 +2265,7 @@ class MaaRuntime:
         # 是"**最近一次**失败"，恢复之后它就该是空的 —— 这也是"最近一次"的字面意思。
         # 清在这里（成功路径的唯一出口）而不是各处调用方，一条线收口。
         self._last_error = None
+        self._session_id += 1
         self._set_state(EngineState.READY)
         return profile
 
