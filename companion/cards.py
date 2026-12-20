@@ -9,6 +9,7 @@ import html
 from typing import Any
 
 from ..maa.award import AWARD_OPTION_LABELS, AWARD_OPTION_ORDER
+from ..maa.roguelike import ROGUELIKE_STARTS_CAP, ROGUELIKE_THEME_LABELS
 from .fight_intent import FightIntent
 
 __all__ = [
@@ -18,6 +19,9 @@ __all__ = [
     "render_award_confirm_card",
     "render_award_resolved_card",
     "award_card_actions",
+    "render_roguelike_confirm_card",
+    "render_roguelike_resolved_card",
+    "roguelike_card_actions",
 ]
 
 _CARD_CSS = (
@@ -153,4 +157,81 @@ def render_award_resolved_card(intent: FightIntent, headline: str) -> tuple[str,
         "</div>"
     )
     summary = f"领奖申请（{labels_raw}）：{headline}"
+    return body_html, summary
+
+
+def roguelike_card_actions(intent_id: str) -> dict[str, Any]:
+    """返回肉鸽投资确认卡片的按钮动作映射（仅 ``approve`` / ``reject`` 两项）。"""
+    return {
+        "approve": {
+            "entry": "arknights_roguelike_confirm",
+            "args": {"intent_id": intent_id, "decision": "approve"},
+        },
+        "reject": {
+            "entry": "arknights_roguelike_confirm",
+            "args": {"intent_id": intent_id, "decision": "reject"},
+        },
+    }
+
+
+def _roguelike_theme_display(theme_code: str) -> tuple[str, str]:
+    label = ROGUELIKE_THEME_LABELS.get(theme_code, theme_code)
+    return label, theme_code
+
+
+def render_roguelike_confirm_card(intent: FightIntent, *, ttl_s: float) -> tuple[str, str, str]:
+    """渲染待确认肉鸽投资卡片，返回 ``(html, css, summary)``。"""
+    req = intent.request
+    theme_code = str(getattr(req, "theme", "") or "")
+    label_raw, code_raw = _roguelike_theme_display(theme_code)
+    theme_html = html.escape(f"{label_raw}（{code_raw}）", quote=True)
+    count = int(getattr(req, "investments_count", 20))
+    stop_full = "是" if bool(getattr(req, "stop_when_investment_full", True)) else "否"
+    more_score = "是" if bool(getattr(req, "investment_with_more_score", False)) else "否"
+    ttl_int = max(1, int(ttl_s))
+
+    body_html = (
+        '<div class="ak-card">'
+        '<div class="ak-title">肉鸽自动投资确认（需玩家点确认）</div>'
+        '<div class="ak-meta">'
+        f"主题：<strong>{theme_html}</strong><br/>"
+        "模式：<strong>刷源石锭（每局第一层投资完即退出）</strong><br/>"
+        f"投资次数上限：<strong>{count}</strong> 次 · 最多开局数：<strong>{ROGUELIKE_STARTS_CAP}</strong> 局<br/>"
+        f"投满即停：<strong>{stop_full}</strong> · 投资后购物：<strong>{more_score}</strong><br/>"
+        "其余设置固定为默认（指挥分队、取长补短、按练度自动选干员、不借助战）"
+        "</div>"
+        '<div class="ak-note">'
+        "请先确认游戏在主界面、没有进行中的探索；会跑较长时间，随时可以点停止。<br/>"
+        f"仅 ADB、需确认 · {ttl_int} 秒内有效、只能点一次。"
+        "</div>"
+        '<div class="ak-actions">'
+        '<button class="ak-btn ak-btn-ok" data-neko-action="approve">确认开始肉鸽投资</button>'
+        '<button class="ak-btn ak-btn-no" data-neko-action="reject">取消</button>'
+        "</div>"
+        "</div>"
+    )
+    summary = (
+        f"肉鸽投资确认：{label_raw}，投资上限 {count} 次，最多 {ROGUELIKE_STARTS_CAP} 局（需玩家点确认）"
+    )
+    return body_html, _CARD_CSS, summary
+
+
+def render_roguelike_resolved_card(intent: FightIntent, headline: str) -> tuple[str, str]:
+    """渲染已处理肉鸽投资卡片（无按钮），返回 ``(html, summary)``。"""
+    req = intent.request
+    theme_code = str(getattr(req, "theme", "") or "")
+    label_raw, code_raw = _roguelike_theme_display(theme_code)
+    theme_html = html.escape(f"{label_raw}（{code_raw}）", quote=True)
+    count = int(getattr(req, "investments_count", 20))
+    safe_headline = html.escape(str(headline), quote=True)
+
+    body_html = (
+        '<div class="ak-card">'
+        f'<div class="ak-title">{safe_headline}</div>'
+        '<div class="ak-meta">'
+        f"主题：{theme_html} · 刷源石锭 · 投资上限：{count} 次 · 最多 {ROGUELIKE_STARTS_CAP} 局"
+        "</div>"
+        "</div>"
+    )
+    summary = f"肉鸽投资申请（{label_raw}，上限 {count} 次）：{headline}"
     return body_html, summary

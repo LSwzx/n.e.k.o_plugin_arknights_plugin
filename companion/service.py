@@ -89,6 +89,17 @@ from ..maa.fight import (
     FightQueue,
     FightRequest,
 )
+from ..maa.roguelike import (
+    ROGUELIKE_INVEST_DEFAULT,
+    ROGUELIKE_INVEST_MAX,
+    ROGUELIKE_INVEST_MIN,
+    ROGUELIKE_STARTS_CAP,
+    ROGUELIKE_THEME_ORDER,
+    RoguelikeJob,
+    RoguelikeJobState,
+    RoguelikeRequest,
+    RoguelikeTracker,
+)
 from ..maa.win32 import (
     DEFAULT_WIN32_KEYBOARD_METHOD,
     DEFAULT_WIN32_MOUSE_METHOD,
@@ -106,6 +117,9 @@ from .cards import (
     render_award_resolved_card,
     render_confirm_card,
     render_resolved_card,
+    render_roguelike_confirm_card,
+    render_roguelike_resolved_card,
+    roguelike_card_actions,
 )
 from .copy import (
     _PROGRESS_PHASE_TEXT,
@@ -167,6 +181,7 @@ __all__ = [
     "StatusOutcome",
     "FightIntentOutcome",
     "AwardIntentOutcome",
+    "RoguelikeIntentOutcome",
     "StageOutcome",
     "AdviceOutcome",
     "MemoryOutcome",
@@ -735,6 +750,34 @@ class AwardIntentOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class RoguelikeIntentOutcome:
+    """``arknights_request_roguelike`` 返回体（只含闭集字段，绝不含 ``intent_id``）。"""
+
+    ok: bool
+    user_text: str
+    reason: str = ""
+    theme: str = ""
+    investments_count: int = 0
+    expires_in_s: int = 0
+    card_shown: bool = False
+
+    def to_entry_dict(self) -> dict[str, Any]:
+        return {
+            "status": "awaiting_player_confirmation",
+            "theme": self.theme,
+            "investments_count": self.investments_count,
+            "expires_in_s": self.expires_in_s,
+            "card_shown": self.card_shown,
+            "instruction": (
+                "已向玩家发出肉鸽投资确认卡片。玩家点确认前不要说任务已开始；"
+                "这是长任务，不要重复调用本工具；开始和结果会由系统消息通知。"
+            ),
+            "source": "arknights_request_roguelike",
+            "data_freshness": "live_snapshot_at_call",
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class StageOutcome:
     """关卡分析结果。``ocr_ok=False`` 是**事实**，不是失败。"""
 
@@ -1017,6 +1060,9 @@ class CompanionService:
         "_award_tracker",
         "_award_task",
         "_award_intents",
+        "_roguelike_tracker",
+        "_roguelike_task",
+        "_roguelike_intents",
     )
 
     def __init__(
@@ -1088,6 +1134,12 @@ class CompanionService:
         self._award_task: asyncio.Task[None] | None = None
         self._award_intents = FightIntentStore(
             task_type="Award",
+            describe=lambda req: req.to_dict(),
+        )
+        self._roguelike_tracker = RoguelikeTracker()
+        self._roguelike_task: asyncio.Task[None] | None = None
+        self._roguelike_intents = FightIntentStore(
+            task_type="Roguelike",
             describe=lambda req: req.to_dict(),
         )
 
@@ -1654,16 +1706,34 @@ class CompanionService:
                 steps=tuple(steps),
             )
 
+        if task_name == "Roguelike":
+            diagnostics["reason"] = "use_roguelike_entry"
+            text = (
+                "肉鸽自动投资请走 arknights_request_roguelike（对话发确认卡）、Hosted UI 肉鸽面板或 "
+                "arknights_roguelike_ui_submit 入口喵（那里有主题白名单、局数上限与确认保护）。"
+            )
+            parts = [_text(text)]
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=tuple(steps),
+            )
+
         if (
             self._fight_queue.running is not None
             or self._fight_queue.pending_count > 0
             or self._award_tracker.running is not None
+            or self._roguelike_tracker.running is not None
         ):
-            busy_reason = (
-                "award_running"
-                if self._award_tracker.running is not None
-                else "fight_queue_busy"
-            )
+            if self._roguelike_tracker.running is not None:
+                busy_reason = "roguelike_running"
+            elif self._award_tracker.running is not None:
+                busy_reason = "award_running"
+            else:
+                busy_reason = "fight_queue_busy"
             exc = TaskBusy(task_type=task_name, reason=busy_reason)
             parts = self._render_error(exc)
             visibility, ai_behavior, priority = push_meta(exc)
@@ -2051,6 +2121,12 @@ class CompanionService:
                 task_type="Fight",
                 reason="award_running",
                 active_run_id=self._award_tracker.running.run_id or self._award_tracker.running.job_id,
+            )
+        if self._roguelike_tracker.running is not None:
+            raise TaskBusy(
+                task_type="Fight",
+                reason="roguelike_running",
+                active_run_id=self._roguelike_tracker.running.run_id or self._roguelike_tracker.running.job_id,
             )
         if resolve_connect_spec(self._config()).mode == "win32":
             raise TaskParamsInvalid(task_type="Fight", reason="mode_unsupported")
@@ -2659,6 +2735,12 @@ class CompanionService:
         req = AwardRequest.parse(options, task_type="Award")
         if self._fight_queue.running is not None or self._fight_queue.pending_count > 0:
             raise TaskBusy(task_type="Award", reason="fight_queue_busy", active_run_id="")
+        if self._roguelike_tracker.running is not None:
+            raise TaskBusy(
+                task_type="Award",
+                reason="roguelike_running",
+                active_run_id=self._roguelike_tracker.running.run_id or self._roguelike_tracker.running.job_id,
+            )
         if self._award_tracker.running is not None:
             raise TaskBusy(
                 task_type="Award",
@@ -3205,6 +3287,650 @@ class CompanionService:
             steps=("cancel",),
         )
 
+    # ------------------------------------------------------------------
+    # 实验性肉鸽自动投资（Roguelike，仅 mode=1 刷源石锭）：单槽追踪、对话确认卡与面板入口
+    # TODO: 第六步之前单开重构 PR，把 Award 与 Roguelike 的单槽确认卡编排泛化为公共组件。
+    # ------------------------------------------------------------------
+    def _roguelike_gates_open(self) -> tuple[bool, str, str]:
+        config = self._config()
+        if not as_bool(config.get("control_enabled"), False):
+            return (
+                False,
+                "control_disabled",
+                "操控总开关默认关闭喵；请先在插件设置里打开 control_enabled，再打开 roguelike_enabled。",
+            )
+        if not as_bool(config.get("roguelike_enabled"), False):
+            return (
+                False,
+                "roguelike_disabled",
+                "肉鸽自动投资功能默认关闭喵；如需启用，请在插件设置里把 roguelike_enabled 打开（设为 true）。",
+            )
+        return True, "", ""
+
+    def _roguelike_preflight(
+        self,
+        options: Mapping[str, Any] | None = None,
+    ) -> tuple[RoguelikeRequest, int | None]:
+        """``request`` / ``confirm`` / ``submit`` 共用的唯一肉鸽预检点（全程同步无 await）。"""
+        if resolve_connect_spec(self._config()).mode == "win32":
+            raise TaskParamsInvalid(task_type="Roguelike", reason="mode_unsupported")
+        cur_state = self._state_value()
+        if cur_state != "ready":
+            raise EngineNotReady(state=cur_state, required=("ready",))
+        if bool(getattr(self._runtime, "_connect_inflight", False)):
+            raise TaskBusy(task_type="Roguelike", reason="link_reconnecting", active_run_id="")
+        raw_sid = getattr(self._runtime, "session_id", None)
+        session_id = (
+            raw_sid if isinstance(raw_sid, int) and not isinstance(raw_sid, bool) else None
+        )
+        req = RoguelikeRequest.parse(options, task_type="Roguelike")
+        if self._fight_queue.running is not None or self._fight_queue.pending_count > 0:
+            raise TaskBusy(task_type="Roguelike", reason="fight_queue_busy", active_run_id="")
+        if self._award_tracker.running is not None:
+            raise TaskBusy(
+                task_type="Roguelike",
+                reason="award_running",
+                active_run_id=self._award_tracker.running.run_id or self._award_tracker.running.job_id,
+            )
+        if self._roguelike_tracker.running is not None:
+            raise TaskBusy(
+                task_type="Roguelike",
+                reason="roguelike_running",
+                active_run_id=self._roguelike_tracker.running.run_id or self._roguelike_tracker.running.job_id,
+            )
+        return req, session_id
+
+    def _enqueue_roguelike(
+        self,
+        req: RoguelikeRequest,
+        session_id: int | None,
+        *,
+        origin: str,
+    ) -> RoguelikeJob:
+        """所有肉鸽投资触发入口（panel / llm）入槽的唯一函数；start 与 create_task 间无 await。"""
+        job = RoguelikeJob(
+            job_id="",
+            request=req,
+            session_id=session_id,
+            origin=origin,
+        )
+        self._roguelike_tracker.start(job)
+        try:
+            loop = asyncio.get_running_loop()
+            self._roguelike_task = loop.create_task(
+                self._run_roguelike_job(job),
+                name=f"ak-roguelike-{job.job_id}",
+            )
+        except RuntimeError:
+            self._roguelike_tracker.finish(job, RoguelikeJobState.FAILED, error_code="task.engine_error")
+            raise
+        return job
+
+    def _on_roguelike_event(self, job: RoguelikeJob, ev: TaskEvent) -> None:
+        now = time.time()
+        if job.last_event_ts > 0.0:
+            gap = max(0.0, now - job.last_event_ts)
+            if gap > job.max_gap_s:
+                job.max_gap_s = gap
+        job.last_event_ts = now
+        job.events += 1
+        if ev.stage:
+            job.last_stage = sanitize_maa_text(str(ev.stage), limit=64)
+        if ev.run_id and not job.run_id:
+            job.run_id = ev.run_id
+        if ev.phase is TaskPhase.STARTED:
+            theme_label = job.request.theme_label()
+            self._push_sync(
+                [_text(
+                    f"开始帮你刷肉鸽投资了喵（主题 {theme_label}，投资上限 {job.request.investments_count} 次；"
+                    "会跑一阵子，可以随时叫停）。"
+                )],
+                source="arknights_roguelike",
+                visibility=("chat",),
+                ai_behavior="read",
+                priority=2,
+                dedupe_key=f"roguelike:{job.job_id}:started",
+            )
+
+    async def _run_roguelike_job(self, job: RoguelikeJob) -> None:
+        elapsed_s = 0.0
+        try:
+            cur_sid = getattr(self._runtime, "session_id", None)
+            if job.session_id is not None and cur_sid != job.session_id:
+                self._roguelike_tracker.finish(job, RoguelikeJobState.CANCELLED, cancel_reason="session_changed")
+                await self._push(
+                    [_text("肉鸽投资没能开始：设备连接会话变了喵，请确认设备后重新发起。")],
+                    source="arknights_roguelike",
+                    visibility=("chat",),
+                    ai_behavior="read",
+                    priority=3,
+                    dedupe_key=f"roguelike:{job.job_id}:cancelled",
+                )
+                return
+            if self._state_value() != "ready":
+                self._roguelike_tracker.finish(job, RoguelikeJobState.CANCELLED, cancel_reason="not_ready")
+                await self._push(
+                    [_text("肉鸽投资没能开始：引擎不在就绪态喵，请确认连接后再试。")],
+                    source="arknights_roguelike",
+                    visibility=("chat",),
+                    ai_behavior="read",
+                    priority=3,
+                    dedupe_key=f"roguelike:{job.job_id}:cancelled",
+                )
+                return
+            run_task = getattr(self._runtime, "run_task", None)
+            if not callable(run_task):
+                self._roguelike_tracker.finish(job, RoguelikeJobState.FAILED, error_code="task.not_supported")
+                return
+            try:
+                result = await run_task(
+                    "Roguelike",
+                    client_type="Official",
+                    confirm=True,
+                    roguelike=job.request,
+                    on_status=lambda ev: self._on_roguelike_event(job, ev),
+                )
+            except asyncio.CancelledError:
+                self._roguelike_tracker.finish(job, RoguelikeJobState.FAILED, error_code="task.interrupted")
+                raise
+            except EngineError as exc:
+                code = exc.code.value if exc.code else "task.engine_error"
+                self._roguelike_tracker.finish(job, RoguelikeJobState.FAILED, error_code=code)
+                parts = self._render_error(exc)
+                visibility, ai_behavior, priority = push_meta(exc)
+                await self._push(
+                    parts,
+                    source="arknights_roguelike",
+                    visibility=visibility,
+                    ai_behavior=ai_behavior,
+                    priority=priority,
+                    dedupe_key=f"roguelike:{job.job_id}:failed",
+                )
+                return
+            except Exception:  # noqa: BLE001
+                logger.exception("roguelike job raised unexpected exception")
+                self._roguelike_tracker.finish(job, RoguelikeJobState.FAILED, error_code="task.engine_error")
+                await self._push(
+                    [_text("肉鸽投资这一下出了点意外喵，我先记下来了；游戏可能停在探索中途，请自己看一眼。")],
+                    source="arknights_roguelike",
+                    visibility=("chat",),
+                    ai_behavior="respond",
+                    priority=4,
+                    dedupe_key=f"roguelike:{job.job_id}:failed",
+                )
+                return
+
+            status_str = str(getattr(result, "status", "succeeded"))
+            elapsed_s = float(getattr(result, "elapsed_s", 0.0) or 0.0)
+            elapsed_min = elapsed_s / 60.0
+            run_id = sanitize_maa_text(str(getattr(result, "run_id", "") or ""), limit=16)
+            if run_id:
+                job.run_id = run_id
+            if status_str == "stopped":
+                self._roguelike_tracker.finish(job, RoguelikeJobState.STOPPED)
+                text = f"肉鸽投资已停下喵（用时 {elapsed_min:.1f} 分钟）；游戏里可能停在探索中途，请自己看一眼。"
+            else:
+                self._roguelike_tracker.finish(job, RoguelikeJobState.SUCCEEDED)
+                text = (
+                    f"肉鸽投资流程走完了喵（用时 {elapsed_min:.1f} 分钟；"
+                    "投了几次、源石锭变化以游戏内为准）。"
+                )
+            await self._push(
+                [_text(text)],
+                source="arknights_roguelike",
+                visibility=("chat",),
+                ai_behavior="respond",
+                priority=3,
+                dedupe_key=f"roguelike:{job.job_id}:done",
+            )
+        finally:
+            if self._roguelike_tracker.running is job:
+                self._roguelike_tracker.finish(job, RoguelikeJobState.FAILED, error_code="task.interrupted")
+            logger.info(
+                "roguelike job finished: job_id=%s theme=%s state=%s elapsed_s=%.1f events=%d max_gap_s=%.2f last_stage=%s",
+                job.job_id,
+                job.request.theme,
+                job.state.value,
+                elapsed_s if elapsed_s > 0.0 else max(0.0, time.time() - job.started_at),
+                job.events,
+                job.max_gap_s,
+                job.last_stage,
+            )
+            task = asyncio.current_task()
+            if self._roguelike_task is task:
+                self._roguelike_task = None
+
+    def cancel_roguelike_nowait(self) -> None:
+        """关停清理：取消待确认肉鸽意图与在飞肉鸽后台任务。"""
+        self._roguelike_intents.cancel_all("shutdown")
+        task = self._roguelike_task
+        if task is not None and not task.done():
+            try:
+                task.cancel()
+            except RuntimeError:
+                pass
+
+    async def _update_roguelike_intent_card(self, intent: FightIntent, headline: str) -> None:
+        card = intent.card
+        if card is None:
+            return
+        body_html, summary = render_roguelike_resolved_card(intent, headline)
+        try:
+            await card.update(html=body_html, summary=summary, actions={})
+        except Exception:  # noqa: BLE001
+            logger.debug("roguelike intent card update failed", exc_info=True)
+
+    async def _expire_due_roguelike_intents(self) -> FightIntent | None:
+        expired = self._roguelike_intents.expire_due()
+        if expired is not None:
+            await self._update_roguelike_intent_card(expired, "已过期")
+        return expired
+
+    async def _present_roguelike_intent_card(self, intent: FightIntent) -> bool:
+        """展示肉鸽投资确认卡片；不可用时降级为不含 ``intent_id`` 的文字提示。"""
+        create_card = self._create_card
+        if callable(create_card):
+            body_html, css, summary = render_roguelike_confirm_card(intent, ttl_s=FIGHT_INTENT_TTL_S)
+            actions = roguelike_card_actions(intent.intent_id)
+            try:
+                card = await create_card(
+                    html=body_html,
+                    css=css,
+                    summary=summary,
+                    actions=actions,
+                )
+            except asyncio.CancelledError:
+                self._roguelike_intents.archive(intent, IntentState.CANCELLED, "cancelled")
+                raise
+            except Exception:  # noqa: BLE001
+                logger.debug("create_card failed for roguelike; falling back to text push", exc_info=True)
+                card = None
+            if card is not None:
+                intent.card = card
+                return True
+
+        ttl_int = int(FIGHT_INTENT_TTL_S)
+        req = intent.request
+        intent_tag = hashlib.sha256(intent.intent_id.encode("utf-8")).hexdigest()[:8]
+        self._push_sync(
+            [_text(
+                f"我想帮你刷肉鸽投资（主题 {req.theme_label()}，投资上限 {req.investments_count} 次，最多 {ROGUELIKE_STARTS_CAP} 局，仅 ADB），"
+                f"请先确认游戏在主界面且无进行中探索，并到插件面板的「肉鸽投资」区点确认；{ttl_int} 秒内有效。"
+            )],
+            source="arknights_request_roguelike",
+            visibility=("chat",),
+            ai_behavior="read",
+            priority=3,
+            dedupe_key=f"roguelike:intent:{intent_tag}",
+        )
+        return False
+
+    async def handle_roguelike_request(
+        self,
+        *,
+        options: Mapping[str, Any] | None = None,
+    ) -> RoguelikeIntentOutcome:
+        """``llm_tool`` 路径：只发肉鸽投资确认卡，不执行任何任务。"""
+        gates_ok, gate_reason, gate_text = self._roguelike_gates_open()
+        if not gates_ok:
+            return RoguelikeIntentOutcome(ok=False, user_text=gate_text, reason=gate_reason)
+
+        if not callable(getattr(self._runtime, "run_task", None)):
+            return RoguelikeIntentOutcome(
+                ok=False,
+                user_text="当前引擎运行时还不支持肉鸽投资任务下发喵。",
+                reason="task_not_supported",
+            )
+
+        await self._expire_due_roguelike_intents()
+        try:
+            req, session_id = self._roguelike_preflight(options)
+            intent = self._roguelike_intents.create(req, session_id=session_id)
+        except EngineError as exc:
+            code = exc.code.value if exc.code else "task.engine_error"
+            return RoguelikeIntentOutcome(
+                ok=False,
+                user_text=self._join_text(self._render_error(exc)),
+                reason=code,
+            )
+
+        card_shown = await self._present_roguelike_intent_card(intent)
+        ttl_int = int(FIGHT_INTENT_TTL_S)
+        return RoguelikeIntentOutcome(
+            ok=True,
+            user_text=(
+                f"已向玩家发出肉鸽投资确认卡片（主题 {req.theme_label()}，投资上限 {req.investments_count} 次，最多 {ROGUELIKE_STARTS_CAP} 局），"
+                f"等待玩家点击确认（{ttl_int} 秒内有效）。"
+            ),
+            theme=req.theme,
+            investments_count=req.investments_count,
+            expires_in_s=ttl_int,
+            card_shown=card_shown,
+        )
+
+    async def handle_roguelike_confirm(
+        self,
+        *,
+        intent_id: str = "",
+        decision: str = "",
+    ) -> StatusOutcome:
+        """肉鸽投资卡片按钮与面板按钮共用的确认处理。approve 原子段无 ``await``。"""
+        dec = str(decision or "").strip().lower()
+        diagnostics: dict[str, Any] = {"decision": dec}
+        if dec not in ("approve", "reject"):
+            exc = TaskParamsInvalid(task_type="Roguelike", reason="decision_invalid")
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_roguelike_confirm",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({"pushed": pushed, "reason": reason, "error_code": exc.code.value})
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        await self._expire_due_roguelike_intents()
+        try:
+            intent = self._roguelike_intents.take(str(intent_id or ""))
+        except TaskConfirmExpired as exc:
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_roguelike_confirm",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": reason,
+                "error_code": exc.code.value,
+                "expired_reason": exc.reason,
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("expired",),
+            )
+
+        if dec == "reject":
+            self._roguelike_intents.archive(intent, IntentState.REJECTED, "user")
+            await self._update_roguelike_intent_card(intent, "已取消")
+            text = "好的喵，已经取消了这次肉鸽投资申请。"
+            parts = [_text(text)]
+            intent_tag = hashlib.sha256(intent.intent_id.encode("utf-8")).hexdigest()[:8]
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_roguelike_confirm",
+                visibility=("chat",),
+                ai_behavior="read",
+                priority=2,
+                dedupe_key=f"roguelike:intent:{intent_tag}:rejected",
+            )
+            diagnostics.update({"pushed": pushed, "reason": reason})
+            return StatusOutcome(
+                ok=True,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=("rejected_by_user",),
+            )
+
+        # --- approve 原子段（take / 复查 / 能力 / 会话 / 预检 / 入槽 / archive 之间无 await） ---
+        fail_exc: EngineError | None = None
+        fail_reason = ""
+        fail_text = ""
+        job: RoguelikeJob | None = None
+        try:
+            gates_ok, gate_reason, gate_text = self._roguelike_gates_open()
+            if not gates_ok:
+                fail_reason = gate_reason
+                fail_text = gate_text
+                self._roguelike_intents.archive(intent, IntentState.FAILED, gate_reason)
+            elif not callable(getattr(self._runtime, "run_task", None)):
+                fail_reason = "task_not_supported"
+                fail_text = "当前引擎运行时还不支持肉鸽投资任务下发喵。"
+                self._roguelike_intents.archive(intent, IntentState.FAILED, fail_reason)
+            else:
+                cur_sid = getattr(self._runtime, "session_id", None)
+                if cur_sid != intent.session_id:
+                    raise TaskConfirmExpired(
+                        task_type="Roguelike",
+                        reason="session_changed",
+                        ttl_s=int(FIGHT_INTENT_TTL_S),
+                    )
+                req, sid = self._roguelike_preflight(intent.request.to_options())
+                job = self._enqueue_roguelike(req, sid, origin="llm")
+                intent.job_id = job.job_id
+                self._roguelike_intents.archive(intent, IntentState.APPROVED)
+        except EngineError as exc:
+            code = exc.code.value if exc.code else "task.engine_error"
+            self._roguelike_intents.archive(intent, IntentState.FAILED, code)
+            fail_exc = exc
+            fail_reason = code
+
+        if fail_exc is not None:
+            parts = self._render_error(fail_exc)
+            user_text = self._join_text(parts)
+            short_reason = self._join_text(parts[:1]) or "请稍后重试"
+            await self._update_roguelike_intent_card(intent, f"没能开始：{short_reason}")
+            visibility, ai_behavior, priority = push_meta(fail_exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_roguelike_confirm",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": reason,
+                "error_code": fail_reason,
+                "expired_reason": getattr(fail_exc, "reason", ""),
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=user_text,
+                diagnostics=diagnostics,
+                steps=("failed",),
+            )
+
+        if fail_reason:
+            await self._update_roguelike_intent_card(intent, f"没能开始：{fail_text}")
+            diagnostics["reason"] = fail_reason
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=(_text(fail_text),),
+                user_text=fail_text,
+                diagnostics=diagnostics,
+                steps=("failed",),
+            )
+
+        assert job is not None
+        await self._update_roguelike_intent_card(intent, "已确认，开始肉鸽投资")
+        text = (
+            f"收到确认，已经开始帮你刷肉鸽投资了喵（主题 {job.request.theme_label()}，"
+            f"投资上限 {job.request.investments_count} 次）。"
+        )
+        parts = [_text(text)]
+        pushed, reason = await self._push(
+            parts,
+            source="arknights_roguelike_confirm",
+            visibility=("chat",),
+            ai_behavior="read",
+            priority=2,
+            dedupe_key=f"roguelike:{job.job_id}:approved",
+        )
+        diagnostics.update({
+            "pushed": pushed,
+            "reason": reason,
+            "job_id": job.job_id,
+            "theme": job.request.theme,
+            "investments_count": job.request.investments_count,
+            "origin": "llm",
+        })
+        return StatusOutcome(
+            ok=True,
+            snapshot=self._snapshot(),
+            parts=tuple(parts),
+            user_text=text,
+            diagnostics=diagnostics,
+            steps=("approved", "enqueued"),
+        )
+
+    async def handle_roguelike_submit(
+        self,
+        *,
+        options: Mapping[str, Any] | None = None,
+        expected_session_id: int | None = None,
+    ) -> StatusOutcome:
+        """Hosted UI 面板表单提交肉鸽投资（origin='panel'，必须绑定当前 session_id）。"""
+        diagnostics: dict[str, Any] = {"origin": "panel"}
+        gates_ok, gate_reason, gate_text = self._roguelike_gates_open()
+        if not gates_ok:
+            diagnostics["reason"] = gate_reason
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=(_text(gate_text),),
+                user_text=gate_text,
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        if not callable(getattr(self._runtime, "run_task", None)):
+            diagnostics["reason"] = "task_not_supported"
+            text = "当前引擎运行时还不支持肉鸽投资任务下发喵。"
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=(_text(text),),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        try:
+            req, session_id = self._roguelike_preflight(options)
+            if session_id is not None and (
+                expected_session_id is None or expected_session_id != session_id
+            ):
+                raise TaskConfirmExpired(
+                    task_type="Roguelike",
+                    reason="panel_session_changed",
+                    ttl_s=int(FIGHT_INTENT_TTL_S),
+                )
+            job = self._enqueue_roguelike(req, session_id, origin="panel")
+        except EngineError as exc:
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_roguelike_ui_submit",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": reason,
+                "error_code": exc.code.value if exc.code else None,
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        text = (
+            f"已提交肉鸽投资任务喵（主题 {req.theme_label()}，"
+            f"投资上限 {req.investments_count} 次），开始执行后会推送结果。"
+        )
+        parts = [_text(text)]
+        pushed, reason = await self._push(
+            parts,
+            source="arknights_roguelike_ui_submit",
+            visibility=("chat",),
+            ai_behavior="read",
+            priority=2,
+            dedupe_key=f"roguelike:{job.job_id}:submitted",
+        )
+        diagnostics.update({
+            "pushed": pushed,
+            "reason": reason,
+            "job_id": job.job_id,
+            "theme": req.theme,
+            "investments_count": req.investments_count,
+        })
+        return StatusOutcome(
+            ok=True,
+            snapshot=self._snapshot(),
+            parts=tuple(parts),
+            user_text=text,
+            diagnostics=diagnostics,
+            steps=("enqueued",),
+        )
+
+    async def handle_roguelike_stop(self) -> StatusOutcome:
+        """面板停止肉鸽按钮：只看 Roguelike 自己的 tracker，不碰 Fight 队列；不受开关限制。"""
+        running = self._roguelike_tracker.running
+        if running is None:
+            text = "当前没有正在运行的肉鸽投资任务喵。"
+            return StatusOutcome(
+                ok=True,
+                snapshot=self._snapshot(),
+                parts=(_text(text),),
+                user_text=text,
+                diagnostics={"stop_sent": False, "running_job_id": ""},
+                steps=("cancel",),
+            )
+        stop_sent = False
+        stop_task = getattr(self._runtime, "stop_task", None)
+        if callable(stop_task):
+            try:
+                stop_sent = bool(await stop_task("user"))
+            except Exception:  # noqa: BLE001
+                logger.debug("stop_task failed during roguelike stop", exc_info=True)
+        if stop_sent:
+            text = "已叫停正在进行的肉鸽投资任务喵，等引擎收尾。"
+            await self._push(
+                [_text(text)],
+                source="arknights_roguelike_ui_stop",
+                visibility=("chat",),
+                ai_behavior="read",
+                priority=3,
+            )
+        else:
+            text = "肉鸽投资任务正在启动或停止未确认，请稍后再点喵。"
+        return StatusOutcome(
+            ok=True,
+            snapshot=self._snapshot(),
+            parts=(_text(text),),
+            user_text=text,
+            diagnostics={"stop_sent": stop_sent, "running_job_id": running.job_id},
+            steps=("cancel",),
+        )
+
     async def handle_engine_repair(self, *, clean: bool = False) -> StatusOutcome:
         """修复/重下引擎。**不接受 URL、不接受路径**（接口级安全约束，见 C8）。
 
@@ -3427,12 +4153,17 @@ class CompanionService:
 
         await self._expire_due_intents()
         await self._expire_due_award_intents()
+        await self._expire_due_roguelike_intents()
         cfg = self._config()
         ctl_on = as_bool(cfg.get("control_enabled"), False)
         fight_on = as_bool(cfg.get("fight_enabled"), False)
         award_on = as_bool(cfg.get("award_enabled"), False)
+        rogue_on = as_bool(cfg.get("roguelike_enabled"), False)
         mode = resolve_connect_spec(cfg).mode
         connect_inflight = bool(getattr(self._runtime, "_connect_inflight", False))
+        fight_busy = self._fight_queue.running is not None or self._fight_queue.pending_count > 0
+        award_busy = self._award_tracker.running is not None
+        rogue_busy = self._roguelike_tracker.running is not None
         block = ""
         if not ctl_on:
             block = "control_disabled"
@@ -3456,12 +4187,33 @@ class CompanionService:
             award_block = "not_ready"
         elif connect_inflight:
             award_block = "link_reconnecting"
-        elif self._fight_queue.running is not None or self._fight_queue.pending_count > 0:
+        elif fight_busy:
             award_block = "fight_busy"
-        elif self._award_tracker.running is not None:
+        elif award_busy:
             award_block = "award_busy"
+        elif rogue_busy:
+            award_block = "roguelike_busy"
+
+        rogue_block = ""
+        if not ctl_on:
+            rogue_block = "control_disabled"
+        elif not rogue_on:
+            rogue_block = "roguelike_disabled"
+        elif mode == "win32":
+            rogue_block = "win32_unsupported"
+        elif state != "ready":
+            rogue_block = "not_ready"
+        elif connect_inflight:
+            rogue_block = "link_reconnecting"
+        elif fight_busy:
+            rogue_block = "fight_busy"
+        elif award_busy:
+            rogue_block = "award_busy"
+        elif rogue_busy:
+            rogue_block = "roguelike_busy"
 
         award_snap = snapshot.get("award") if isinstance(snapshot.get("award"), Mapping) else {}
+        rogue_snap = snapshot.get("roguelike_run") if isinstance(snapshot.get("roguelike_run"), Mapping) else {}
         memory = await self.handle_memory()
         return {
             "service_ready": True,
@@ -3489,6 +4241,7 @@ class CompanionService:
                 "control_enabled": ctl_on,
                 "fight_enabled": fight_on,
                 "award_enabled": award_on,
+                "roguelike_enabled": rogue_on,
                 "mode": mode,
                 "runtime_ready": state == "ready",
                 "session_id": (
@@ -3501,6 +4254,8 @@ class CompanionService:
                 "block_reason": block,
                 "award_can_submit": award_block == "",
                 "award_block_reason": award_block,
+                "roguelike_can_submit": rogue_block == "",
+                "roguelike_block_reason": rogue_block,
                 "limits": {
                     "stages": sorted(FIGHT_STAGE_ALLOWLIST),
                     "times_max": FIGHT_TIMES_MAX,
@@ -3511,6 +4266,15 @@ class CompanionService:
                 "award_limits": {
                     "options": list(AWARD_OPTION_ORDER),
                     "default_options": list(AWARD_DEFAULT_OPTIONS),
+                    "intent_ttl_s": int(FIGHT_INTENT_TTL_S),
+                },
+                "roguelike_limits": {
+                    "themes": list(ROGUELIKE_THEME_ORDER),
+                    "default_theme": "Phantom",
+                    "investments_default": ROGUELIKE_INVEST_DEFAULT,
+                    "investments_min": ROGUELIKE_INVEST_MIN,
+                    "investments_max": ROGUELIKE_INVEST_MAX,
+                    "starts_cap": ROGUELIKE_STARTS_CAP,
                     "intent_ttl_s": int(FIGHT_INTENT_TTL_S),
                 },
             },
@@ -3526,6 +4290,12 @@ class CompanionService:
                 "recent": award_snap.get("recent") or [],
                 "pending_intent": self._award_intents.pending_view() if (ctl_on and award_on) else None,
                 "recent_intents": self._award_intents.recent_view(),
+            },
+            "roguelike_run": {
+                "job": rogue_snap.get("running"),
+                "recent": rogue_snap.get("recent") or [],
+                "pending_intent": self._roguelike_intents.pending_view() if (ctl_on and rogue_on) else None,
+                "recent_intents": self._roguelike_intents.recent_view(),
             },
         }
 
@@ -4390,6 +5160,7 @@ class CompanionService:
 
         safe["fight_queue"] = self._fight_queue.snapshot()
         safe["award"] = self._award_tracker.snapshot()
+        safe["roguelike_run"] = self._roguelike_tracker.snapshot()
 
         # extras 下发结果：None（这次连接没配）/ {"keys", "dispatched", "error"}。
         # 这是"配了 MuMu12 却没生效"在用户侧的**唯一可见证据**（C 侧 void + 静默 return，

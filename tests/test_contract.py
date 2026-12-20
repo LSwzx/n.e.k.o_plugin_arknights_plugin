@@ -7407,7 +7407,11 @@ def test_s28_unavailable_data_and_tool_descriptions_forbid_guessing():
         )
 
     for method, _entry_id, _timeout, must_be_tool, _must_be_hidden in _ENTRY_TABLE:
-        if not must_be_tool or method in ("arknights_request_fight", "arknights_request_award"):
+        if not must_be_tool or method in (
+            "arknights_request_fight",
+            "arknights_request_award",
+            "arknights_request_roguelike",
+        ):
             continue
         tool = _marks(getattr(cls, method)).get("llm_tool") or {}
         description = str(tool.get("description") or "")
@@ -7587,6 +7591,45 @@ class _TraceService:
 
     async def handle_award_stop(self, **extra: Any) -> _TraceOutcome:
         return self._outcome("handle_award_stop", **extra)
+
+    async def handle_roguelike_request(
+        self,
+        *,
+        options: Any = None,
+        **extra: Any,
+    ) -> _TraceOutcome:
+        return self._outcome("handle_roguelike_request", options=options, **extra)
+
+    async def handle_roguelike_confirm(
+        self,
+        *,
+        intent_id: str = "",
+        decision: str = "",
+        **extra: Any,
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_roguelike_confirm",
+            intent_id=intent_id,
+            decision=decision,
+            **extra,
+        )
+
+    async def handle_roguelike_submit(
+        self,
+        *,
+        options: Any = None,
+        expected_session_id: int | None = None,
+        **extra: Any,
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_roguelike_submit",
+            options=options,
+            expected_session_id=expected_session_id,
+            **extra,
+        )
+
+    async def handle_roguelike_stop(self, **extra: Any) -> _TraceOutcome:
+        return self._outcome("handle_roguelike_stop", **extra)
 
     async def handle_kb_status(self, **extra: Any) -> _TraceOutcome:
         return self._outcome("handle_kb_status", **extra)
@@ -8103,6 +8146,10 @@ _ENTRY_TABLE: tuple[tuple[str, str, int | None, bool, bool], ...] = (
     ("arknights_award_confirm", "arknights_award_confirm", 30, False, True),
     ("arknights_award_ui_submit", "arknights_award_ui_submit", 30, False, True),
     ("arknights_award_ui_stop", "arknights_award_ui_stop", 30, False, True),
+    ("arknights_request_roguelike", "arknights_request_roguelike", 30, True, True),
+    ("arknights_roguelike_confirm", "arknights_roguelike_confirm", 30, False, True),
+    ("arknights_roguelike_ui_submit", "arknights_roguelike_ui_submit", 30, False, True),
+    ("arknights_roguelike_ui_stop", "arknights_roguelike_ui_stop", 30, False, True),
     ("arknights_kb_status", "arknights_kb_status", 10, True, False),
     ("arknights_find_operator", "arknights_find_operator", 15, True, False),
     ("arknights_get_operator", "arknights_get_operator", 15, True, False),
@@ -8674,6 +8721,25 @@ _X07_CALLS: tuple[tuple[str, dict[str, Any], str, dict[str, Any]], ...] = (
         {"options": {"award": True, "mail": False}, "expected_session_id": 9},
     ),
     ("arknights_award_ui_stop", {}, "handle_award_stop", {}),
+    (
+        "arknights_request_roguelike",
+        {"theme": "Phantom", "investments_count": 15},
+        "handle_roguelike_request",
+        {"options": {"theme": "Phantom", "investments_count": 15}},
+    ),
+    (
+        "arknights_roguelike_confirm",
+        {"intent_id": "rogue-intent-1", "decision": "approve"},
+        "handle_roguelike_confirm",
+        {"intent_id": "rogue-intent-1", "decision": "approve"},
+    ),
+    (
+        "arknights_roguelike_ui_submit",
+        {"theme": "Sami", "investments_count": 30, "session_id": "11"},
+        "handle_roguelike_submit",
+        {"options": {"theme": "Sami", "investments_count": 30}, "expected_session_id": 11},
+    ),
+    ("arknights_roguelike_ui_stop", {}, "handle_roguelike_stop", {}),
     ("arknights_kb_status", {}, "handle_kb_status", {}),
     (
         "arknights_find_operator",

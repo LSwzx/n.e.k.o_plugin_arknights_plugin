@@ -45,6 +45,7 @@ from .adapter import (
     LinkState,
     MaaAdapter,
     Resolution,
+    RoguelikeRequest,
     TaskEvent,
     TaskResult,
 )
@@ -2077,6 +2078,7 @@ class MaaRuntime:
         confirm: bool = False,
         fight: FightRequest | None = None,
         award: AwardRequest | None = None,
+        roguelike: RoguelikeRequest | None = None,
         on_status: Callable[[TaskEvent], None] | None = None,
         deadline_s: float | None = None,
     ) -> TaskResult:
@@ -2114,6 +2116,7 @@ class MaaRuntime:
                 mode=self._connect_mode,
                 fight=fight,
                 award=award,
+                roguelike=roguelike,
                 on_status=on_status,
                 deadline_s=deadline_s,
             )
