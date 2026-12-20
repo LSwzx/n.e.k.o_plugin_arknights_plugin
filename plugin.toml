@@ -12,8 +12,8 @@ id = "arknights_plugin"
 name = "明日方舟陪玩插件"
 version = "0.2.6"
 type = "plugin"
-description = "内置 MAA (MaaAssistantArknights) 引擎的明日方舟陪玩插件：截图、引擎状态、关卡分析、肉鸽建议与国服知识库。**默认只读**——实验性操控试金石（StartUp / CloseDown）需开启 control_enabled，白名单关卡串行刷关（Fight，硬护栏：关卡白名单、理智药上限、源石=0）需同时开启 control_enabled 与 fight_enabled；模型可发起刷关申请，玩家在确认卡片上点确认后才会执行；不调基建/招募/商店，不修改客户端。首次启动会从 MAA 官方 Release 下载引擎（约 295 MB），下载在后台进行，不阻塞启动。"
-short_description = "内置 MAA 引擎的明日方舟陪玩插件（默认只读；实验性白名单刷关受双开关与玩家确认卡片保护）"
+description = "内置 MAA (MaaAssistantArknights) 引擎的明日方舟陪玩插件：截图、引擎状态、关卡分析、肉鸽建议与国服知识库。**默认只读**——实验性操控试金石（StartUp / CloseDown）需开启 control_enabled，白名单关卡串行刷关（Fight，硬护栏：关卡白名单、理智药上限、源石=0）需同时开启 control_enabled 与 fight_enabled，白名单领奖（Award，不含限定池免费单抽 recruit）需同时开启 control_enabled 与 award_enabled；模型可发起刷关/领奖申请，玩家在确认卡片或面板点确认后才会执行；不调基建/招募/商店，不修改客户端。首次启动会从 MAA 官方 Release 下载引擎（约 295 MB），下载在后台进行，不阻塞启动。"
+short_description = "内置 MAA 引擎的明日方舟陪玩插件（默认只读；实验性刷关与领奖受双开关与玩家确认保护）"
 keywords = ["明日方舟", "Arknights", "MAA", "陪玩", "截图", "肉鸽", "roguelike", "关卡", "干员"]
 # 宿主加载入口：`模块路径:类名`。模块路径必须是 `plugin.plugins.<插件目录名>`，
 # 宿主会归一化成 `plugins.<插件目录名>` 并在子进程内按目录加载。
@@ -80,7 +80,7 @@ startup_failure = "warn"
 
 # ---------------------------------------------------------------------------
 # 业务配置段（自定义顶层段，官方 SDK 支持）。
-# 只读白名单键（17 个）：connect_mode / control_enabled / fight_enabled / adb_address / adb_path
+# 只读白名单键（18 个）：connect_mode / control_enabled / fight_enabled / award_enabled / adb_address / adb_path
 #              / adb_connect_config / adb_connect_extras / win32_window_title / win32_hwnd
 #              / win32_screencap_method / win32_mouse_method / win32_keyboard_method
 #              / verbose_diagnostics / debug_trace / use_env_proxy / max_inline_image_mb
@@ -95,10 +95,12 @@ startup_failure = "warn"
 # 连接模式："adb"（模拟器/手机 ADB）或 "win32"（Windows PC 端窗口附着，实验性，仅确认国服官服）。
 # 切换此项需要重载插件，以切换是否叠加加载 resource/platform_diff/PC。
 connect_mode = "adb"
-# 是否启用实验性操控总开关（默认 false；开启后才允许 arknights_task_probe 下发 StartUp / CloseDown）。
+# 是否启用实验性操控总开关（默认 false；开启后才允许 arknights_task_probe 下发 StartUp / CloseDown，也是 fight_enabled 与 award_enabled 的前置总开关）。
 control_enabled = false
 # 是否启用实验性白名单刷关（默认 false；需同时开启 control_enabled=true，控制对话确认卡 arknights_request_fight、Hosted UI 刷关面板与 arknights_fight_probe，仅 ADB 模式、固定 stone=0）。
 fight_enabled = false
+# 是否启用实验性自动领奖（默认 false；需同时开启 control_enabled=true，控制对话确认卡 arknights_request_award 与 Hosted UI 领奖面板，仅 ADB 模式、不含 recruit）。
+award_enabled = false
 # 模拟器/设备的 ADB 地址，形如 "127.0.0.1:5555"。
 # **留空就是不连**（会明确提示"还没告诉我地址，所以我根本没去连"），绝不回落 5555——
 # 各家模拟器、同一家不同版本的端口都不一样，写死一个数字只会让用户"照抄了还是连不上"。

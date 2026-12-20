@@ -2633,6 +2633,9 @@ def test_tk40_frontend_static_contracts_and_action_ids():
         "arknights_fight_ui_submit",
         "arknights_fight_confirm",
         "arknights_fight_ui_stop",
+        "arknights_award_ui_submit",
+        "arknights_award_confirm",
+        "arknights_award_ui_stop",
     }
 
     plugin_mod = _load_plugin_module("tk40")
@@ -2667,10 +2670,14 @@ async def test_tk41_source_scan_no_bypass_and_pure_imports():
                     ):
                         submit_callers.add(node.name)
 
-    assert run_task_callers == {"handle_task_probe", "_run_fight_job"}, f"意外 run_task 调用点：{run_task_callers}"
+    assert run_task_callers == {
+        "handle_task_probe",
+        "_run_fight_job",
+        "_run_award_job",
+    }, f"意外 run_task 调用点：{run_task_callers}"
     assert submit_callers == {"_enqueue_fight"}, f"意外 _fight_queue.submit 调用点：{submit_callers}"
 
-    for rel in ("companion/fight_intent.py", "companion/cards.py"):
+    for rel in ("companion/fight_intent.py", "companion/cards.py", "maa/award.py"):
         mod_tree = ast.parse((PLUGIN_ROOT / rel).read_text(encoding="utf-8"))
         for node in ast.walk(mod_tree):
             if isinstance(node, ast.Import):
@@ -2917,6 +2924,642 @@ async def test_tk45_runtime_copy_panel_session_stop_false_and_pushed_flag():
         res = await svc.handle_fight(action="cancel")
         assert res.ok is True and "正在启动或停止未确认" in res.user_text
         assert "没有可取消" not in res.user_text
+
+
+# ---------------------------------------------------------------------------
+# 操控第四步：Award 领奖测试（TK46–TK58）
+# ---------------------------------------------------------------------------
+def _make_award_rt(*, ready: bool = True, run_fn: Any = None, stop_result: bool = True) -> Any:
+    class _RT:
+        session_id = 1
+        _connect_inflight = False
+
+        class _St:
+            value = "ready" if ready else "loaded"
+
+        state = _St()
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": self.state.value, "device": {"connected": self.state.value == "ready"}}
+
+        async def run_task(self, *args: Any, **kwargs: Any) -> Any:
+            if run_fn is not None:
+                return await run_fn(*args, **kwargs)
+            raise AssertionError("unexpected run_task call")
+
+        async def stop_task(self, reason: str = "user") -> bool:
+            return stop_result
+
+    return _RT()
+
+
+@case("TK46", "award", "request_and_params")
+def test_tk46_award_request_parse_and_build_params():
+    """TK46 · AwardRequest 默认值、严格 bool、一项没选、未知键/recruit 被拒；build_award_params 精确 6 键无 client_type。"""
+    E, _, _, _, _, _ = _mods()
+    AM = importlib.import_module("arknights_plugin.maa.award")
+
+    # 默认值
+    r0 = AM.AwardRequest.parse(None)
+    assert r0.options == ("award",)
+    assert AM.AwardRequest.parse({}).options == ("award",)
+
+    # 精确 6 键 + enable=True + recruit=False + 无 client_type
+    p0 = AM.build_award_params(r0)
+    assert p0 == {
+        "enable": True,
+        "award": True,
+        "mail": False,
+        "recruit": False,
+        "orundum": False,
+        "mining": False,
+        "specialaccess": False,
+    }
+    assert "client_type" not in p0
+
+    # 多选按固定顺序归一化，未选显式写 False
+    r1 = AM.AwardRequest.parse({"mail": True, "award": False, "mining": True})
+    assert r1.options == ("mail", "mining")
+    p1 = AM.build_award_params(r1)
+    assert p1["award"] is False and p1["mail"] is True and p1["mining"] is True and p1["recruit"] is False
+
+    # recruit / 未知键被拒
+    for bad_opts, expected_reason in (
+        ({"recruit": True}, "award_option_not_allowed"),
+        ({"recruit": False}, "award_option_not_allowed"),
+        ({"credit": True}, "award_option_not_allowed"),
+        ({"award": 1}, "award_option_not_bool"),
+        ({"award": "true"}, "award_option_not_bool"),
+        ({"award": False, "mail": False}, "award_nothing_selected"),
+    ):
+        try:
+            AM.AwardRequest.parse(bad_opts)
+            raise AssertionError(f"should reject {bad_opts}")
+        except E.TaskParamsInvalid as exc:
+            assert exc.reason == expected_reason, f"{bad_opts} -> {exc.reason}"
+
+
+@case("TK47", "award", "adapter_preflight")
+async def test_tk47_award_adapter_preflight_zero_c_calls():
+    """TK47 · adapter 预检：缺 award、缺 confirm、win32、跨任务错传参数均在 0 次 C 调用前被拒；READONLY_TASK_TYPES 不变。"""
+    E, _, A, _, _, _ = _mods()
+    AM = importlib.import_module("arknights_plugin.maa.award")
+    FM = importlib.import_module("arknights_plugin.maa.fight")
+
+    assert "Award" not in A.READONLY_TASK_TYPES
+    fake = F.FakeMaaCore()
+    _, adapter = _make_adapter(fake)
+    fake.call_log.clear()
+    req_a = AM.AwardRequest.parse({"award": True})
+    req_f = FM.FightRequest.parse("1-7", 1, 0)
+
+    cases = [
+        ("Award", dict(confirm=True), "award_params_required"),
+        ("Award", dict(confirm=False, award=req_a), "confirm_required"),
+        ("Award", dict(confirm=True, mode="win32", award=req_a), "mode_unsupported"),
+        ("StartUp", dict(confirm=True, award=req_a), "unexpected_award_params"),
+        ("Award", dict(confirm=True, fight=req_f, award=req_a), "unexpected_fight_params"),
+    ]
+    for task_type, kw, expected in cases:
+        try:
+            await adapter.run_task(task_type, **kw)
+            raise AssertionError(f"expected reject for {task_type} {kw}")
+        except E.TaskParamsInvalid as exc:
+            assert exc.reason == expected, f"{task_type}: got {exc.reason}"
+    assert fake.call_log == []
+
+
+@case("TK48", "award", "adapter_success")
+async def test_tk48_award_adapter_normal_sequence():
+    """TK48 · adapter 正常执行 Award：appended_tasks==['Award']、参数精确、res.fight is None、阶段顺序正确。"""
+    _, wrap_mod, _, _, _, _ = _mods()
+    M = wrap_mod.AsstMsg
+    AM = importlib.import_module("arknights_plugin.maa.award")
+
+    fake = F.FakeMaaCore()
+    _, adapter = _make_adapter(fake)
+    req = AM.AwardRequest.parse({"award": True, "mail": True})
+    phases: list[str] = []
+
+    def _on_status(ev: Any) -> None:
+        phases.append(ev.phase.value)
+
+    async def _drive() -> None:
+        await asyncio.sleep(0.02)
+        _emit_real(adapter, M.TASK_CHAIN_START, {"taskid": 1, "taskchain": "Award", "uuid": "u"})
+        _emit_real(
+            adapter,
+            M.SUB_TASK_START,
+            {
+                "taskid": 1,
+                "taskchain": "Award",
+                "subtask": "ProcessTask",
+                "details": {"task": "SyntheticAwardStep"},
+                "uuid": "u",
+            },
+        )
+        _emit_real(
+            adapter,
+            M.SUB_TASK_COMPLETED,
+            {
+                "taskid": 1,
+                "taskchain": "Award",
+                "subtask": "ProcessTask",
+                "details": {"task": "SyntheticAwardStep"},
+                "uuid": "u",
+            },
+        )
+        _emit_real(adapter, M.TASK_CHAIN_COMPLETED, {"taskid": 1, "taskchain": "Award", "uuid": "u"})
+        _emit_real(
+            adapter,
+            M.ALL_TASKS_COMPLETED,
+            {"taskid": 1, "taskchain": "Award", "finished_tasks": [1], "uuid": "u"},
+        )
+
+    drv = asyncio.create_task(_drive())
+    res = await adapter.run_task("Award", confirm=True, award=req, on_status=_on_status, deadline_s=2.0)
+    await drv
+
+    assert fake.appended_tasks == ["Award"]
+    sent_params = json.loads(fake.appended_params[0])
+    assert sent_params == AM.build_award_params(req)
+    assert res.status == "succeeded" and res.fight is None
+    assert phases == ["queued", "started", "subtask", "subtask", "completed", "all_done"]
+
+
+@case("TK49", "award", "adapter_failures")
+async def test_tk49_award_adapter_failure_stop_and_stall():
+    """TK49 · Award 失败路径：10000 抛 TaskChainFailed；主动 stop 返回 stopped；stall 超时。"""
+    E, wrap_mod, _, _, _, _ = _mods()
+    M = wrap_mod.AsstMsg
+    AM = importlib.import_module("arknights_plugin.maa.award")
+    req = AM.AwardRequest.parse({"award": True})
+
+    # 1) 10000 TaskChainError -> TaskChainFailed
+    fake1 = F.FakeMaaCore()
+    _, adapter1 = _make_adapter(fake1)
+
+    async def _fail_drv() -> None:
+        await asyncio.sleep(0.02)
+        _emit_real(adapter1, M.TASK_CHAIN_ERROR, {"taskid": 1, "taskchain": "Award", "uuid": "u"})
+        _emit_real(adapter1, M.ALL_TASKS_COMPLETED, {"taskid": 1, "taskchain": "Award", "uuid": "u"})
+
+    t1 = asyncio.create_task(_fail_drv())
+    try:
+        await adapter1.run_task("Award", confirm=True, award=req, deadline_s=2.0)
+        raise AssertionError("expected TaskChainFailed")
+    except E.TaskChainFailed:
+        pass
+    await t1
+
+    # 2) 主动 stop -> stopped
+    fake2 = F.FakeMaaCore()
+    _, adapter2 = _make_adapter(fake2)
+
+    async def _stop_drv() -> None:
+        await asyncio.sleep(0.02)
+        _emit_real(adapter2, M.TASK_CHAIN_START, {"taskid": 1, "taskchain": "Award", "uuid": "u"})
+        await asyncio.sleep(0.01)
+        stop_t = asyncio.create_task(adapter2.stop_task("user"))
+        await asyncio.sleep(0.01)
+        _emit_real(adapter2, M.TASK_CHAIN_STOPPED, {"taskid": 1, "taskchain": "Award", "uuid": "u"})
+        _emit_real(adapter2, M.ALL_TASKS_COMPLETED, {"taskid": 1, "taskchain": "Award", "uuid": "u"})
+        await stop_t
+
+    t2 = asyncio.create_task(_stop_drv())
+    res2 = await adapter2.run_task("Award", confirm=True, award=req, deadline_s=2.0)
+    await t2
+    assert res2.status == "stopped"
+
+    # 3) deadline/stall 超时
+    fake3 = F.FakeMaaCore()
+    _, adapter3 = _make_adapter(fake3)
+    try:
+        await adapter3.run_task("Award", confirm=True, award=req, deadline_s=0.05)
+        raise AssertionError("expected TaskTimeout")
+    except E.TaskTimeout:
+        pass
+
+
+@case("TK50", "award", "request_rejections")
+async def test_tk50_handle_award_request_rejection_paths():
+    """TK50 · handle_award_request 全部拒绝路径均为 0 run_task / 0 create_card / 0 推送 / 意图槽为空。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    AM = importlib.import_module("arknights_plugin.maa.award")
+    FM = importlib.import_module("arknights_plugin.maa.fight")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    pushed: list[dict[str, Any]] = []
+    card_calls = 0
+
+    async def _create_card(**kw: Any) -> Any:
+        nonlocal card_calls
+        card_calls += 1
+        return None
+
+    rt = _make_award_rt(ready=True)
+    cfg: dict[str, Any] = {"control_enabled": False, "award_enabled": False, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk50-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: (pushed.append(dict(kw)) or {"submitted": True}),
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            create_card=_create_card,
+            config_get=lambda: dict(cfg),
+        )
+        assert (await svc.handle_award_request()).reason == "control_disabled"
+        cfg["control_enabled"] = True
+        assert (await svc.handle_award_request()).reason == "award_disabled"
+        cfg["award_enabled"] = True
+        cfg["connect_mode"] = "win32"
+        assert (await svc.handle_award_request()).reason == "task.params_invalid"
+        cfg["connect_mode"] = "adb"
+
+        rt.state.value = "loaded"
+        assert (await svc.handle_award_request()).reason == "guard.engine_not_ready"
+        rt.state.value = "ready"
+
+        rt._connect_inflight = True
+        assert (await svc.handle_award_request()).reason == "task.busy"
+        rt._connect_inflight = False
+
+        # 非法选项
+        assert (await svc.handle_award_request(options={"recruit": True})).reason == "task.params_invalid"
+
+        # Fight 忙
+        svc._fight_queue.submit(FM.FightRequest.parse("1-7", 1, 0), session_id=1)
+        assert (await svc.handle_award_request()).reason == "task.busy"
+        svc._fight_queue.cancel(None, reason="test")
+
+        # Award 已在跑
+        j = AM.AwardJob(job_id="a1", request=AM.AwardRequest.parse(None))
+        svc._award_tracker.start(j)
+        assert (await svc.handle_award_request()).reason == "task.busy"
+        svc._award_tracker.finish(j, AM.AwardJobState.SUCCEEDED)
+
+        assert card_calls == 0 and pushed == [] and svc._award_intents.pending_view() is None
+
+
+@case("TK51", "award", "request_card_and_fallback")
+async def test_tk51_award_request_single_slot_fallback_and_fight_independent():
+    """TK51 · 发卡成功：单槽重复抛 confirm_pending；无 create_card 时文字降级不含 intent_id；fight_enabled=False 仍可用。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+    pushed: list[dict[str, Any]] = []
+
+    rt = _make_award_rt(ready=True)
+    cfg = {"control_enabled": True, "fight_enabled": False, "award_enabled": True, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk51-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: (pushed.append(dict(kw)) or {"submitted": True}),
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            create_card=None,
+            config_get=lambda: dict(cfg),
+        )
+        o1 = await svc.handle_award_request(options={"award": True, "mail": True})
+        assert o1.ok is True and o1.card_shown is False
+        d1 = o1.to_entry_dict()
+        assert "intent_id" not in d1 and d1["source"] == "arknights_request_award"
+
+        pv = svc._award_intents.pending_view()
+        assert pv is not None
+        iid = str(pv["intent_id"])
+        assert pushed and iid not in json.dumps(pushed, ensure_ascii=False)
+
+        # 单槽重复申请被拦
+        o2 = await svc.handle_award_request(options={"award": True})
+        assert o2.ok is False and o2.reason == "task.confirm_pending"
+        assert "领奖确认卡" in o2.user_text
+
+
+@case("TK52", "award", "confirm_flow")
+async def test_tk52_award_confirm_approve_reject_double_click_and_guards():
+    """TK52 · 确认流程：reject / 非法 decision / 过期 / 会话变更 / 门禁复查 / approve 仅调用一次 run_task(award=...)。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    run_calls: list[dict[str, Any]] = []
+
+    async def _run_fn(task_type: str, **kw: Any) -> Any:
+        run_calls.append({"task_type": task_type, **kw})
+
+        class _Res:
+            status = "succeeded"
+            elapsed_s = 1.2
+            run_id = "runawd1"
+
+        return _Res()
+
+    rt = _make_award_rt(ready=True, run_fn=_run_fn)
+    cfg = {"control_enabled": True, "award_enabled": True, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk52-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            config_get=lambda: dict(cfg),
+        )
+
+        # 非法 decision
+        bad_dec = await svc.handle_award_confirm(intent_id="x", decision="maybe")
+        assert bad_dec.ok is False and bad_dec.diagnostics["error_code"] == "task.params_invalid"
+
+        # reject + 双击失效
+        await svc.handle_award_request(options={"award": True})
+        iid1 = str(svc._award_intents.pending_view()["intent_id"])  # type: ignore[index]
+        r_rej = await svc.handle_award_confirm(intent_id=iid1, decision="reject")
+        assert r_rej.ok is True
+        r_dbl = await svc.handle_award_confirm(intent_id=iid1, decision="approve")
+        assert r_dbl.ok is False and r_dbl.diagnostics["error_code"] == "task.confirm_expired"
+
+        # 会话变更拦截
+        await svc.handle_award_request(options={"award": True})
+        iid2 = str(svc._award_intents.pending_view()["intent_id"])  # type: ignore[index]
+        rt.session_id = 2
+        r_sid = await svc.handle_award_confirm(intent_id=iid2, decision="approve")
+        assert r_sid.ok is False and r_sid.diagnostics["error_code"] == "task.confirm_expired"
+
+        # 门禁关闭复查拦截
+        await svc.handle_award_request(options={"award": True})
+        iid3 = str(svc._award_intents.pending_view()["intent_id"])  # type: ignore[index]
+        cfg["award_enabled"] = False
+        r_gate = await svc.handle_award_confirm(intent_id=iid3, decision="approve")
+        assert r_gate.ok is False and r_gate.diagnostics["reason"] == "award_disabled"
+        cfg["award_enabled"] = True
+
+        # 正常 approve -> 仅调一次 run_task("Award", award=...)
+        await svc.handle_award_request(options={"award": True, "mail": True})
+        iid4 = str(svc._award_intents.pending_view()["intent_id"])  # type: ignore[index]
+        r_ok = await svc.handle_award_confirm(intent_id=iid4, decision="approve")
+        assert r_ok.ok is True
+        if svc._award_task is not None:
+            await svc._award_task
+        assert len(run_calls) == 1
+        assert run_calls[0]["task_type"] == "Award"
+        assert run_calls[0]["award"].options == ("award", "mail")
+
+
+@case("TK53", "award", "panel_submit_and_stop")
+async def test_tk53_award_panel_session_required_and_idle_stop():
+    """TK53 · 面板提交缺 session_id 或不匹配被拒；空闲时 ui_stop 返回当前没有。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    rt = _make_award_rt(ready=True)
+    cfg = {"control_enabled": True, "award_enabled": True, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk53-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            config_get=lambda: dict(cfg),
+        )
+        r_none = await svc.handle_award_submit(options={"award": True}, expected_session_id=None)
+        assert r_none.ok is False and r_none.diagnostics["error_code"] == "task.confirm_expired"
+        assert "面板" in r_none.user_text and "确认卡" not in r_none.user_text
+
+        r_wrong = await svc.handle_award_submit(options={"award": True}, expected_session_id=99)
+        assert r_wrong.ok is False and r_wrong.diagnostics["error_code"] == "task.confirm_expired"
+
+        r_stop = await svc.handle_award_stop()
+        assert r_stop.ok is True and r_stop.diagnostics["stop_sent"] is False
+        assert "没有" in r_stop.user_text
+
+
+@case("TK54", "award", "mutual_exclusion")
+async def test_tk54_award_fight_and_task_probe_mutual_exclusion():
+    """TK54 · 双向互斥：Fight 在跑时 Award 被拒；Award 在跑时 _fight_preflight 与 handle_task_probe 被拒。"""
+    E, _, _, _, svc_mod, _ = _mods()
+    AM = importlib.import_module("arknights_plugin.maa.award")
+    FM = importlib.import_module("arknights_plugin.maa.fight")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    rt = _make_award_rt(ready=True)
+    cfg = {"control_enabled": True, "fight_enabled": True, "award_enabled": True, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk54-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            config_get=lambda: dict(cfg),
+        )
+
+        # Fight 在跑 -> Award 被拒
+        svc._fight_queue.submit(FM.FightRequest.parse("1-7", 1, 0), session_id=1)
+        svc._fight_queue.start_next()
+        try:
+            svc._award_preflight({"award": True})
+            raise AssertionError("expected TaskBusy")
+        except E.TaskBusy as exc:
+            assert exc.reason == "fight_queue_busy"
+        svc._fight_queue.cancel(None, reason="test")
+        if svc._fight_queue.running is not None:
+            svc._fight_queue.finish(svc._fight_queue.running, state=FM.FightJobState.STOPPED)
+
+        # Award 在跑 -> _fight_preflight 与 handle_task_probe 均被拒
+        aj = AM.AwardJob(job_id="aw1", request=AM.AwardRequest.parse(None))
+        svc._award_tracker.start(aj)
+        try:
+            svc._fight_preflight("1-7", 1, 0)
+            raise AssertionError("expected TaskBusy")
+        except E.TaskBusy as exc:
+            assert exc.reason == "award_running"
+
+        probe_blocked = await svc.handle_task_probe(task="StartUp")
+        assert probe_blocked.ok is False and probe_blocked.diagnostics["reason"] == "award_running"
+
+        probe_redir = await svc.handle_task_probe(task="Award")
+        assert probe_redir.ok is False and probe_redir.diagnostics["reason"] == "use_award_entry"
+        svc._award_tracker.finish(aj, AM.AwardJobState.SUCCEEDED)
+
+
+@case("TK55", "award", "dashboard_context")
+async def test_tk55_dashboard_award_block_reasons_and_intent_isolation():
+    """TK55 · 看板 award_* block reason 组合、门禁关闭隐藏 pending_intent、intent_id 不进快照/返回值。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    rt = _make_award_rt(ready=True)
+    cfg = {"control_enabled": True, "fight_enabled": False, "award_enabled": True, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk55-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            config_get=lambda: dict(cfg),
+        )
+        await svc.handle_award_request(options={"award": True})
+        ctx = await svc.build_dashboard_context()
+        assert ctx["control"]["award_can_submit"] is True
+        assert ctx["control"]["award_block_reason"] == ""
+        assert ctx["control"]["block_reason"] == "fight_disabled"  # fight 断言不变
+        assert ctx["award"]["pending_intent"] is not None
+        iid = str(ctx["award"]["pending_intent"]["intent_id"])
+
+        # 快照与 status 绝不含 intent_id
+        assert iid not in json.dumps(svc._snapshot(), ensure_ascii=False)
+
+        # 关闭 award_enabled 后 pending_intent 隐藏
+        cfg["award_enabled"] = False
+        ctx2 = await svc.build_dashboard_context()
+        assert ctx2["control"]["award_block_reason"] == "award_disabled"
+        assert ctx2["award"]["pending_intent"] is None
+
+
+@case("TK56", "award", "entry_contracts")
+async def test_tk56_award_entry_decorators_schema_and_extra_kwargs_dropped():
+    """TK56 · request_award schema 仅 5 布尔无 recruit/confirm；3 个 ui.action 无 llm_tool；额外 kwargs 被丢弃。"""
+    plugin_mod = _load_plugin_module("tk56")
+    cls = plugin_mod.ArknightsNekoCompanion
+
+    req_fn = cls.arknights_request_award
+    schema = req_fn.__neko_decorators__["llm_tool"]["parameters"]
+    assert set(schema["properties"].keys()) == {"award", "mail", "orundum", "mining", "specialaccess"}
+    assert "recruit" not in schema["properties"] and "confirm" not in schema["properties"]
+    assert "required" not in schema
+
+    for aid in ("arknights_award_confirm", "arknights_award_ui_submit", "arknights_award_ui_stop"):
+        fn = getattr(cls, aid)
+        assert fn.__neko_ui_action__["id"] == fn.__neko_decorators__["plugin_entry"]["id"] == aid
+        assert "llm_tool" not in fn.__neko_decorators__
+
+    # recruit=True, confirm=True 经 **_ 被丢弃，不会穿透到 options
+    captured: list[Any] = []
+
+    class _FakeSvc:
+        async def handle_award_request(self, *, options: Any = None) -> Any:
+            captured.append(options)
+            return type("O", (), {"ok": False, "user_text": "stop"})()
+
+    inst = object.__new__(cls)
+    inst._config = {}
+    inst._service = _FakeSvc()
+    inst._ready_service = lambda: asyncio.sleep(0, result=inst._service)
+    inst._reply = lambda o, **kw: o
+    await inst.arknights_request_award(award=True, recruit=True, confirm=True)
+    assert captured == [{"award": True}]
+
+
+@case("TK57", "award", "config_and_source_invariants")
+def test_tk57_award_config_consistency_and_tracker_single_writer():
+    """TK57 · 四处配置键 18 个一致且 award_enabled=false；仅 _enqueue_award 调 _award_tracker.start；panel 导入与 i18n 对齐。"""
+    import tomllib
+
+    plugin_mod = _load_plugin_module("tk57")
+    code_keys = set(plugin_mod._CONFIG_KEYS)
+    schema = json.loads((PLUGIN_ROOT / "config.schema.json").read_text(encoding="utf-8"))
+    schema_props = schema["properties"]["arknights"]["properties"]
+    manifest = tomllib.loads((PLUGIN_ROOT / "plugin.toml").read_text(encoding="utf-8"))["arknights"]
+    example = tomllib.loads((PLUGIN_ROOT / "config.example.toml").read_text(encoding="utf-8"))["arknights"]
+
+    assert len(code_keys) == 18
+    assert code_keys == set(schema_props) == set(manifest) == set(example)
+    assert schema_props["award_enabled"]["default"] is False
+    assert manifest["award_enabled"] is False
+    assert example["award_enabled"] is False
+
+    svc_src = (PLUGIN_ROOT / "companion" / "service.py").read_text(encoding="utf-8")
+    tree = ast.parse(svc_src)
+    start_callers: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "start"
+                    and isinstance(sub.func.value, ast.Attribute)
+                    and sub.func.value.attr == "_award_tracker"
+                ):
+                    start_callers.add(node.name)
+    assert start_callers == {"_enqueue_award"}, f"意外 _award_tracker.start 调用点：{start_callers}"
+
+    zh = json.loads((PLUGIN_ROOT / "i18n" / "zh-CN.json").read_text(encoding="utf-8"))
+    en = json.loads((PLUGIN_ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))
+    assert set(zh.keys()) == set(en.keys())
+
+
+@case("TK58", "award", "cancel_and_shutdown")
+async def test_tk58_award_cancel_create_card_running_job_and_shutdown():
+    """TK58 · create_card CancelledError 归档；_run_award_job 被取消释放槽位；cancel_award_nowait 清空意图。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    AM = importlib.import_module("arknights_plugin.maa.award")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    async def _cancel_card(**kw: Any) -> Any:
+        raise asyncio.CancelledError
+
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def _blocking_run(*args: Any, **kw: Any) -> Any:
+        started.set()
+        await gate.wait()
+
+    cfg = {"control_enabled": True, "award_enabled": True, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk58-") as td:
+        root = Path(td)
+        # 1) create_card CancelledError -> 归档并释放槽位
+        svc1 = svc_mod.CompanionService(
+            runtime=_make_award_rt(ready=True),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c1",
+            data_dir=root / "d1",
+            create_card=_cancel_card,
+            config_get=lambda: dict(cfg),
+        )
+        try:
+            await svc1.handle_award_request(options={"award": True})
+            raise AssertionError("expected CancelledError")
+        except asyncio.CancelledError:
+            pass
+        assert svc1._award_intents.pending_view() is None
+
+        # 2) _run_award_job 被 cancel 后槽位释放 + cancel_award_nowait 清空意图
+        svc2 = svc_mod.CompanionService(
+            runtime=_make_award_rt(ready=True, run_fn=_blocking_run),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c2",
+            data_dir=root / "d2",
+            config_get=lambda: dict(cfg),
+        )
+        await svc2.handle_award_request(options={"award": True})
+        assert svc2._award_intents.pending_view() is not None
+        svc2.cancel_award_nowait()
+        assert svc2._award_intents.pending_view() is None
+
+        req = AM.AwardRequest.parse({"award": True})
+        svc2._enqueue_award(req, 1, origin="panel")
+        await started.wait()
+        assert svc2._award_tracker.running is not None
+        svc2.cancel_award_nowait()
+        if svc2._award_task is not None:
+            try:
+                await svc2._award_task
+            except asyncio.CancelledError:
+                pass
+        assert svc2._award_tracker.running is None
 
 
 if __name__ == "__main__":

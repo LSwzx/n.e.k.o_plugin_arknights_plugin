@@ -29,6 +29,7 @@ __all__ = [
     "IntentState",
     "FightIntent",
     "FightIntentStore",
+    "IntentStore",
 ]
 
 FIGHT_INTENT_TTL_S: Final[float] = 120.0
@@ -48,7 +49,7 @@ class IntentState(enum.Enum):
 @dataclass(slots=True)
 class FightIntent:
     intent_id: str
-    request: FightRequest
+    request: Any
     session_id: int | None
     created_at: float
     expires_at: float
@@ -58,10 +59,18 @@ class FightIntent:
     card: Any = None
 
 
+def _default_fight_describe(req: Any) -> dict[str, Any]:
+    return {
+        "stage": req.stage,
+        "times": req.times,
+        "medicine": req.medicine,
+    }
+
+
 class FightIntentStore:
     """单槽确认意图存储：同一时刻最多一张 PENDING。"""
 
-    __slots__ = ("_lock", "_slot", "_recent", "_ttl", "_clock")
+    __slots__ = ("_lock", "_slot", "_recent", "_ttl", "_clock", "_task_type", "_describe")
 
     def __init__(
         self,
@@ -69,12 +78,16 @@ class FightIntentStore:
         ttl_s: float = FIGHT_INTENT_TTL_S,
         history: int = FIGHT_INTENT_RECENT,
         clock: Callable[[], float] = time.monotonic,
+        task_type: str = "Fight",
+        describe: Callable[[Any], dict[str, Any]] | None = None,
     ) -> None:
         self._lock = threading.Lock()
         self._slot: FightIntent | None = None
         self._recent: deque[FightIntent] = deque(maxlen=max(1, int(history)))
         self._ttl = max(1.0, float(ttl_s))
         self._clock = clock
+        self._task_type = str(task_type or "Fight")
+        self._describe = describe or _default_fight_describe
 
     def _expire_locked(self, now: float) -> FightIntent | None:
         slot = self._slot
@@ -91,14 +104,14 @@ class FightIntentStore:
         with self._lock:
             return self._expire_locked(self._clock())
 
-    def create(self, req: FightRequest, *, session_id: int | None) -> FightIntent:
+    def create(self, req: Any, *, session_id: int | None) -> FightIntent:
         """创建单槽确认意图；若已有未过期的待确认则抛 ``TaskConfirmPending``。"""
         with self._lock:
             now = self._clock()
             self._expire_locked(now)
             if self._slot is not None:
                 rem = max(1, int(math.ceil(self._slot.expires_at - now)))
-                raise TaskConfirmPending(task_type="Fight", expires_in_s=rem)
+                raise TaskConfirmPending(task_type=self._task_type, expires_in_s=rem)
             intent = FightIntent(
                 intent_id=secrets.token_urlsafe(16),
                 request=req,
@@ -122,7 +135,7 @@ class FightIntentStore:
                     slot.resolved_reason = "expired"
                     self._recent.append(slot)
                     raise TaskConfirmExpired(
-                        task_type="Fight",
+                        task_type=self._task_type,
                         reason="expired",
                         ttl_s=int(self._ttl),
                     )
@@ -133,12 +146,12 @@ class FightIntentStore:
                     if secrets.compare_digest(item.intent_id, raw_id):
                         reason = "expired" if item.state is IntentState.EXPIRED else "resolved"
                         raise TaskConfirmExpired(
-                            task_type="Fight",
+                            task_type=self._task_type,
                             reason=reason,
                             ttl_s=int(self._ttl),
                         )
             raise TaskConfirmExpired(
-                task_type="Fight",
+                task_type=self._task_type,
                 reason="unknown",
                 ttl_s=int(self._ttl),
             )
@@ -175,9 +188,7 @@ class FightIntentStore:
                 return None
             return {
                 "intent_id": slot.intent_id,
-                "stage": slot.request.stage,
-                "times": slot.request.times,
-                "medicine": slot.request.medicine,
+                **self._describe(slot.request),
                 "expires_in_s": max(0, int(math.ceil(slot.expires_at - now))),
             }
 
@@ -186,12 +197,13 @@ class FightIntentStore:
         with self._lock:
             return [
                 {
-                    "stage": item.request.stage,
-                    "times": item.request.times,
-                    "medicine": item.request.medicine,
+                    **self._describe(item.request),
                     "state": item.state.value,
                     "resolved_reason": item.resolved_reason,
                     "job_id": item.job_id,
                 }
                 for item in self._recent
             ]
+
+
+IntentStore = FightIntentStore

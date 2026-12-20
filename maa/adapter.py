@@ -71,6 +71,12 @@ from .errors import (
     Win32AttachTimeout,
     Win32WindowNotFound,
 )
+from .award import (
+    AWARD_DEADLINE_S,
+    AWARD_STALL_S,
+    AwardRequest,
+    build_award_params,
+)
 from .fight import (
     FIGHT_DEADLINE_CAP_S,
     FIGHT_MEDICINE_CAP,
@@ -109,6 +115,7 @@ __all__ = [
     "TaskResult",
     "FightRequest",
     "FightSummary",
+    "AwardRequest",
     "ResolutionStatus",
     "LinkState",
     "Resolution",
@@ -146,13 +153,13 @@ class ControlTaskSpec:
     """操控任务规格：参数与超时硬编码，调用方不得覆盖。"""
 
     task_type: str
-    risk: str                              # "low" | "disruptive" | "consumes_sanity"
+    risk: str                              # "low" | "disruptive" | "consumes_sanity" | "claims_rewards"
     deadline_s: float                      # 整轮硬上限
     stall_s: float                         # 连续无任务事件多久算卡死
     fixed_params: Mapping[str, Any]        # 写死的参数，调用方不能覆盖
     adb_only: bool = False
     needs_confirm: bool = False
-    params_kind: str = ""                  # "" | "fight"
+    params_kind: str = ""                  # "" | "fight" | "award"
     forward_client_type: bool = True
 
 
@@ -182,6 +189,17 @@ CONTROL_TASK_SPECS: Final[Mapping[str, ControlTaskSpec]] = {
         adb_only=True,
         needs_confirm=True,
         params_kind="fight",
+        forward_client_type=False,
+    ),
+    "Award": ControlTaskSpec(
+        "Award",
+        "claims_rewards",
+        AWARD_DEADLINE_S,
+        AWARD_STALL_S,
+        {},
+        adb_only=True,
+        needs_confirm=True,
+        params_kind="award",
         forward_client_type=False,
     ),
 }
@@ -1000,6 +1018,7 @@ class MaaAdapter:
         mode: str,
         *,
         fight: FightRequest | None = None,
+        award: AwardRequest | None = None,
     ) -> ControlTaskSpec:
         """P3 白名单与参数预检（0 次 C 调用）。"""
         spec = CONTROL_TASK_SPECS.get(task_type)
@@ -1036,6 +1055,22 @@ class MaaAdapter:
         elif fight is not None:
             raise self._fault(
                 TaskParamsInvalid(task_type=task_type, reason="unexpected_fight_params")
+            )
+        if spec.params_kind == "award":
+            if not isinstance(award, AwardRequest):
+                raise self._fault(
+                    TaskParamsInvalid(task_type=task_type, reason="award_params_required")
+                )
+            try:
+                AwardRequest.parse(
+                    {k: True for k in award.options},
+                    task_type=task_type,
+                )
+            except EngineError as exc:
+                raise self._fault(exc) from None
+        elif award is not None:
+            raise self._fault(
+                TaskParamsInvalid(task_type=task_type, reason="unexpected_award_params")
             )
         return spec
 
@@ -1098,12 +1133,20 @@ class MaaAdapter:
         confirm: bool = False,
         mode: str = "adb",
         fight: FightRequest | None = None,
+        award: AwardRequest | None = None,
         on_status: Callable[[TaskEvent], None] | None = None,
         deadline_s: float | None = None,
     ) -> TaskResult:
         """下发并等待一个白名单操控任务，回传结构化状态与终态结果。"""
         self.bind_loop()
-        spec = self._validate_control_task(task_type, client_type, confirm, mode, fight=fight)
+        spec = self._validate_control_task(
+            task_type,
+            client_type,
+            confirm,
+            mode,
+            fight=fight,
+            award=award,
+        )
         self._preflight_run(task_type)
         if not self._run_gate.acquire(blocking=False):
             active_id = self._run.run_id if self._run is not None else ""
@@ -1131,6 +1174,9 @@ class MaaAdapter:
         if spec.params_kind == "fight":
             assert fight is not None
             params_dict = build_fight_params(fight)
+        elif spec.params_kind == "award":
+            assert award is not None
+            params_dict = build_award_params(award)
         else:
             params_dict = dict(spec.fixed_params)
             if spec.forward_client_type:

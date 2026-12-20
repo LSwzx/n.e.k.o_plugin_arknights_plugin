@@ -39,7 +39,15 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Final, TypeVar
 
-from .adapter import DeviceProfile, LinkState, MaaAdapter, Resolution, TaskEvent, TaskResult
+from .adapter import (
+    AwardRequest,
+    DeviceProfile,
+    LinkState,
+    MaaAdapter,
+    Resolution,
+    TaskEvent,
+    TaskResult,
+)
 from .errors import (
     PROVISION_CODES,
     AdbDisconnected,
@@ -2068,6 +2076,7 @@ class MaaRuntime:
         client_type: str = "Official",
         confirm: bool = False,
         fight: FightRequest | None = None,
+        award: AwardRequest | None = None,
         on_status: Callable[[TaskEvent], None] | None = None,
         deadline_s: float | None = None,
     ) -> TaskResult:
@@ -2104,6 +2113,7 @@ class MaaRuntime:
                 confirm=confirm,
                 mode=self._connect_mode,
                 fight=fight,
+                award=award,
                 on_status=on_status,
                 deadline_s=deadline_s,
             )

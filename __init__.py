@@ -90,6 +90,9 @@ TIMEOUT_FIGHT_PROBE: Final = 30
 TIMEOUT_FIGHT_REQUEST: Final = 30
 TIMEOUT_FIGHT_CONFIRM: Final = 30
 TIMEOUT_FIGHT_UI: Final = 30
+TIMEOUT_AWARD_REQUEST: Final = 30
+TIMEOUT_AWARD_CONFIRM: Final = 30
+TIMEOUT_AWARD_UI: Final = 30
 
 _FIGHT_REQUEST_SCHEMA: Final = {
     "type": "object",
@@ -109,6 +112,32 @@ _FIGHT_REQUEST_SCHEMA: Final = {
         },
     },
     "required": ["stage"],
+}
+
+_AWARD_REQUEST_SCHEMA: Final = {
+    "type": "object",
+    "properties": {
+        "award": {
+            "type": "boolean",
+            "description": "是否领取日常/周常任务奖励（默认 true）。",
+        },
+        "mail": {
+            "type": "boolean",
+            "description": "是否领取邮件（默认 false）。",
+        },
+        "orundum": {
+            "type": "boolean",
+            "description": "是否领取合成玉（默认 false）。",
+        },
+        "mining": {
+            "type": "boolean",
+            "description": "是否领取采矿奖励（默认 false）。",
+        },
+        "specialaccess": {
+            "type": "boolean",
+            "description": "是否领取特殊通行证/签到奖励（默认 false）。",
+        },
+    },
 }
 
 # --- 引擎自身的两个超时（秒）---
@@ -157,6 +186,7 @@ _CONFIG_KEYS: Final = (
     "connect_mode",
     "control_enabled",
     "fight_enabled",
+    "award_enabled",
     "adb_address",
     "adb_path",
     "adb_connect_config",
@@ -357,6 +387,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         """
         if self._service is not None:
             self._service.cancel_fight_worker_nowait()
+            self._service.cancel_award_nowait()
         try:
             await asyncio.wait_for(self._shutdown_inner(), timeout=SHUTDOWN_BUDGET)
         except (asyncio.TimeoutError, TimeoutError):
@@ -689,8 +720,9 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="操控试金石",
         description="（实验性）下发一个不耗理智的试金石任务并回报状态：StartUp=回到主界面；"
         "CloseDown=关闭游戏客户端，必须 confirm=true 且仅 ADB 模式。需要配置 control_enabled=true。"
-        "Fight 刷关请用 arknights_request_fight / 面板 / arknights_fight_probe。"
-        "未注册为 llm_tool（对话主模型不可见；仅限宿主/面板/显式入口调用）。",
+        "Fight 刷关请用 arknights_request_fight / 面板 / arknights_fight_probe；"
+        "Award 领奖请用 arknights_request_award / 面板 / arknights_award_ui_submit。"
+        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用。",
     )
     async def arknights_task_probe(
         self,
@@ -901,6 +933,164 @@ class ArknightsNekoCompanion(NekoPluginBase):
         return self._trace_call("arknights_fight_ui_stop", args, outcome)
 
     # ------------------------------------------------------------------
+    # 入口 14：对话发起领奖申请（llm_tool，只发确认卡、不直接执行）
+    # ------------------------------------------------------------------
+    @plugin_entry(
+        id="arknights_request_award",
+        timeout=TIMEOUT_AWARD_REQUEST,
+        name="申请领奖",
+        description="（实验性）向玩家发出领奖确认卡片；玩家点确认前不会执行。"
+        "需要 control_enabled 与 award_enabled 都为 true；不含限定池免费单抽（recruit）。",
+    )
+    @llm_tool(
+        name="arknights_request_award",
+        timeout=TIMEOUT_AWARD_REQUEST,
+        parameters=_AWARD_REQUEST_SCHEMA,
+        description="玩家明确说想让你帮忙领日常/周常任务奖励、邮件、合成玉等时使用。"
+        "这一步**只是发起申请**：会向玩家弹出领奖确认卡片，玩家点「确认」之前不会执行。"
+        "调用后只能说「我发了领奖确认卡，等你点」，不得说成已经开始或已经领到；"
+        "不含限定池免费单抽（recruit）；同一时间只有一张领奖确认卡，不要重复调用，也不要替玩家确认。",
+    )
+    async def arknights_request_award(
+        self,
+        award: Any = None,
+        mail: Any = None,
+        orundum: Any = None,
+        mining: Any = None,
+        specialaccess: Any = None,
+        **_: Any,
+    ) -> Any:
+        raw_opts = {
+            k: v
+            for k, v in (
+                ("award", award),
+                ("mail", mail),
+                ("orundum", orundum),
+                ("mining", mining),
+                ("specialaccess", specialaccess),
+            )
+            if v is not None
+        }
+        args = {"options": raw_opts}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_request_award", args=args)
+        outcome = await service.handle_award_request(options=raw_opts or None)
+        return self._trace_call("arknights_request_award", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 15：确认或取消领奖申请（仅给卡片与面板按钮，非 llm_tool）
+    # ------------------------------------------------------------------
+    @ui.action(
+        id="arknights_award_confirm",
+        label="确认或取消领奖申请",
+        tone="primary",
+        refresh_context=True,
+    )
+    @plugin_entry(
+        id="arknights_award_confirm",
+        timeout=TIMEOUT_AWARD_CONFIRM,
+        name="领奖确认",
+        description="（实验性）确认或取消一张待确认的领奖申请，只给领奖确认卡片和面板按钮调用。"
+        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用。",
+    )
+    async def arknights_award_confirm(
+        self,
+        intent_id: str = "",
+        decision: str = "",
+        **_: Any,
+    ) -> Any:
+        args = {
+            "decision": str(decision or "")[:16],
+            "intent_len": len(str(intent_id or "")),
+        }
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_award_confirm", args=args)
+        outcome = await service.handle_award_confirm(
+            intent_id=str(intent_id or ""),
+            decision=decision,
+        )
+        return self._trace_call("arknights_award_confirm", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 16：面板表单提交领奖（非 llm_tool，面板弹窗即玩家确认）
+    # ------------------------------------------------------------------
+    @ui.action(
+        id="arknights_award_ui_submit",
+        label="提交领奖",
+        tone="primary",
+        refresh_context=True,
+    )
+    @plugin_entry(
+        id="arknights_award_ui_submit",
+        timeout=TIMEOUT_AWARD_UI,
+        name="面板提交领奖",
+        description="（实验性）由 Hosted UI 面板提交白名单领奖任务（面板弹窗即玩家确认），"
+        "必须附带当前会话 session_id 以防过期会话误提交。"
+        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用。",
+    )
+    async def arknights_award_ui_submit(
+        self,
+        award: Any = None,
+        mail: Any = None,
+        orundum: Any = None,
+        mining: Any = None,
+        specialaccess: Any = None,
+        session_id: Any = None,
+        **_: Any,
+    ) -> Any:
+        expected_sid: int | None = None
+        if isinstance(session_id, int) and not isinstance(session_id, bool):
+            expected_sid = session_id
+        elif isinstance(session_id, str) and session_id.strip().isdigit():
+            expected_sid = int(session_id.strip())
+        raw_opts = {
+            k: v
+            for k, v in (
+                ("award", award),
+                ("mail", mail),
+                ("orundum", orundum),
+                ("mining", mining),
+                ("specialaccess", specialaccess),
+            )
+            if v is not None
+        }
+        args = {"options": raw_opts, "session_id": expected_sid}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_award_ui_submit", args=args)
+        outcome = await service.handle_award_submit(
+            options=raw_opts or None,
+            expected_session_id=expected_sid,
+        )
+        return self._trace_call("arknights_award_ui_submit", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 17：面板停止领奖（非 llm_tool，不受开关限制）
+    # ------------------------------------------------------------------
+    @ui.action(
+        id="arknights_award_ui_stop",
+        label="停止领奖",
+        tone="danger",
+        refresh_context=True,
+    )
+    @plugin_entry(
+        id="arknights_award_ui_stop",
+        timeout=TIMEOUT_AWARD_UI,
+        name="面板停止领奖",
+        description="（实验性）由 Hosted UI 面板停止当前领奖任务（不受领奖开关限制，不碰刷关队列）。"
+        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用。",
+    )
+    async def arknights_award_ui_stop(self, **_: Any) -> Any:
+        args: dict[str, Any] = {}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_award_ui_stop", args=args)
+        outcome = await service.handle_award_stop()
+        return self._trace_call("arknights_award_ui_stop", args, outcome)
+
+    # ------------------------------------------------------------------
     # Hosted UI 只读面板上下文（与 plugin.toml [[plugin.ui.panel]] context="dashboard" 对应）
     # ------------------------------------------------------------------
     @ui.context(id="dashboard", title="yui 陪玩")
@@ -935,10 +1125,14 @@ class ArknightsNekoCompanion(NekoPluginBase):
             "control": {
                 "control_enabled": False,
                 "fight_enabled": False,
+                "award_enabled": False,
                 "session_id": None,
                 "can_submit": False,
                 "block_reason": "control_disabled",
+                "award_can_submit": False,
+                "award_block_reason": "control_disabled",
                 "limits": {},
+                "award_limits": {},
             },
             "fight": {
                 "queue": {},
@@ -946,6 +1140,12 @@ class ArknightsNekoCompanion(NekoPluginBase):
                 "pending_intent": None,
                 "recent_intents": [],
                 "events": [],
+            },
+            "award": {
+                "job": None,
+                "recent": [],
+                "pending_intent": None,
+                "recent_intents": [],
             },
         }
 

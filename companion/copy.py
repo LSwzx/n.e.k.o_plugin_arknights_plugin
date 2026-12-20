@@ -620,15 +620,31 @@ def render_error(
         parts.append(_text("确认当前理智与药量状态后再决定是否继续；源石我一律不碰。"))
         return parts
 
+    if exc.code is ErrorCode.TASK_CONFIRM_PENDING and getattr(exc, "task_type", "") == "Award":
+        parts.append(_text(
+            "已经有一张领奖确认卡在等玩家点了喵（还剩 {expires_in_s} 秒）".format_map(fields)
+        ))
+        parts.append(_text("先让玩家确认或取消那一张；不要重复发起，也不要替玩家点确认。"))
+        return parts
+
     if exc.code is ErrorCode.TASK_CONFIRM_EXPIRED:
         expired_reason = str(getattr(exc, "reason", "") or "")
+        is_award = getattr(exc, "task_type", "") == "Award"
         if expired_reason == "panel_session_changed":
             parts.append(_text("设备会话已切换，本次面板提交被拦下了喵"))
-            parts.append(_text("请先刷新刷关面板确认当前设备，再重新提交。"))
+            panel_name = "领奖面板" if is_award else "刷关面板"
+            parts.append(_text(f"请先刷新{panel_name}确认当前设备，再重新提交。"))
             return parts
         if expired_reason == "session_changed":
-            parts.append(_text("设备会话已切换，这张刷关确认卡已经失效了喵"))
-            parts.append(_text("确认当前设备连接正常后，想刷的话请让我重新发起一张。"))
+            card_name = "领奖确认卡" if is_award else "刷关确认卡"
+            parts.append(_text(f"设备会话已切换，这张{card_name}已经失效了喵"))
+            parts.append(_text("确认当前设备连接正常后，想做的话请让我重新发起一张。"))
+            return parts
+        if is_award:
+            parts.append(_text("这张领奖确认卡已经失效了喵"))
+            parts.append(_text(
+                "确认卡只在 {ttl_s} 秒内有效、只能点一次；想领奖的话请让我重新发起一张。".format_map(fields)
+            ))
             return parts
 
     copy = _copy_for(exc)

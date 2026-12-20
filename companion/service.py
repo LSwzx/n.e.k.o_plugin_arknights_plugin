@@ -62,6 +62,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 
+from ..maa.award import (
+    AWARD_DEFAULT_OPTIONS,
+    AWARD_OPTION_ORDER,
+    AwardJob,
+    AwardJobState,
+    AwardRequest,
+    AwardTracker,
+)
 from ..maa.errors import (
     CaptureFormatUnexpected,
     EngineError,
@@ -90,7 +98,14 @@ from ..maa.win32 import (
     WIN32_SCREENCAP_METHODS,
     Win32ConnectParams,
 )
-from .cards import confirm_card_actions, render_confirm_card, render_resolved_card
+from .cards import (
+    award_card_actions,
+    confirm_card_actions,
+    render_award_confirm_card,
+    render_award_resolved_card,
+    render_confirm_card,
+    render_resolved_card,
+)
 from .copy import (
     _PROGRESS_PHASE_TEXT,
     DEFAULT_LOAD_TIMEOUT,
@@ -150,6 +165,7 @@ __all__ = [
     "CaptureOutcome",
     "StatusOutcome",
     "FightIntentOutcome",
+    "AwardIntentOutcome",
     "StageOutcome",
     "AdviceOutcome",
     "MemoryOutcome",
@@ -692,6 +708,32 @@ class FightIntentOutcome:
 
 
 @dataclass(frozen=True, slots=True)
+class AwardIntentOutcome:
+    """``arknights_request_award`` 返回体（只含闭集字段，绝不含 ``intent_id``）。"""
+
+    ok: bool
+    user_text: str
+    reason: str = ""
+    options: tuple[str, ...] = ()
+    expires_in_s: int = 0
+    card_shown: bool = False
+
+    def to_entry_dict(self) -> dict[str, Any]:
+        return {
+            "status": "awaiting_player_confirmation",
+            "options": list(self.options),
+            "expires_in_s": self.expires_in_s,
+            "card_shown": self.card_shown,
+            "instruction": (
+                "已向玩家发出领奖确认卡片。玩家点确认前不要说任务已开始；"
+                "不要重复调用本工具；开始和结果会由系统消息通知。"
+            ),
+            "source": "arknights_request_award",
+            "data_freshness": "live_snapshot_at_call",
+        }
+
+
+@dataclass(frozen=True, slots=True)
 class StageOutcome:
     """关卡分析结果。``ocr_ok=False`` 是**事实**，不是失败。"""
 
@@ -971,6 +1013,9 @@ class CompanionService:
         "_create_card",
         "_fight_intents",
         "_fight_events",
+        "_award_tracker",
+        "_award_task",
+        "_award_intents",
     )
 
     def __init__(
@@ -1038,6 +1083,12 @@ class CompanionService:
         self._create_card = create_card
         self._fight_intents = FightIntentStore()
         self._fight_events: deque[dict[str, Any]] = deque(maxlen=FIGHT_EVENTS_RING)
+        self._award_tracker = AwardTracker()
+        self._award_task: asyncio.Task[None] | None = None
+        self._award_intents = FightIntentStore(
+            task_type="Award",
+            describe=lambda req: req.to_dict(),
+        )
 
     # ------------------------------------------------------------------
     # 业务入口（7 个，与 __init__.py 的 entry 一一对应）
@@ -1586,8 +1637,33 @@ class CompanionService:
                 steps=tuple(steps),
             )
 
-        if self._fight_queue.running is not None or self._fight_queue.pending_count > 0:
-            exc = TaskBusy(task_type=task_name, reason="fight_queue_busy")
+        if task_name == "Award":
+            diagnostics["reason"] = "use_award_entry"
+            text = (
+                "领奖请走 arknights_request_award（对话发确认卡）、Hosted UI 领奖面板或 "
+                "arknights_award_ui_submit 入口喵（那里有选项白名单与确认保护）。"
+            )
+            parts = [_text(text)]
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=tuple(steps),
+            )
+
+        if (
+            self._fight_queue.running is not None
+            or self._fight_queue.pending_count > 0
+            or self._award_tracker.running is not None
+        ):
+            busy_reason = (
+                "award_running"
+                if self._award_tracker.running is not None
+                else "fight_queue_busy"
+            )
+            exc = TaskBusy(task_type=task_name, reason=busy_reason)
             parts = self._render_error(exc)
             visibility, ai_behavior, priority = push_meta(exc)
             pushed, reason = await self._push(
@@ -1599,7 +1675,7 @@ class CompanionService:
             )
             diagnostics.update({
                 "pushed": pushed,
-                "reason": "fight_queue_busy",
+                "reason": busy_reason,
                 "push_reason": reason,
                 "error_code": exc.code.value,
             })
@@ -1969,6 +2045,12 @@ class CompanionService:
         medicine: Any,
     ) -> tuple[FightRequest, int | None]:
         """``submit`` / ``request`` / ``confirm`` 共用的唯一预检点（不碰队列、不调 run_task）。"""
+        if self._award_tracker.running is not None:
+            raise TaskBusy(
+                task_type="Fight",
+                reason="award_running",
+                active_run_id=self._award_tracker.running.run_id or self._award_tracker.running.job_id,
+            )
         if resolve_connect_spec(self._config()).mode == "win32":
             raise TaskParamsInvalid(task_type="Fight", reason="mode_unsupported")
         cur_state = self._state_value()
@@ -2538,6 +2620,590 @@ class CompanionService:
             return await self.handle_fight(action="cancel", job_id=running.job_id)
         return await self.handle_fight(action="cancel", job_id="")
 
+    # ------------------------------------------------------------------
+    # 实验性领奖（Award）：单槽追踪、对话确认卡与面板入口（不复用 FightQueue）
+    # ------------------------------------------------------------------
+    def _award_gates_open(self) -> tuple[bool, str, str]:
+        config = self._config()
+        if not as_bool(config.get("control_enabled"), False):
+            return (
+                False,
+                "control_disabled",
+                "操控总开关默认关闭喵；请先在插件设置里打开 control_enabled，再打开 award_enabled。",
+            )
+        if not as_bool(config.get("award_enabled"), False):
+            return (
+                False,
+                "award_disabled",
+                "领奖功能默认关闭喵；如需启用，请在插件设置里把 award_enabled 打开（设为 true）。",
+            )
+        return True, "", ""
+
+    def _award_preflight(
+        self,
+        options: Mapping[str, Any] | None = None,
+    ) -> tuple[AwardRequest, int | None]:
+        """``request`` / ``confirm`` / ``submit`` 共用的唯一领奖预检点。"""
+        if resolve_connect_spec(self._config()).mode == "win32":
+            raise TaskParamsInvalid(task_type="Award", reason="mode_unsupported")
+        cur_state = self._state_value()
+        if cur_state != "ready":
+            raise EngineNotReady(state=cur_state, required=("ready",))
+        if bool(getattr(self._runtime, "_connect_inflight", False)):
+            raise TaskBusy(task_type="Award", reason="link_reconnecting", active_run_id="")
+        raw_sid = getattr(self._runtime, "session_id", None)
+        session_id = (
+            raw_sid if isinstance(raw_sid, int) and not isinstance(raw_sid, bool) else None
+        )
+        req = AwardRequest.parse(options, task_type="Award")
+        if self._fight_queue.running is not None or self._fight_queue.pending_count > 0:
+            raise TaskBusy(task_type="Award", reason="fight_queue_busy", active_run_id="")
+        if self._award_tracker.running is not None:
+            raise TaskBusy(
+                task_type="Award",
+                reason="award_running",
+                active_run_id=self._award_tracker.running.run_id or self._award_tracker.running.job_id,
+            )
+        return req, session_id
+
+    def _enqueue_award(
+        self,
+        req: AwardRequest,
+        session_id: int | None,
+        *,
+        origin: str,
+    ) -> AwardJob:
+        """所有领奖触发入口（panel / llm）入槽的唯一函数；start 与 create_task 间无 await。"""
+        job = AwardJob(
+            job_id="",
+            request=req,
+            session_id=session_id,
+            origin=origin,
+        )
+        self._award_tracker.start(job)
+        try:
+            loop = asyncio.get_running_loop()
+            self._award_task = loop.create_task(self._run_award_job(job), name=f"ak-award-{job.job_id}")
+        except RuntimeError:
+            self._award_tracker.finish(job, AwardJobState.FAILED, error_code="task.engine_error")
+            raise
+        return job
+
+    def _on_award_event(self, job: AwardJob, ev: TaskEvent) -> None:
+        if ev.run_id and not job.run_id:
+            job.run_id = ev.run_id
+        if ev.phase is TaskPhase.STARTED:
+            labels = "、".join(job.request.labels()) or "日常/周常任务奖励"
+            self._push_sync(
+                [_text(f"开始帮你领奖了喵（{labels}），稍等一下。")],
+                source="arknights_award",
+                visibility=("chat",),
+                ai_behavior="read",
+                priority=2,
+                dedupe_key=f"award:{job.job_id}:started",
+            )
+
+    async def _run_award_job(self, job: AwardJob) -> None:
+        try:
+            cur_sid = getattr(self._runtime, "session_id", None)
+            if job.session_id is not None and cur_sid != job.session_id:
+                self._award_tracker.finish(job, AwardJobState.CANCELLED, cancel_reason="session_changed")
+                return
+            if self._state_value() != "ready":
+                self._award_tracker.finish(job, AwardJobState.CANCELLED, cancel_reason="not_ready")
+                return
+            run_task = getattr(self._runtime, "run_task", None)
+            if not callable(run_task):
+                self._award_tracker.finish(job, AwardJobState.FAILED, error_code="task.not_supported")
+                return
+            try:
+                result = await run_task(
+                    "Award",
+                    client_type="Official",
+                    confirm=True,
+                    award=job.request,
+                    on_status=lambda ev: self._on_award_event(job, ev),
+                )
+            except asyncio.CancelledError:
+                self._award_tracker.finish(job, AwardJobState.FAILED, error_code="task.interrupted")
+                raise
+            except EngineError as exc:
+                code = exc.code.value if exc.code else "task.engine_error"
+                self._award_tracker.finish(job, AwardJobState.FAILED, error_code=code)
+                parts = self._render_error(exc)
+                visibility, ai_behavior, priority = push_meta(exc)
+                await self._push(
+                    parts,
+                    source="arknights_award",
+                    visibility=visibility,
+                    ai_behavior=ai_behavior,
+                    priority=priority,
+                    dedupe_key=f"award:{job.job_id}:failed",
+                )
+                return
+            except Exception:  # noqa: BLE001
+                logger.exception("award job raised unexpected exception")
+                self._award_tracker.finish(job, AwardJobState.FAILED, error_code="task.engine_error")
+                await self._push(
+                    [_text("领奖这一下出了点意外喵，我先记下来了；确认游戏画面后再试。")],
+                    source="arknights_award",
+                    visibility=("chat",),
+                    ai_behavior="respond",
+                    priority=4,
+                    dedupe_key=f"award:{job.job_id}:failed",
+                )
+                return
+
+            status_str = str(getattr(result, "status", "succeeded"))
+            elapsed_s = float(getattr(result, "elapsed_s", 0.0) or 0.0)
+            run_id = sanitize_maa_text(str(getattr(result, "run_id", "") or ""), limit=16)
+            if run_id:
+                job.run_id = run_id
+            if status_str == "stopped":
+                self._award_tracker.finish(job, AwardJobState.STOPPED)
+                text = f"领奖已主动停下了喵（用时 {elapsed_s:.1f} 秒；具体以游戏内为准）。"
+            else:
+                self._award_tracker.finish(job, AwardJobState.SUCCEEDED)
+                text = f"领奖流程走完了喵（用时 {elapsed_s:.1f} 秒；具体以游戏内为准）。"
+            await self._push(
+                [_text(text)],
+                source="arknights_award",
+                visibility=("chat",),
+                ai_behavior="respond",
+                priority=3,
+                dedupe_key=f"award:{job.job_id}:done",
+            )
+        finally:
+            if self._award_tracker.running is job:
+                self._award_tracker.finish(job, AwardJobState.FAILED, error_code="task.interrupted")
+            task = asyncio.current_task()
+            if self._award_task is task:
+                self._award_task = None
+
+    def cancel_award_nowait(self) -> None:
+        """关停清理：取消待确认领奖意图与在飞领奖后台任务。"""
+        self._award_intents.cancel_all("shutdown")
+        task = self._award_task
+        if task is not None and not task.done():
+            try:
+                task.cancel()
+            except RuntimeError:
+                pass
+
+    async def _update_award_intent_card(self, intent: FightIntent, headline: str) -> None:
+        card = intent.card
+        if card is None:
+            return
+        body_html, summary = render_award_resolved_card(intent, headline)
+        try:
+            await card.update(html=body_html, summary=summary, actions={})
+        except Exception:  # noqa: BLE001
+            logger.debug("award intent card update failed", exc_info=True)
+
+    async def _expire_due_award_intents(self) -> FightIntent | None:
+        expired = self._award_intents.expire_due()
+        if expired is not None:
+            await self._update_award_intent_card(expired, "已过期")
+        return expired
+
+    async def _present_award_intent_card(self, intent: FightIntent) -> bool:
+        """展示领奖确认卡片；不可用时降级为不含 ``intent_id`` 的文字提示。"""
+        create_card = self._create_card
+        if callable(create_card):
+            body_html, css, summary = render_award_confirm_card(intent, ttl_s=FIGHT_INTENT_TTL_S)
+            actions = award_card_actions(intent.intent_id)
+            try:
+                card = await create_card(
+                    html=body_html,
+                    css=css,
+                    summary=summary,
+                    actions=actions,
+                )
+            except asyncio.CancelledError:
+                self._award_intents.archive(intent, IntentState.CANCELLED, "cancelled")
+                raise
+            except Exception:  # noqa: BLE001
+                logger.debug("create_card failed for award; falling back to text push", exc_info=True)
+                card = None
+            if card is not None:
+                intent.card = card
+                return True
+
+        ttl_int = int(FIGHT_INTENT_TTL_S)
+        labels = "、".join(intent.request.labels()) or "日常/周常任务奖励"
+        intent_tag = hashlib.sha256(intent.intent_id.encode("utf-8")).hexdigest()[:8]
+        self._push_sync(
+            [_text(
+                f"我想帮你领奖（{labels}，不含免费单抽，仅 ADB），"
+                f"请到插件面板的「领奖」区点确认；{ttl_int} 秒内有效。"
+            )],
+            source="arknights_request_award",
+            visibility=("chat",),
+            ai_behavior="read",
+            priority=3,
+            dedupe_key=f"award:intent:{intent_tag}",
+        )
+        return False
+
+    async def handle_award_request(
+        self,
+        *,
+        options: Mapping[str, Any] | None = None,
+    ) -> AwardIntentOutcome:
+        """``llm_tool`` 路径：只发领奖确认卡，不执行任何任务。"""
+        gates_ok, gate_reason, gate_text = self._award_gates_open()
+        if not gates_ok:
+            return AwardIntentOutcome(ok=False, user_text=gate_text, reason=gate_reason)
+
+        if not callable(getattr(self._runtime, "run_task", None)):
+            return AwardIntentOutcome(
+                ok=False,
+                user_text="当前引擎运行时还不支持领奖任务下发喵。",
+                reason="task_not_supported",
+            )
+
+        await self._expire_due_award_intents()
+        try:
+            req, session_id = self._award_preflight(options)
+            intent = self._award_intents.create(req, session_id=session_id)
+        except EngineError as exc:
+            code = exc.code.value if exc.code else "task.engine_error"
+            return AwardIntentOutcome(
+                ok=False,
+                user_text=self._join_text(self._render_error(exc)),
+                reason=code,
+            )
+
+        card_shown = await self._present_award_intent_card(intent)
+        ttl_int = int(FIGHT_INTENT_TTL_S)
+        labels = "、".join(req.labels()) or "日常/周常任务奖励"
+        return AwardIntentOutcome(
+            ok=True,
+            user_text=(
+                f"已向玩家发出领奖确认卡片（{labels}，不含免费单抽），"
+                f"等待玩家点击确认（{ttl_int} 秒内有效）。"
+            ),
+            options=req.options,
+            expires_in_s=ttl_int,
+            card_shown=card_shown,
+        )
+
+    async def handle_award_confirm(
+        self,
+        *,
+        intent_id: str = "",
+        decision: str = "",
+    ) -> StatusOutcome:
+        """领奖卡片按钮与面板按钮共用的确认处理。approve 原子段无 ``await``。"""
+        dec = str(decision or "").strip().lower()
+        diagnostics: dict[str, Any] = {"decision": dec}
+        if dec not in ("approve", "reject"):
+            exc = TaskParamsInvalid(task_type="Award", reason="decision_invalid")
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_award_confirm",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({"pushed": pushed, "reason": reason, "error_code": exc.code.value})
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        await self._expire_due_award_intents()
+        try:
+            intent = self._award_intents.take(str(intent_id or ""))
+        except TaskConfirmExpired as exc:
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_award_confirm",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": reason,
+                "error_code": exc.code.value,
+                "expired_reason": exc.reason,
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("expired",),
+            )
+
+        if dec == "reject":
+            self._award_intents.archive(intent, IntentState.REJECTED, "user")
+            await self._update_award_intent_card(intent, "已取消")
+            text = "好的喵，已经取消了这次领奖申请。"
+            parts = [_text(text)]
+            intent_tag = hashlib.sha256(intent.intent_id.encode("utf-8")).hexdigest()[:8]
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_award_confirm",
+                visibility=("chat",),
+                ai_behavior="read",
+                priority=2,
+                dedupe_key=f"award:intent:{intent_tag}:rejected",
+            )
+            diagnostics.update({"pushed": pushed, "reason": reason})
+            return StatusOutcome(
+                ok=True,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=("rejected_by_user",),
+            )
+
+        # --- approve 原子段（take / 复查 / 入槽 / archive 之间无 await） ---
+        fail_exc: EngineError | None = None
+        fail_reason = ""
+        fail_text = ""
+        job: AwardJob | None = None
+        try:
+            gates_ok, gate_reason, gate_text = self._award_gates_open()
+            if not gates_ok:
+                fail_reason = gate_reason
+                fail_text = gate_text
+                self._award_intents.archive(intent, IntentState.FAILED, gate_reason)
+            elif not callable(getattr(self._runtime, "run_task", None)):
+                fail_reason = "task_not_supported"
+                fail_text = "当前引擎运行时还不支持领奖任务下发喵。"
+                self._award_intents.archive(intent, IntentState.FAILED, fail_reason)
+            else:
+                cur_sid = getattr(self._runtime, "session_id", None)
+                if cur_sid != intent.session_id:
+                    raise TaskConfirmExpired(
+                        task_type="Award",
+                        reason="session_changed",
+                        ttl_s=int(FIGHT_INTENT_TTL_S),
+                    )
+                req, sid = self._award_preflight({k: True for k in intent.request.options})
+                job = self._enqueue_award(req, sid, origin="llm")
+                intent.job_id = job.job_id
+                self._award_intents.archive(intent, IntentState.APPROVED)
+        except EngineError as exc:
+            code = exc.code.value if exc.code else "task.engine_error"
+            self._award_intents.archive(intent, IntentState.FAILED, code)
+            fail_exc = exc
+            fail_reason = code
+
+        if fail_exc is not None:
+            parts = self._render_error(fail_exc)
+            user_text = self._join_text(parts)
+            short_reason = self._join_text(parts[:1]) or "请稍后重试"
+            await self._update_award_intent_card(intent, f"没能开始：{short_reason}")
+            visibility, ai_behavior, priority = push_meta(fail_exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_award_confirm",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": reason,
+                "error_code": fail_reason,
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=user_text,
+                diagnostics=diagnostics,
+                steps=("failed",),
+            )
+
+        if fail_reason:
+            await self._update_award_intent_card(intent, f"没能开始：{fail_text}")
+            diagnostics["reason"] = fail_reason
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=(_text(fail_text),),
+                user_text=fail_text,
+                diagnostics=diagnostics,
+                steps=("failed",),
+            )
+
+        assert job is not None
+        await self._update_award_intent_card(intent, "已确认，开始领奖")
+        labels = "、".join(job.request.labels()) or "日常/周常任务奖励"
+        text = f"收到确认，已经开始帮你领奖了喵（{labels}）。"
+        parts = [_text(text)]
+        pushed, reason = await self._push(
+            parts,
+            source="arknights_award_confirm",
+            visibility=("chat",),
+            ai_behavior="read",
+            priority=2,
+            dedupe_key=f"award:{job.job_id}:approved",
+        )
+        diagnostics.update({
+            "pushed": pushed,
+            "reason": reason,
+            "job_id": job.job_id,
+            "options": list(job.request.options),
+            "origin": "llm",
+        })
+        return StatusOutcome(
+            ok=True,
+            snapshot=self._snapshot(),
+            parts=tuple(parts),
+            user_text=text,
+            diagnostics=diagnostics,
+            steps=("approved", "enqueued"),
+        )
+
+    async def handle_award_submit(
+        self,
+        *,
+        options: Mapping[str, Any] | None = None,
+        expected_session_id: int | None = None,
+    ) -> StatusOutcome:
+        """Hosted UI 面板表单提交领奖（origin='panel'，必须绑定当前 session_id）。"""
+        diagnostics: dict[str, Any] = {"origin": "panel"}
+        gates_ok, gate_reason, gate_text = self._award_gates_open()
+        if not gates_ok:
+            diagnostics["reason"] = gate_reason
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=(_text(gate_text),),
+                user_text=gate_text,
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        if not callable(getattr(self._runtime, "run_task", None)):
+            diagnostics["reason"] = "task_not_supported"
+            text = "当前引擎运行时还不支持领奖任务下发喵。"
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=(_text(text),),
+                user_text=text,
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        try:
+            req, session_id = self._award_preflight(options)
+            if session_id is not None and (
+                expected_session_id is None or expected_session_id != session_id
+            ):
+                raise TaskConfirmExpired(
+                    task_type="Award",
+                    reason="panel_session_changed",
+                    ttl_s=int(FIGHT_INTENT_TTL_S),
+                )
+            job = self._enqueue_award(req, session_id, origin="panel")
+        except EngineError as exc:
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_award_ui_submit",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": reason,
+                "error_code": exc.code.value if exc.code else None,
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("rejected",),
+            )
+
+        labels = "、".join(req.labels()) or "日常/周常任务奖励"
+        text = f"已提交领奖任务喵（{labels}），开始执行后会推送结果。"
+        parts = [_text(text)]
+        pushed, reason = await self._push(
+            parts,
+            source="arknights_award_ui_submit",
+            visibility=("chat",),
+            ai_behavior="read",
+            priority=2,
+            dedupe_key=f"award:{job.job_id}:submitted",
+        )
+        diagnostics.update({
+            "pushed": pushed,
+            "reason": reason,
+            "job_id": job.job_id,
+            "options": list(req.options),
+        })
+        return StatusOutcome(
+            ok=True,
+            snapshot=self._snapshot(),
+            parts=tuple(parts),
+            user_text=text,
+            diagnostics=diagnostics,
+            steps=("enqueued",),
+        )
+
+    async def handle_award_stop(self) -> StatusOutcome:
+        """面板停止领奖按钮：只看 Award 自己的 tracker，不碰 Fight 队列；不受开关限制。"""
+        running = self._award_tracker.running
+        if running is None:
+            text = "当前没有正在运行的领奖任务喵。"
+            return StatusOutcome(
+                ok=True,
+                snapshot=self._snapshot(),
+                parts=(_text(text),),
+                user_text=text,
+                diagnostics={"stop_sent": False, "running_job_id": ""},
+                steps=("cancel",),
+            )
+        stop_sent = False
+        stop_task = getattr(self._runtime, "stop_task", None)
+        if callable(stop_task):
+            try:
+                stop_sent = bool(await stop_task("user"))
+            except Exception:  # noqa: BLE001
+                logger.debug("stop_task failed during award stop", exc_info=True)
+        if stop_sent:
+            text = "已叫停正在进行的领奖任务喵，等引擎收尾。"
+            await self._push(
+                [_text(text)],
+                source="arknights_award_ui_stop",
+                visibility=("chat",),
+                ai_behavior="read",
+                priority=3,
+            )
+        else:
+            text = "领奖任务正在启动或停止未确认，请稍后再点喵。"
+        return StatusOutcome(
+            ok=True,
+            snapshot=self._snapshot(),
+            parts=(_text(text),),
+            user_text=text,
+            diagnostics={"stop_sent": stop_sent, "running_job_id": running.job_id},
+            steps=("cancel",),
+        )
+
     async def handle_engine_repair(self, *, clean: bool = False) -> StatusOutcome:
         """修复/重下引擎。**不接受 URL、不接受路径**（接口级安全约束，见 C8）。
 
@@ -2759,10 +3425,13 @@ class CompanionService:
         )
 
         await self._expire_due_intents()
+        await self._expire_due_award_intents()
         cfg = self._config()
         ctl_on = as_bool(cfg.get("control_enabled"), False)
         fight_on = as_bool(cfg.get("fight_enabled"), False)
+        award_on = as_bool(cfg.get("award_enabled"), False)
         mode = resolve_connect_spec(cfg).mode
+        connect_inflight = bool(getattr(self._runtime, "_connect_inflight", False))
         block = ""
         if not ctl_on:
             block = "control_disabled"
@@ -2772,9 +3441,26 @@ class CompanionService:
             block = "win32_unsupported"
         elif state != "ready":
             block = "not_ready"
-        elif bool(getattr(self._runtime, "_connect_inflight", False)):
+        elif connect_inflight:
             block = "link_reconnecting"
 
+        award_block = ""
+        if not ctl_on:
+            award_block = "control_disabled"
+        elif not award_on:
+            award_block = "award_disabled"
+        elif mode == "win32":
+            award_block = "win32_unsupported"
+        elif state != "ready":
+            award_block = "not_ready"
+        elif connect_inflight:
+            award_block = "link_reconnecting"
+        elif self._fight_queue.running is not None or self._fight_queue.pending_count > 0:
+            award_block = "fight_busy"
+        elif self._award_tracker.running is not None:
+            award_block = "award_busy"
+
+        award_snap = snapshot.get("award") if isinstance(snapshot.get("award"), Mapping) else {}
         memory = await self.handle_memory()
         return {
             "service_ready": True,
@@ -2801,6 +3487,7 @@ class CompanionService:
             "control": {
                 "control_enabled": ctl_on,
                 "fight_enabled": fight_on,
+                "award_enabled": award_on,
                 "mode": mode,
                 "runtime_ready": state == "ready",
                 "session_id": (
@@ -2811,11 +3498,18 @@ class CompanionService:
                 ),
                 "can_submit": block == "",
                 "block_reason": block,
+                "award_can_submit": award_block == "",
+                "award_block_reason": award_block,
                 "limits": {
                     "stages": sorted(FIGHT_STAGE_ALLOWLIST),
                     "times_max": FIGHT_TIMES_MAX,
                     "medicine_cap": FIGHT_MEDICINE_CAP,
                     "queue_max_pending": self._fight_queue.max_pending,
+                    "intent_ttl_s": int(FIGHT_INTENT_TTL_S),
+                },
+                "award_limits": {
+                    "options": list(AWARD_OPTION_ORDER),
+                    "default_options": list(AWARD_DEFAULT_OPTIONS),
                     "intent_ttl_s": int(FIGHT_INTENT_TTL_S),
                 },
             },
@@ -2825,6 +3519,12 @@ class CompanionService:
                 "pending_intent": self._fight_intents.pending_view() if (ctl_on and fight_on) else None,
                 "recent_intents": self._fight_intents.recent_view(),
                 "events": list(self._fight_events),
+            },
+            "award": {
+                "job": award_snap.get("running"),
+                "recent": award_snap.get("recent") or [],
+                "pending_intent": self._award_intents.pending_view() if (ctl_on and award_on) else None,
+                "recent_intents": self._award_intents.recent_view(),
             },
         }
 
@@ -3688,6 +4388,7 @@ class CompanionService:
                 safe["task"] = safe_task
 
         safe["fight_queue"] = self._fight_queue.snapshot()
+        safe["award"] = self._award_tracker.snapshot()
 
         # extras 下发结果：None（这次连接没配）/ {"keys", "dispatched", "error"}。
         # 这是"配了 MuMu12 却没生效"在用户侧的**唯一可见证据**（C 侧 void + 静默 return，

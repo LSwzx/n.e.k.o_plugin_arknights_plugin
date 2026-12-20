@@ -56,16 +56,24 @@
   "control": {
     "control_enabled": true,
     "fight_enabled": true,
+    "award_enabled": true,
     "mode": "adb",
     "runtime_ready": true,
     "session_id": 1,
     "can_submit": true,
     "block_reason": "",
+    "award_can_submit": false,
+    "award_block_reason": "fight_busy",
     "limits": {
       "stages": ["1-7", "AP-5", "CA-5", "CE-5", "LS-5", "SK-5"],
       "times_max": 10,
       "medicine_cap": 3,
       "queue_max_pending": 3,
+      "intent_ttl_s": 120
+    },
+    "award_limits": {
+      "options": ["award", "mail", "orundum", "mining", "specialaccess"],
+      "default_options": ["award"],
       "intent_ttl_s": 120
     }
   },
@@ -203,5 +211,22 @@
       {"at": 1797676160, "job_id": "demo0001", "phase": "progress", "what": "StageDrops", "stage": "1-7", "battles_done": 1},
       {"at": 1797676165, "job_id": "demo0001", "phase": "progress", "what": "FightTimes", "stage": "1-7"}
     ]
+  },
+  "award": {
+    "job": null,
+    "recent": [
+      {
+        "job_id": "awd00001",
+        "options": ["award", "mail"],
+        "state": "succeeded",
+        "origin": "panel",
+        "run_id": "runawd01",
+        "error_code": "",
+        "cancel_reason": "",
+        "started_at": 1797675500,
+        "finished_at": 1797675542
+      }
+    ],
+    "recent_intents": []
   }
 }
