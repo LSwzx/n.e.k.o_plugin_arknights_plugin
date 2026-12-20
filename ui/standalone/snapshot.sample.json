@@ -1,0 +1,192 @@
+{
+  "service_ready": true,
+  "engine": {
+    "state": "ready",
+    "state_label": "就绪",
+    "state_text": "一切就绪（示例快照，非实时连接状态）",
+    "download_progress": null,
+    "progress_phase": null,
+    "device_connected": true,
+    "device_resolution": "1280×720",
+    "error_code": null,
+    "boot_error": null
+  },
+  "last_screenshot": {
+    "captured_at": "2026-12-19 18:30:00",
+    "width": 1280,
+    "height": 720,
+    "format": "PNG",
+    "bytes": 245760,
+    "delivery": "upload",
+    "url": null,
+    "mime": "image/jpeg",
+    "pushed": true,
+    "summary": "示例截图元数据：主界面 / 作战准备画面（静态页不渲染外部图片 URL）"
+  },
+  "stage_analysis": {
+    "updated_at": "2026-12-19 18:28:10",
+    "stage": "1-7",
+    "summary": "1-7 是经典固源岩高频低耗刷图点，单次理智消耗低，适合常规代理指挥。",
+    "tips": [
+      "优先保证代理指挥稳定不漏怪，避免单核干员技力轴漂移。",
+      "批量刷取时注意理智药上限与源石保护（本插件固定源石 = 0）。"
+    ],
+    "suggested_entry": "arknights_fight_probe",
+    "ocr_ok": false,
+    "ocr_error_code": null
+  },
+  "roguelike_advice": {
+    "updated_at": "2026-12-19 18:20:00",
+    "theme": "水月与深蓝之树",
+    "operators_count": 4,
+    "hope": 6,
+    "layer": 3,
+    "advice": [
+      "3 层优先补足对空与元素损伤恢复位，避免被海嗣高台压力打穿。",
+      "当前希望 6 点，建议保留 2–3 点应对紧急作战前临时招募。"
+    ],
+    "summary": "水月与深蓝之树第 3 层启发式配队建议（示例快照）。"
+  },
+  "memory": {
+    "last_stage": "1-7",
+    "operators_ready": false,
+    "depot_ready": false,
+    "state": "ready"
+  },
+  "control": {
+    "control_enabled": false,
+    "fight_enabled": false,
+    "mode": "adb",
+    "runtime_ready": true,
+    "session_id": 1,
+    "can_submit": false,
+    "block_reason": "control_disabled",
+    "limits": {
+      "stages": ["1-7", "AP-5", "CA-5", "CE-5", "LS-5", "SK-5"],
+      "times_max": 10,
+      "medicine_cap": 3,
+      "queue_max_pending": 3,
+      "intent_ttl_s": 120
+    }
+  },
+  "fight": {
+    "queue": {
+      "running": {
+        "job_id": "demo0001",
+        "stage": "1-7",
+        "times": 3,
+        "medicine": 1,
+        "state": "running",
+        "origin": "panel",
+        "run_id": "run00001",
+        "error_code": "",
+        "cancel_reason": "",
+        "battles_done": 1,
+        "medicine_used": 0,
+        "stop_reason": ""
+      },
+      "pending": [
+        {
+          "job_id": "demo0002",
+          "stage": "CE-5",
+          "times": 2,
+          "medicine": 0,
+          "state": "queued",
+          "origin": "llm",
+          "run_id": "",
+          "error_code": "",
+          "cancel_reason": ""
+        },
+        {
+          "job_id": "demo0003",
+          "stage": "LS-5",
+          "times": 2,
+          "medicine": 1,
+          "state": "queued",
+          "origin": "manual",
+          "run_id": "",
+          "error_code": "",
+          "cancel_reason": ""
+        }
+      ],
+      "recent": [
+        {
+          "job_id": "demo0000",
+          "stage": "1-7",
+          "times": 2,
+          "medicine": 0,
+          "state": "succeeded",
+          "origin": "panel",
+          "run_id": "run00000",
+          "error_code": "",
+          "cancel_reason": "",
+          "battles_done": 2,
+          "medicine_used": 0,
+          "stop_reason": "times_reached"
+        },
+        {
+          "job_id": "demo9999",
+          "stage": "CA-5",
+          "times": 2,
+          "medicine": 0,
+          "state": "stopped",
+          "origin": "manual",
+          "run_id": "run99999",
+          "error_code": "",
+          "cancel_reason": "",
+          "battles_done": 1,
+          "medicine_used": 0,
+          "stop_reason": "stopped"
+        },
+        {
+          "job_id": "demo9998",
+          "stage": "SK-5",
+          "times": 1,
+          "medicine": 0,
+          "state": "cancelled",
+          "origin": "llm",
+          "run_id": "",
+          "error_code": "",
+          "cancel_reason": "user"
+        }
+      ],
+      "max_pending": 3
+    },
+    "task": {
+      "active": true,
+      "run_id": "run00001",
+      "task_type": "Fight",
+      "stage": "1-7",
+      "elapsed_s": 74.5,
+      "events": 6,
+      "stop_pending": false,
+      "fight": {
+        "stage": "1-7",
+        "times_requested": 3,
+        "battles_done": 1,
+        "medicine_used": 0,
+        "expiring_used": 0,
+        "sanity_before": 124,
+        "drop_errors": 0,
+        "observed_stage": ""
+      }
+    },
+    "recent_intents": [
+      {
+        "stage": "CE-5",
+        "times": 2,
+        "medicine": 0,
+        "state": "approved",
+        "resolved_reason": "",
+        "job_id": "demo0002"
+      }
+    ],
+    "events": [
+      {"at": 1766139900, "job_id": "demo0001", "phase": "started", "what": "", "stage": "1-7"},
+      {"at": 1766139912, "job_id": "demo0001", "phase": "progress", "what": "SanityBeforeStage", "stage": "1-7", "current_sanity": 124},
+      {"at": 1766139960, "job_id": "demo0001", "phase": "progress", "what": "StageDrops", "stage": "1-7", "battles_done": 1},
+      {"at": 1766139965, "job_id": "demo0001", "phase": "progress", "what": "FightTimes", "stage": "1-7", "battles_done": 1},
+      {"at": 1766139970, "job_id": "demo0000", "phase": "completed", "what": "", "stage": "1-7", "battles_done": 2, "medicine_used": 0}
+    ]
+  }
+}

@@ -1,6 +1,6 @@
 # 明日方舟陪玩插件（内置 MAA 引擎 · 不代打）
 
-为 [N.E.K.O](https://project-neko.online)（猫娘计划）开发的**只读**明日方舟陪玩插件。
+为 [N.E.K.O](https://project-neko.cn/)（猫娘计划）开发的**只读**明日方舟陪玩插件。
 插件进程内通过 `ctypes` 加载 [MaaAssistantArknights (MAA)](https://github.com/MaaAssistantArknights/MaaAssistantArknights)
 的 `MaaCore` 动态库，提供当前画面截图、引擎状态、关卡分析、肉鸽建议与陪玩记忆。
 

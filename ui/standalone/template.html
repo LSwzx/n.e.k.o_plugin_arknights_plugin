@@ -1,0 +1,797 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
+  <title>yui 明日方舟陪玩 — 独立静态预览页</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #f6f8fa;
+      --surface: #ffffff;
+      --surface-alt: #f0f3f6;
+      --border: #d0d7de;
+      --text: #1f2328;
+      --muted: #59636e;
+      --accent: #0969da;
+      --success-bg: #dafbe1;
+      --success-fg: #116329;
+      --info-bg: #ddf4ff;
+      --info-fg: #0969da;
+      --warn-bg: #fff8c5;
+      --warn-fg: #9a6700;
+      --danger-bg: #ffebe9;
+      --danger-fg: #cf222e;
+      --default-bg: #eaeef2;
+      --default-fg: #424a53;
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #0d1117;
+        --surface: #161b22;
+        --surface-alt: #1c2128;
+        --border: #30363d;
+        --text: #e6edf3;
+        --muted: #8b949e;
+        --accent: #58a6ff;
+        --success-bg: #12261e;
+        --success-fg: #56d364;
+        --info-bg: #122136;
+        --info-fg: #58a6ff;
+        --warn-bg: #2b2111;
+        --warn-fg: #e3b341;
+        --danger-bg: #321618;
+        --danger-fg: #f85149;
+        --default-bg: #21262d;
+        --default-fg: #c9d1d9;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 20px;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      font-size: 14px;
+      line-height: 1.55;
+    }
+    .container { max-width: 1080px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    .banner {
+      padding: 10px 14px;
+      border-radius: 8px;
+      background: var(--info-bg);
+      color: var(--info-fg);
+      border: 1px solid var(--border);
+      font-size: 13px;
+    }
+    .header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+    }
+    .header h1 { margin: 0; font-size: 20px; }
+    .header p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+    .toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      padding: 3px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .badge-success { background: var(--success-bg); color: var(--success-fg); }
+    .badge-info { background: var(--info-bg); color: var(--info-fg); }
+    .badge-warning { background: var(--warn-bg); color: var(--warn-fg); }
+    .badge-danger { background: var(--danger-bg); color: var(--danger-fg); }
+    .badge-default { background: var(--default-bg); color: var(--default-fg); }
+    .btn {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      color: var(--text);
+      padding: 6px 12px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .btn:hover { border-color: var(--accent); color: var(--accent); }
+    .tabs {
+      display: flex;
+      gap: 8px;
+      border-bottom: 1px solid var(--border);
+      padding-bottom: 8px;
+      flex-wrap: wrap;
+    }
+    .tab-btn {
+      border: 1px solid transparent;
+      background: transparent;
+      color: var(--muted);
+      padding: 7px 14px;
+      border-radius: 6px;
+      cursor: pointer;
+      font-weight: 600;
+      font-size: 13px;
+    }
+    .tab-btn.active {
+      background: var(--surface);
+      color: var(--accent);
+      border-color: var(--border);
+    }
+    .tab-panel { display: none; flex-direction: column; gap: 16px; }
+    .tab-panel.active { display: flex; }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .card h2 { margin: 0; font-size: 16px; }
+    .card h3 { margin: 6px 0 0; font-size: 14px; color: var(--muted); }
+    .grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+      gap: 12px;
+    }
+    .stat {
+      background: var(--surface-alt);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+    }
+    .stat-label { font-size: 12px; color: var(--muted); }
+    .stat-value { font-size: 16px; font-weight: 600; margin-top: 2px; word-break: break-word; }
+    .kv {
+      display: grid;
+      grid-template-columns: minmax(150px, 220px) 1fr;
+      gap: 6px 12px;
+      font-size: 13px;
+    }
+    .kv-k { color: var(--muted); }
+    .kv-v { word-break: break-word; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td {
+      text-align: left;
+      padding: 8px 10px;
+      border-bottom: 1px solid var(--border);
+      vertical-align: top;
+    }
+    th { color: var(--muted); font-weight: 600; background: var(--surface-alt); }
+    .table-wrap { overflow-x: auto; }
+    .security-row { background: var(--warn-bg); }
+    .code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 12px;
+      background: var(--surface-alt);
+      padding: 1px 5px;
+      border-radius: 4px;
+    }
+    .progress-bar {
+      width: 100%;
+      height: 10px;
+      background: var(--surface-alt);
+      border-radius: 999px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .progress-fill { height: 100%; background: var(--accent); }
+    ul { margin: 0; padding-left: 18px; }
+    li { margin: 4px 0; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .alert-warn {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--warn-bg);
+      color: var(--warn-fg);
+      font-size: 13px;
+    }
+    .alert-danger {
+      padding: 10px 12px;
+      border-radius: 8px;
+      background: var(--danger-bg);
+      color: var(--danger-fg);
+      font-size: 13px;
+    }
+    .footer-tip { color: var(--muted); font-size: 12px; padding-top: 4px; }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <div class="banner" id="static-banner"></div>
+    <div class="alert-danger" id="parse-error-banner" style="display:none"></div>
+    <div class="header">
+      <div>
+        <h1 id="page-title"></h1>
+        <p id="page-subtitle"></p>
+      </div>
+      <div class="toolbar">
+        <span class="badge" id="badge-engine"></span>
+        <span class="badge" id="badge-device"></span>
+        <button class="btn" type="button" id="lang-toggle">EN / 中文</button>
+      </div>
+    </div>
+
+    <div class="tabs" role="tablist">
+      <button class="tab-btn active" type="button" role="tab" aria-selected="true" aria-controls="panel-help" data-tab="help" id="tab-btn-help"></button>
+      <button class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-config" data-tab="config" id="tab-btn-config"></button>
+      <button class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-snapshot" data-tab="snapshot" id="tab-btn-snapshot"></button>
+    </div>
+
+    <section class="tab-panel active" role="tabpanel" aria-labelledby="tab-btn-help" id="panel-help"></section>
+    <section class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-config" id="panel-config"></section>
+    <section class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-snapshot" id="panel-snapshot"></section>
+
+    <div class="footer-tip" id="footer-tip"></div>
+  </div>
+
+  <script type="application/json" id="inline-schema">/*__INLINE:SCHEMA__*/</script>
+  <script type="application/json" id="inline-dict">/*__INLINE:DICT__*/</script>
+  <script type="application/json" id="inline-snapshot">/*__INLINE:SNAPSHOT__*/</script>
+
+  <script>
+  (function () {
+    "use strict";
+
+    var STANDALONE_DICT = {
+      "zh-CN": {
+        "standalone.banner": "这是脱离宿主的静态预览页，不是插件界面；不会实时刷新，不能操控。",
+        "standalone.tab.help": "说明 / 帮助",
+        "standalone.tab.config": "配置预览",
+        "standalone.tab.snapshot": "静态状态快照（非实时）",
+        "standalone.help.whatTitle": "插件简介与安全边界",
+        "standalone.help.whatBody": "内置 MAA (MaaAssistantArknights) 引擎的 N.E.K.O 明日方舟陪玩插件，提供画面截图、引擎状态、关卡分析、肉鸽建议与国服知识库。默认只读；实验性白名单刷关受 control_enabled 与 fight_enabled 双开关及硬护栏保护，源石永不使用。",
+        "standalone.help.bootTitle": "首次安装与启动说明",
+        "standalone.help.bootItems": [
+          "首次启动会从 MAA 官方 Release 下载引擎（约 295 MB），下载在后台进行，不阻塞宿主启动。",
+          "首次安装请在 N.E.K.O 插件管理页手动确认开启「自动启动（auto_start）」，否则服务层未初始化。",
+          "ADB 地址留空时不自动连接，绝不默认回落 5555；切换 adb / win32 模式后需重载插件。"
+        ],
+        "standalone.help.limitsTitle": "已知限制",
+        "standalone.help.limitsItems": [
+          "仅支持国服官服（中国大陆区服）；外服与渠道服资源不兼容。",
+          "干员库（OperBox）与仓库（Depot）OCR 识别暂未接线，记忆页仅记录最近分析过的关卡。",
+          "本静态页为离线只读预览，不连接宿主也不包含提交/确认/停止交互按钮。"
+        ],
+        "standalone.config.schemaTitle": "插件配置项（来自 config.schema.json）",
+        "standalone.config.editHint": "本页仅作配置说明与默认值预览，不支持编辑保存；如需修改配置请前往 N.E.K.O 宿主「插件设置页」。",
+        "standalone.config.colKey": "键名",
+        "standalone.config.colTitle": "标题",
+        "standalone.config.colDesc": "说明",
+        "standalone.config.colType": "类型与约束",
+        "standalone.config.colDefault": "Schema 默认值",
+        "standalone.config.colTomlDefault": "plugin.toml 默认值",
+        "standalone.config.securityTag": "安全开关",
+        "standalone.snapshot.metaPrefix": "非实时快照",
+        "standalone.snapshot.sourceSample": "示例数据",
+        "standalone.snapshot.sourceExport": "导出快照",
+        "standalone.snapshot.exportedAt": "快照时间",
+        "standalone.snapshot.fightReadonlyTitle": "白名单刷关只读视图（无操控按钮）",
+        "standalone.snapshot.fightLimitsTitle": "护栏上限",
+        "standalone.snapshot.stages": "白名单关卡",
+        "standalone.snapshot.timesMax": "单次最多次数",
+        "standalone.snapshot.medCap": "理智药上限",
+        "standalone.snapshot.stone": "源石",
+        "standalone.snapshot.queueCap": "最大排队数",
+        "standalone.snapshot.intentTtl": "确认卡有效期",
+        "standalone.snapshot.noImgNote": "为避免离线裂图与外链请求，静态预览页不渲染截图 URL，仅展示元数据。",
+        "standalone.snapshot.empty": "暂无数据",
+        "standalone.parseError": "内联数据解析失败：{ids}（页面显示可能不完整，请重新运行 build_standalone.py）",
+        // 以下键是 PR #4 合并前的临时兜底；PR #4 合并后 INLINED_DICT（来自 i18n/*.json）会自动覆盖它们。
+        "overview.modeControl": "陪玩 + 实验性操控",
+        "fight.form.stoneNever": "永不使用（固定 0）",
+        "fight.blocked.control": "操控总开关未打开（control_enabled=false）",
+        "fight.blocked.fight": "刷关开关未打开（fight_enabled=false）",
+        "fight.blocked.win32": "当前为 Win32 模式，Fight 仅支持 ADB 模式",
+        "fight.blocked.notReady": "引擎尚未连接就绪",
+        "fight.blocked.reconnecting": "设备正在重连中",
+        "fight.progress.title": "当前进度",
+        "fight.progress.idle": "当前没有运行中的刷关任务",
+        "fight.progress.battles": "已完成 / 目标",
+        "fight.progress.medicine": "理智药已用 / 上限",
+        "fight.progress.sanity": "开打前理智",
+        "fight.progress.elapsed": "已用时间",
+        "fight.progress.stopping": "停止确认中",
+        "fight.queue.title": "刷关队列与最近记录",
+        "fight.queue.colStage": "关卡",
+        "fight.queue.colTimes": "次数",
+        "fight.queue.colMedicine": "理智药",
+        "fight.queue.colState": "状态",
+        "fight.queue.colOrigin": "来源",
+        "fight.state.queued": "排队中",
+        "fight.state.running": "运行中",
+        "fight.state.succeeded": "已完成",
+        "fight.state.stopped": "已停止",
+        "fight.state.failed": "失败",
+        "fight.state.cancelled": "已取消",
+        "fight.events.title": "最近刷关事件",
+        "fight.events.empty": "暂无刷关事件"
+      },
+      "en": {
+        "standalone.banner": "This is a standalone static preview page detached from the host; it does not auto-refresh and cannot execute control actions.",
+        "standalone.tab.help": "Help / Overview",
+        "standalone.tab.config": "Config Preview",
+        "standalone.tab.snapshot": "Static Snapshot (Non-realtime)",
+        "standalone.help.whatTitle": "About & Safety Boundaries",
+        "standalone.help.whatBody": "An Arknights companion plugin for N.E.K.O powered by MaaCore, offering screen capture, engine health, stage analysis, roguelike heuristics, and CN GameData KB. Read-only by default; experimental allowlisted Fight requires both control_enabled and fight_enabled gates, with Originite Prime locked to 0.",
+        "standalone.help.bootTitle": "First Install & Startup",
+        "standalone.help.bootItems": [
+          "On first start, the plugin downloads the official MAA Release (~295 MB) in the background without blocking startup.",
+          "Enable auto_start manually in the N.E.K.O Plugin Manager after first install so the service initializes.",
+          "An empty ADB address skips auto-connect (never falls back to 5555); reload the plugin after switching adb / win32."
+        ],
+        "standalone.help.limitsTitle": "Known Limitations",
+        "standalone.help.limitsItems": [
+          "Supports CN Official server only; overseas and channel servers are unsupported.",
+          "Operator box (OperBox) and Depot OCR are not wired yet; memory only tracks the last analyzed stage.",
+          "This static page is offline read-only and intentionally omits form submission, confirmation, and stop buttons."
+        ],
+        "standalone.config.schemaTitle": "Plugin Configuration (from config.schema.json)",
+        "standalone.config.editHint": "Read-only preview. To edit values, use the plugin Config tab inside the N.E.K.O host.",
+        "standalone.config.colKey": "Key",
+        "standalone.config.colTitle": "Title",
+        "standalone.config.colDesc": "Description",
+        "standalone.config.colType": "Type & Constraints",
+        "standalone.config.colDefault": "Schema Default",
+        "standalone.config.colTomlDefault": "plugin.toml Default",
+        "standalone.config.securityTag": "Safety Gate",
+        "standalone.snapshot.metaPrefix": "Non-realtime Snapshot",
+        "standalone.snapshot.sourceSample": "Sample Data",
+        "standalone.snapshot.sourceExport": "Exported Snapshot",
+        "standalone.snapshot.exportedAt": "Exported At",
+        "standalone.snapshot.fightReadonlyTitle": "Allowlisted Fight Read-Only View (No Action Controls)",
+        "standalone.snapshot.fightLimitsTitle": "Guardrail Limits",
+        "standalone.snapshot.stages": "Allowlisted Stages",
+        "standalone.snapshot.timesMax": "Max Runs",
+        "standalone.snapshot.medCap": "Medicine Cap",
+        "standalone.snapshot.stone": "Originite Prime",
+        "standalone.snapshot.queueCap": "Max Pending",
+        "standalone.snapshot.intentTtl": "Confirm Card TTL",
+        "standalone.snapshot.noImgNote": "Screenshot URLs are intentionally not rendered in static offline mode; metadata only.",
+        "standalone.snapshot.empty": "No data",
+        "standalone.parseError": "Failed to parse inline JSON: {ids} (please re-run build_standalone.py)",
+        // Pre-PR #4 fallbacks; overridden by INLINED_DICT (from i18n/*.json) once PR #4 merges.
+        "overview.modeControl": "Companion + Experimental Control",
+        "fight.form.stoneNever": "Never used (locked to 0)",
+        "fight.blocked.control": "Control master gate is off (control_enabled=false)",
+        "fight.blocked.fight": "Fight gate is off (fight_enabled=false)",
+        "fight.blocked.win32": "Win32 mode active; Fight is ADB-only",
+        "fight.blocked.notReady": "Engine is not connected and ready",
+        "fight.blocked.reconnecting": "Device is reconnecting",
+        "fight.progress.title": "Current Progress",
+        "fight.progress.idle": "No active Fight task",
+        "fight.progress.battles": "Completed / Target",
+        "fight.progress.medicine": "Medicine Used / Cap",
+        "fight.progress.sanity": "Sanity Before Stage",
+        "fight.progress.elapsed": "Elapsed",
+        "fight.progress.stopping": "Stopping...",
+        "fight.queue.title": "Fight Queue & Recent Jobs",
+        "fight.queue.colStage": "Stage",
+        "fight.queue.colTimes": "Runs",
+        "fight.queue.colMedicine": "Medicine",
+        "fight.queue.colState": "State",
+        "fight.queue.colOrigin": "Origin",
+        "fight.state.queued": "Queued",
+        "fight.state.running": "Running",
+        "fight.state.succeeded": "Succeeded",
+        "fight.state.stopped": "Stopped",
+        "fight.state.failed": "Failed",
+        "fight.state.cancelled": "Cancelled",
+        "fight.events.title": "Recent Fight Events",
+        "fight.events.empty": "No Fight events yet"
+      }
+    };
+
+    var parseErrors = [];
+    function parseInline(id, fallback) {
+      var el = document.getElementById(id);
+      if (!el || !el.textContent) {
+        parseErrors.push(id);
+        return fallback;
+      }
+      try {
+        return JSON.parse(el.textContent);
+      } catch (e) {
+        parseErrors.push(id);
+        return fallback;
+      }
+    }
+
+    function fmtNum(v, suffix) {
+      if (typeof v === "number" && !isNaN(v)) return String(v) + (suffix || "");
+      return "-";
+    }
+
+    var SCHEMA_BUNDLE = parseInline("inline-schema", { properties: {}, toml_defaults: {} });
+    var INLINED_DICT = parseInline("inline-dict", { "zh-CN": {}, "en": {} });
+    var SNAPSHOT = parseInline("inline-snapshot", {});
+
+    var DICT = {
+      "zh-CN": Object.assign({}, STANDALONE_DICT["zh-CN"], INLINED_DICT["zh-CN"] || {}),
+      "en": Object.assign({}, STANDALONE_DICT["en"], INLINED_DICT["en"] || {})
+    };
+
+    function detectLocale() {
+      try {
+        var qs = new URLSearchParams(window.location.search || "");
+        var qLang = qs.get("lang");
+        if (qLang === "en" || qLang === "zh-CN") return qLang;
+      } catch (e) {}
+      try {
+        var saved = window.localStorage.getItem("ak_standalone_lang");
+        if (saved === "en" || saved === "zh-CN") return saved;
+      } catch (e) {}
+      var nav = (navigator.language || "zh-CN").toLowerCase();
+      return nav.indexOf("zh") === 0 ? "zh-CN" : "en";
+    }
+
+    var locale = detectLocale();
+
+    function t(key, vars) {
+      var v = (DICT[locale] && DICT[locale][key] !== undefined)
+        ? DICT[locale][key]
+        : (DICT["zh-CN"][key] !== undefined ? DICT["zh-CN"][key] : key);
+      if (typeof v !== "string") return v;
+      if (vars) {
+        for (var k in vars) {
+          if (Object.prototype.hasOwnProperty.call(vars, k)) {
+            v = v.replaceAll("{" + k + "}", String(vars[k]));
+          }
+        }
+      }
+      return v;
+    }
+
+    function esc(s) {
+      return String(s === null || s === undefined ? "" : s)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;");
+    }
+
+    function engineTone(state) {
+      if (state === "ready" || state === "loaded") return "success";
+      if (state === "downloading" || state === "verified" || state === "unpacked") return "info";
+      if (state === "failed") return "danger";
+      return "warning";
+    }
+
+    function formatKb(bytes) {
+      if (typeof bytes !== "number" || bytes <= 0) return "-";
+      return Math.max(1, Math.round(bytes / 1024)) + " KB";
+    }
+
+    function kvHtml(rows) {
+      var out = '<div class="kv">';
+      for (var i = 0; i < rows.length; i++) {
+        out += '<div class="kv-k">' + esc(rows[i][0]) + '</div><div class="kv-v">' + esc(rows[i][1]) + '</div>';
+      }
+      return out + "</div>";
+    }
+
+    function renderHelp() {
+      var bootItems = t("standalone.help.bootItems") || [];
+      var limitItems = t("standalone.help.limitsItems") || [];
+      var html = "";
+      html += '<div class="card"><h2>' + esc(t("standalone.help.whatTitle")) + '</h2><p>' + esc(t("standalone.help.whatBody")) + "</p></div>";
+      html += '<div class="card"><h2>' + esc(t("standalone.help.bootTitle")) + "</h2><ul>";
+      for (var i = 0; i < bootItems.length; i++) html += "<li>" + esc(bootItems[i]) + "</li>";
+      html += "</ul></div>";
+      html += '<div class="card"><h2>' + esc(t("standalone.help.limitsTitle")) + "</h2><ul>";
+      for (var j = 0; j < limitItems.length; j++) html += "<li>" + esc(limitItems[j]) + "</li>";
+      html += "</ul></div>";
+      document.getElementById("panel-help").innerHTML = html;
+    }
+
+    function formatConstraints(prop) {
+      var parts = [prop.type || "any"];
+      if (Array.isArray(prop.enum)) parts.push("enum: " + prop.enum.join(" | "));
+      if (prop.minimum !== undefined) parts.push("min: " + prop.minimum);
+      if (prop.maximum !== undefined) parts.push("max: " + prop.maximum);
+      if (prop.maxLength !== undefined) parts.push("maxLength: " + prop.maxLength);
+      return parts.join(" ; ");
+    }
+
+    function renderConfig() {
+      var props = SCHEMA_BUNDLE.properties || {};
+      var tomlDefaults = SCHEMA_BUNDLE.toml_defaults || {};
+      var keys = Object.keys(props);
+      var html = '<div class="card">';
+      html += "<h2>" + esc(t("standalone.config.schemaTitle")) + " (" + keys.length + ")</h2>";
+      html += '<div class="muted">' + esc(t("standalone.config.editHint")) + "</div>";
+      html += '<div class="table-wrap"><table><thead><tr>' +
+        "<th>" + esc(t("standalone.config.colKey")) + "</th>" +
+        "<th>" + esc(t("standalone.config.colTitle")) + "</th>" +
+        "<th>" + esc(t("standalone.config.colDesc")) + "</th>" +
+        "<th>" + esc(t("standalone.config.colType")) + "</th>" +
+        "<th>" + esc(t("standalone.config.colDefault")) + "</th>" +
+        "<th>" + esc(t("standalone.config.colTomlDefault")) + "</th>" +
+        "</tr></thead><tbody>";
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        var p = props[k] || {};
+        var isGate = (k === "control_enabled" || k === "fight_enabled");
+        var title = (p["x-title-i18n"] && p["x-title-i18n"][locale]) || p.title || k;
+        var desc = (p["x-description-i18n"] && p["x-description-i18n"][locale]) || p.description || "";
+        var defVal = p.default !== undefined ? JSON.stringify(p.default) : "-";
+        var tomlVal = Object.prototype.hasOwnProperty.call(tomlDefaults, k) ? JSON.stringify(tomlDefaults[k]) : "-";
+        html += '<tr class="' + (isGate ? "security-row" : "") + '">';
+        html += '<td><span class="code">' + esc(k) + "</span>" +
+          (isGate ? ' <span class="badge badge-warning">' + esc(t("standalone.config.securityTag")) + "</span>" : "") +
+          "</td>";
+        html += "<td>" + esc(title) + "</td>";
+        html += "<td>" + esc(desc) + "</td>";
+        html += "<td>" + esc(formatConstraints(p)) + "</td>";
+        html += '<td><span class="code">' + esc(defVal) + "</span></td>";
+        html += '<td><span class="code">' + esc(tomlVal) + "</span></td>";
+        html += "</tr>";
+      }
+      html += "</tbody></table></div></div>";
+      document.getElementById("panel-config").innerHTML = html;
+    }
+
+    function renderSnapshot() {
+      var snap = SNAPSHOT || {};
+      var meta = snap._meta || {};
+      var eng = snap.engine || {};
+      var mem = snap.memory || {};
+      var ctl = snap.control || {};
+      var fight = snap.fight || {};
+      var queue = fight.queue || {};
+      var task = fight.task || null;
+      var shot = snap.last_screenshot || null;
+      var stg = snap.stage_analysis || null;
+      var rl = snap.roguelike_advice || null;
+
+      var srcLabel = meta.source === "sample"
+        ? t("standalone.snapshot.sourceSample")
+        : t("standalone.snapshot.sourceExport");
+      var html = "";
+
+      // Meta badge
+      html += '<div class="toolbar">' +
+        '<span class="badge badge-warning">' + esc(t("standalone.snapshot.metaPrefix")) + " · " + esc(srcLabel) + "</span>" +
+        '<span class="badge badge-default">' + esc(t("standalone.snapshot.exportedAt")) + ": " + esc(meta.exported_at || "-") + "</span>" +
+        "</div>";
+
+      // Overview card
+      var modeLabel = ctl.control_enabled ? t("overview.modeControl") : t("overview.modeReadonly");
+      var devLabel = eng.device_connected
+        ? (eng.device_resolution ? t("overview.deviceConnected") + " (" + eng.device_resolution + ")" : t("overview.deviceConnected"))
+        : t("overview.deviceDisconnected");
+      html += '<div class="card"><h2>' + esc(t("overview.cardTitle")) + "</h2>";
+      html += '<div class="grid">' +
+        '<div class="stat"><div class="stat-label">' + esc(t("overview.engineState")) + '</div><div class="stat-value">' + esc(eng.state_label || eng.state || "-") + "</div></div>" +
+        '<div class="stat"><div class="stat-label">' + esc(t("overview.device")) + '</div><div class="stat-value">' + esc(devLabel) + "</div></div>" +
+        '<div class="stat"><div class="stat-label">' + esc(t("overview.lastStage")) + '</div><div class="stat-value">' + esc(mem.last_stage || "-") + "</div></div>" +
+        '<div class="stat"><div class="stat-label">' + esc(t("overview.mode")) + '</div><div class="stat-value">' + esc(modeLabel) + "</div></div>" +
+        "</div>";
+      if (eng.state_text) html += "<div>" + esc(eng.state_text) + "</div>";
+      if (eng.error_code) html += '<div class="alert-warn">' + esc(t("overview.lastError", { code: eng.error_code })) + "</div>";
+      if (eng.boot_error) html += '<div class="alert-danger">' + esc(t("overview.bootError", { error: eng.boot_error })) + "</div>";
+      html += "</div>";
+
+      // Fight read-only card
+      var limits = ctl.limits || {};
+      var running = queue.running || null;
+      var pending = Array.isArray(queue.pending) ? queue.pending : [];
+      var recent = Array.isArray(queue.recent) ? queue.recent : [];
+      var events = Array.isArray(fight.events) ? fight.events : [];
+      var blockedMap = {
+        control_disabled: t("fight.blocked.control"),
+        fight_disabled: t("fight.blocked.fight"),
+        win32_unsupported: t("fight.blocked.win32"),
+        not_ready: t("fight.blocked.notReady"),
+        link_reconnecting: t("fight.blocked.reconnecting")
+      };
+      var stateMap = {
+        queued: t("fight.state.queued"),
+        running: t("fight.state.running"),
+        succeeded: t("fight.state.succeeded"),
+        stopped: t("fight.state.stopped"),
+        failed: t("fight.state.failed"),
+        cancelled: t("fight.state.cancelled")
+      };
+
+      html += '<div class="card"><h2>' + esc(t("standalone.snapshot.fightReadonlyTitle")) + "</h2>";
+      if (ctl.block_reason && blockedMap[ctl.block_reason]) {
+        html += '<div class="banner">' + esc(blockedMap[ctl.block_reason]) + "</div>";
+      }
+      html += "<h3>" + esc(t("standalone.snapshot.fightLimitsTitle")) + "</h3>";
+      html += kvHtml([
+        [t("standalone.snapshot.stages"), Array.isArray(limits.stages) ? limits.stages.join(" / ") : "-"],
+        [t("standalone.snapshot.timesMax"), fmtNum(limits.times_max)],
+        [t("standalone.snapshot.medCap"), fmtNum(limits.medicine_cap)],
+        [t("standalone.snapshot.stone"), t("fight.form.stoneNever")],
+        [t("standalone.snapshot.queueCap"), fmtNum(limits.queue_max_pending)],
+        [t("standalone.snapshot.intentTtl"), fmtNum(limits.intent_ttl_s, "s")]
+      ]);
+
+      html += "<h3>" + esc(t("fight.progress.title")) + "</h3>";
+      if (running || (task && (task.active || task.stop_pending))) {
+        var tf = (task && task.fight) || {};
+        var done = tf.battles_done !== undefined ? tf.battles_done : (running && running.battles_done) || 0;
+        var target = Math.max(1, tf.times_requested || (running && running.times) || 1);
+        var pct = Math.min(100, Math.round(100 * done / target));
+        html += '<div class="progress-bar"><div class="progress-fill" style="width:' + pct + '%"></div></div>';
+        if (task && task.stop_pending) {
+          html += '<div><span class="badge badge-warning">' + esc(t("fight.progress.stopping")) + "</span></div>";
+        }
+        html += kvHtml([
+          [t("fight.progress.battles"), done + " / " + target],
+          [t("fight.progress.medicine"), fmtNum(tf.medicine_used) + " / " + fmtNum(running && running.medicine)],
+          [t("fight.progress.sanity"), fmtNum(tf.sanity_before)],
+          [t("fight.progress.elapsed"), fmtNum(task && typeof task.elapsed_s === "number" ? Math.round(task.elapsed_s) : undefined, "s")]
+        ]);
+      } else {
+        html += '<div class="muted">' + esc(t("fight.progress.idle")) + "</div>";
+      }
+
+      var allJobs = (running ? [running] : []).concat(pending, recent);
+      html += "<h3>" + esc(t("fight.queue.title")) + "</h3>";
+      if (allJobs.length > 0) {
+        html += '<div class="table-wrap"><table><thead><tr>' +
+          "<th>" + esc(t("fight.queue.colStage")) + "</th>" +
+          "<th>" + esc(t("fight.queue.colTimes")) + "</th>" +
+          "<th>" + esc(t("fight.queue.colMedicine")) + "</th>" +
+          "<th>" + esc(t("fight.queue.colState")) + "</th>" +
+          "<th>" + esc(t("fight.queue.colOrigin")) + "</th>" +
+          "</tr></thead><tbody>";
+        for (var j = 0; j < allJobs.length; j++) {
+          var job = allJobs[j];
+          html += "<tr><td>" + esc(job.stage || "-") + "</td><td>" + esc(job.times) + "</td><td>" + esc(job.medicine) +
+            "</td><td>" + esc(stateMap[job.state] || job.state || "-") + "</td><td>" + esc(job.origin || "manual") + "</td></tr>";
+        }
+        html += "</tbody></table></div>";
+      } else {
+        html += '<div class="muted">' + esc(t("standalone.snapshot.empty")) + "</div>";
+      }
+
+      html += "<h3>" + esc(t("fight.events.title")) + "</h3>";
+      if (events.length > 0) {
+        html += "<ul>";
+        var sliced = events.slice(-10).reverse();
+        for (var e = 0; e < sliced.length; e++) {
+          var ev = sliced[e];
+          var line = (ev.stage || "-") + " · " + (ev.phase || "") + (ev.what ? " (" + ev.what + ")" : "");
+          if (typeof ev.battles_done === "number") line += " · " + ev.battles_done;
+          html += "<li>" + esc(line) + "</li>";
+        }
+        html += "</ul>";
+      } else {
+        html += '<div class="muted">' + esc(t("fight.events.empty")) + "</div>";
+      }
+      html += "</div>";
+
+      // Screenshot card (metadata only, NO <img> URL)
+      html += '<div class="card"><h2>' + esc(t("screenshot.cardTitle")) + "</h2>";
+      if (shot) {
+        html += '<div class="muted">' + esc(t("standalone.snapshot.noImgNote")) + "</div>";
+        html += kvHtml([
+          [t("screenshot.capturedAt"), shot.captured_at || "-"],
+          [t("screenshot.resolution"), (shot.width && shot.height) ? shot.width + "×" + shot.height : "-"],
+          [t("screenshot.size"), formatKb(shot.bytes)],
+          [t("screenshot.delivery"), shot.delivery || "-"],
+          [t("screenshot.summary"), shot.summary || "-"]
+        ]);
+      } else {
+        html += '<div class="muted">' + esc(t("screenshot.emptyTitle")) + "</div>";
+      }
+      html += "</div>";
+
+      // Stage analysis card
+      html += '<div class="card"><h2>' + esc(t("stage.cardTitle")) + "</h2>";
+      if (stg) {
+        html += kvHtml([
+          [t("stage.code"), stg.stage || "-"],
+          [t("stage.updatedAt"), stg.updated_at || "-"],
+          [t("stage.summary"), stg.summary || "-"]
+        ]);
+        if (Array.isArray(stg.tips) && stg.tips.length) {
+          html += "<ul>";
+          for (var s = 0; s < stg.tips.length; s++) html += "<li>" + esc(stg.tips[s]) + "</li>";
+          html += "</ul>";
+        }
+      } else {
+        html += '<div class="muted">' + esc(t("stage.emptyTitle")) + "</div>";
+      }
+      html += "</div>";
+
+      // Roguelike advice card
+      html += '<div class="card"><h2>' + esc(t("roguelike.cardTitle")) + "</h2>";
+      if (rl) {
+        html += kvHtml([
+          [t("roguelike.theme"), rl.theme || t("roguelike.themeUnknown")],
+          [t("roguelike.operators"), String(rl.operators_count || 0)],
+          [t("roguelike.hope"), rl.hope !== null && rl.hope !== undefined ? String(rl.hope) : "-"],
+          [t("roguelike.layer"), rl.layer !== null && rl.layer !== undefined ? String(rl.layer) : "-"],
+          [t("roguelike.updatedAt"), rl.updated_at || "-"]
+        ]);
+        if (Array.isArray(rl.advice) && rl.advice.length) {
+          html += "<ul>";
+          for (var r = 0; r < rl.advice.length; r++) html += "<li>" + esc(rl.advice[r]) + "</li>";
+          html += "</ul>";
+        }
+      } else {
+        html += '<div class="muted">' + esc(t("roguelike.emptyTitle")) + "</div>";
+      }
+      html += "</div>";
+
+      // Memory card
+      html += '<div class="card"><h2>' + esc(t("memory.cardTitle")) + "</h2>";
+      html += kvHtml([
+        [t("memory.lastStage"), mem.last_stage || t("memory.none")],
+        [t("memory.operatorsCache"), mem.operators_ready ? t("memory.ready") : t("memory.notWired")],
+        [t("memory.depotCache"), mem.depot_ready ? t("memory.ready") : t("memory.notWired")]
+      ]);
+      html += "</div>";
+
+      document.getElementById("panel-snapshot").innerHTML = html;
+    }
+
+    function renderAll() {
+      document.documentElement.lang = locale;
+      document.getElementById("static-banner").textContent = t("standalone.banner");
+      var errEl = document.getElementById("parse-error-banner");
+      if (parseErrors.length > 0) {
+        errEl.style.display = "block";
+        errEl.textContent = t("standalone.parseError", { ids: parseErrors.join(", ") });
+      } else {
+        errEl.style.display = "none";
+      }
+      document.getElementById("page-title").textContent = t("panel.title");
+      document.getElementById("page-subtitle").textContent = t("panel.subtitle");
+      document.getElementById("tab-btn-help").textContent = t("standalone.tab.help");
+      document.getElementById("tab-btn-config").textContent = t("standalone.tab.config");
+      document.getElementById("tab-btn-snapshot").textContent = t("standalone.tab.snapshot");
+      document.getElementById("footer-tip").textContent = t("footer.readonlyTip");
+
+      var eng = (SNAPSHOT && SNAPSHOT.engine) || {};
+      var bEng = document.getElementById("badge-engine");
+      bEng.className = "badge badge-" + engineTone(eng.state);
+      bEng.textContent = eng.state_label || eng.state || "-";
+
+      var bDev = document.getElementById("badge-device");
+      bDev.className = "badge " + (eng.device_connected ? "badge-success" : "badge-default");
+      bDev.textContent = eng.device_connected
+        ? (eng.device_resolution ? t("overview.deviceConnected") + " (" + eng.device_resolution + ")" : t("overview.deviceConnected"))
+        : t("overview.deviceDisconnected");
+
+      renderHelp();
+      renderConfig();
+      renderSnapshot();
+    }
+
+    var tabButtons = document.querySelectorAll(".tab-btn");
+    for (var i = 0; i < tabButtons.length; i++) {
+      tabButtons[i].addEventListener("click", function () {
+        var target = this.getAttribute("data-tab");
+        for (var j = 0; j < tabButtons.length; j++) {
+          var isSel = tabButtons[j].getAttribute("data-tab") === target;
+          tabButtons[j].classList.toggle("active", isSel);
+          tabButtons[j].setAttribute("aria-selected", isSel ? "true" : "false");
+        }
+        var panels = document.querySelectorAll(".tab-panel");
+        for (var k = 0; k < panels.length; k++) {
+          panels[k].classList.toggle("active", panels[k].id === "panel-" + target);
+        }
+      });
+    }
+
+    document.getElementById("lang-toggle").addEventListener("click", function () {
+      locale = locale === "zh-CN" ? "en" : "zh-CN";
+      try { window.localStorage.setItem("ak_standalone_lang", locale); } catch (e) {}
+      renderAll();
+    });
+
+    renderAll();
+  })();
+  </script>
+</body>
+</html>
