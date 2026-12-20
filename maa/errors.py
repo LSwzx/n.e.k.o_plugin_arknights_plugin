@@ -751,6 +751,10 @@ class CaptureFormatUnexpected(EngineError):
     ``payload`` 携带原始字节（service 负责落盘），但 ``to_dict()`` **只输出
     ``payload_size`` + ``payload_head_hex``（前 16 字节）**：整块缓冲区 hex 进日志
     会撑爆日志，也会把用户画面内容写进日志。落盘与日志是两件事，别混。
+
+    ``without_payload()`` 供 adapter 记录 ``last_error`` 使用：整图 bytes 不能长期
+    挂在诊断快照里（一次 20 MiB 的坏图会被一直持有到下一次失败），但
+    ``payload_size`` / ``payload_head_hex`` 这些日志需要的元数据必须原样保留。
     """
 
     code: ClassVar[ErrorCode] = ErrorCode.CAPTURE_FORMAT_UNEXPECTED
@@ -758,22 +762,58 @@ class CaptureFormatUnexpected(EngineError):
 
     _HEAD_HEX_BYTES: ClassVar[int] = 16
 
-    def __init__(self, *, magic: bytes, length: int, payload: bytes = b"") -> None:
+    def __init__(
+        self,
+        *,
+        magic: bytes,
+        length: int,
+        payload: bytes = b"",
+        payload_size: int | None = None,
+        payload_head_hex: str | None = None,
+    ) -> None:
+        raw_payload = bytes(payload)
+        resolved_size = len(raw_payload) if payload_size is None else int(payload_size)
+        resolved_head = (
+            raw_payload[: self._HEAD_HEX_BYTES].hex()
+            if payload_head_hex is None
+            else str(payload_head_hex)
+        )
         super().__init__(
             f"capture format unexpected: magic={bytes(magic).hex()} length={length!r}",
             magic=bytes(magic),
             length=length,
-            payload=bytes(payload),
+            payload=raw_payload,
+            payload_size=resolved_size,
+            payload_head_hex=resolved_head,
+        )
+
+    def without_payload(self) -> "CaptureFormatUnexpected":
+        """返回剥离整图 payload 的诊断副本（保留 size/head 元数据）。
+
+        adapter 用它在 ``_last_error`` 里留一条不含原始图像字节的快照；
+        抛出给 service 的异常对象仍保留完整 payload 供落盘，两个用途不混。
+        """
+        return CaptureFormatUnexpected(
+            magic=bytes(self.magic),
+            length=int(self.length),
+            payload=b"",
+            payload_size=int(self.payload_size),
+            payload_head_hex=str(self.payload_head_hex),
         )
 
     def to_dict(self) -> dict[str, Any]:
-        data = super().to_dict()
-        context = data["context"]
-        payload = self._context.get("payload") or b""
-        context.pop("payload", None)  # 绝不全量 hex
-        context["payload_size"] = len(payload)
-        context["payload_head_hex"] = bytes(payload[: self._HEAD_HEX_BYTES]).hex()
-        return data
+        # 不走基类的 ``_jsonable`` 全量序列化：那会先把整块 payload 转成 2 倍长的
+        # hex 字符串再丢掉（20 MiB 图 = 40 MiB 临时字符串）。这里在序列化前就把
+        # ``payload`` 过滤掉，只保留已经算好的 ``payload_size`` / ``payload_head_hex``。
+        return {
+            "code": self.code.value if self.code is not None else None,
+            "message": self.message,
+            "context": {
+                key: _jsonable(value)
+                for key, value in self._context.items()
+                if key != "payload"
+            },
+        }
 
 
 class TaskNotAllowed(EngineError):

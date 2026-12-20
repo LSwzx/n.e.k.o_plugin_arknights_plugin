@@ -66,6 +66,21 @@ def _default_fight_describe(req: Any) -> dict[str, Any]:
     }
 
 
+def _intent_id_matches(expected: str, provided: str) -> bool:
+    """常量时间比较意图 id；两侧先编码成 bytes。
+
+    ``secrets.compare_digest`` 对含非 ASCII 字符的 ``str`` 会抛 ``TypeError``：
+    卡片/面板传进来的任意字符串（如 ``"确认卡"``）因此能把"已失效/未知"
+    变成未捕获异常。编码成 bytes 后任意输入都只会得到 False。
+    """
+    if not provided:
+        return False
+    return secrets.compare_digest(
+        expected.encode("utf-8", "surrogatepass"),
+        provided.encode("utf-8", "surrogatepass"),
+    )
+
+
 class FightIntentStore:
     """单槽确认意图存储：同一时刻最多一张 PENDING。"""
 
@@ -122,12 +137,12 @@ class FightIntentStore:
             return intent
 
     def take(self, intent_id: str) -> FightIntent:
-        """原子取出并清空槽位；用 ``secrets.compare_digest`` 校验。"""
+        """原子取出并清空槽位；用 ``secrets.compare_digest`` 校验（先编码成 bytes）。"""
         raw_id = intent_id if isinstance(intent_id, str) else ""
         with self._lock:
             now = self._clock()
             slot = self._slot
-            if slot is not None and raw_id and secrets.compare_digest(slot.intent_id, raw_id):
+            if slot is not None and raw_id and _intent_id_matches(slot.intent_id, raw_id):
                 self._slot = None
                 if now >= slot.expires_at:
                     slot.state = IntentState.EXPIRED
@@ -142,7 +157,7 @@ class FightIntentStore:
             self._expire_locked(now)
             if raw_id:
                 for item in self._recent:
-                    if secrets.compare_digest(item.intent_id, raw_id):
+                    if _intent_id_matches(item.intent_id, raw_id):
                         reason = "expired" if item.state is IntentState.EXPIRED else "resolved"
                         raise TaskConfirmExpired(
                             task_type=self._task_type,

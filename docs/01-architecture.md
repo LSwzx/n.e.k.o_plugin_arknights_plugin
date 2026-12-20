@@ -1309,9 +1309,10 @@ class ProvisionPorts:
     """
 
     extractor: Callable[..., "ExtractResult"] | None = None
-    """``(archive: Path, target_dir: Path, release: ReleaseSpec) -> ExtractResult``，
-    默认 ``provision.safe_extract``。**第三参必填**：`release` 承载白名单/期望布局，
-    漏传就没有"该版本期望什么"的依据；与其在运行期编一个第五种异常，不如让它 `TypeError`。"""
+    """``(archive: Path, target_dir: Path) -> Path | ExtractResult``，
+    默认 ``provision.safe_extract``。**注入式 extractor 只收两个参数**（与 runtime.unpack
+    的实际调用一致）；``release`` 只在默认的 ``safe_extract`` 分支内部使用，承载白名单 /
+    期望布局，漏传在 `safe_extract` 调用点就是 `TypeError`。"""
 
 
 class MaaRuntime:
