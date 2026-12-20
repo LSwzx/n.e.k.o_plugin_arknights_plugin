@@ -249,7 +249,7 @@ verbose_diagnostics = false    # true 时 status 的 data 里多一组 instance_
 debug_trace = false            # 全链路 DEBUG trace；默认关闭，设置页热更新立即生效
 use_env_proxy = true          # 是否沿用系统的 HTTP(S)_PROXY / ALL_PROXY（下载引擎与知识库用；ADB 不受影响）
 max_inline_image_mb = 2       # 内联图片上限（MB），超过则先上传、失败降级落盘
-kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，仅 https；优先于 GitHub 直连）
+kb_mirror_urls = ""           # 知识库镜像回退前缀（逗号分隔，仅 https；直连 GitHub 优先，失败后按顺序回退这些镜像前缀）
 ```
 
 ### Windows PC 端支持（Win32 附着 · 实验性）
@@ -368,6 +368,7 @@ Agent）。`arknights_request_fight` 的入口同样设了 `agent_hidden`，它�
    - **刷关期间拒绝截图**：运行期默认 `ALLOW_CAPTURE_DURING_TASK = False`，正在执行刷关或试金石任务时 `arknights_capture` 会被拒绝，避免与 MAA 任务争抢截图通道。
    - **队列与确认意图仅驻留内存**：重启插件进程或重载插件后，排队中的任务和待确认卡片会直接清空，不会持久化自动续跑。
    - **「只停当前任务」不阻断后续排队**：在面板点击「只停当前任务」（`scope=current`）只会叫停当前运行中的任务，队列里剩余排队任务会继续依次执行；要全部停掉请点「停止并清空队列」（`scope=all`）。
+   - **开关只在下一个任务边界生效，急停请用停止按钮**：运行中关闭 `control_enabled` / `fight_enabled` 不会中断当前正在跑的刷关任务（它会继续跑完），排队中的 pending 会在下一任务边界被取消，新的提交/确认会被拒绝；要立即停下当前任务，请用 Hosted UI 面板的停止按钮或 `arknights_fight_ui_stop` 入口（不受刷关开关限制，随时可急停）。
    - **会话绑定边界**：`arknights_fight_ui_submit` 绑定的 `session_id` 是从 0 递增的小整数，仅用于防止重连/换设备后的过期面板误提交，不是密码学凭据。
    - **`@plugin_entry` 与 `@llm_tool` 边界**：`arknights_fight_probe` / `arknights_fight_ui_submit` / `arknights_fight_ui_stop` / `arknights_fight_confirm` 均未注册为 `llm_tool`（对话主模型不可见），并在 `@plugin_entry` 上设了 `metadata={"agent_hidden": True}`（宿主 Agent 的插件筛选也看不到）；它们仍可由 Hosted UI 面板按钮、确认卡片 `action:call` 回调、插件管理器「入口点」或其他插件调用。`arknights_request_fight` 是唯一注册为 `@llm_tool` 的刷关入口（只发确认卡、不直接入队），其入口同样设了 `agent_hidden`，`@llm_tool` 注册不受影响。实操边界由 `control_enabled` + `fight_enabled` 双开关与白名单/药量/源石硬护栏共同守住。
 
@@ -387,7 +388,7 @@ Agent）。`arknights_request_fight` 的入口同样设了 `agent_hidden`，它�
 
 插件内置国服明日方舟双层知识库，落盘在 `data_path("kb")`（两张独立 SQLite：`arknights_kb.sqlite` 存确定性结构化数据，`arknights_lore.sqlite` 存 PRTS 设定/档案分块，重建互不干扰）：
 
-- **首次同步**：调用 `arknights_kb_sync` 拉取 GameData（主源 `Kengxxiao/ArknightsGameData`，失败自动回退热备 `ArknightsAssets/ArknightsGamedata`），下载体积约 100 MB；如直连 GitHub 较慢，可在 `[arknights].kb_mirror_urls` 配置 HTTPS 镜像前缀。
+- **首次同步**：调用 `arknights_kb_sync` 拉取 GameData（主源 `Kengxxiao/ArknightsGameData`，失败自动回退热备 `ArknightsAssets/ArknightsGamedata`），下载体积约 100 MB；如直连 GitHub 较慢，可在 `[arknights].kb_mirror_urls` 配置 HTTPS 镜像前缀（仍先直连 GitHub，失败后按配置顺序依次回退镜像）。
 - **确定性数值查询（注册为 `llm_tool`）**：`arknights_kb_status`、`arknights_find_operator`、`arknights_get_operator`（默认 `detail="brief"` 省 token，需要全量技能等级/卡片时传 `detail="full"`）、`arknights_stage_enemies`、`arknights_material_stages`。
 - **设定与社区作业查询（注册为 `llm_tool`，返回内容标有 `untrusted_content: true`）**：`arknights_search_lore`（检索 PRTS 设定分块）、`arknights_stage_copilots`（实时查 MAA 作业站并带本地缓存）。
 - **人工同步入口（不注册为 `llm_tool`，并设 `metadata={"agent_hidden": True}`）**：`arknights_kb_sync`（同步 GameData 并重建 SQLite）、`arknights_prts_sync`（礼貌限速抓取 PRTS 干员档案/语音或世界观条目，支持 `offset` / `mode` / `force`）。Agent（喵能力）筛选看不到这两条，仍可从插件管理器「入口点」手动触发或由其他插件调用。
