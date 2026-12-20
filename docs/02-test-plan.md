@@ -3,7 +3,7 @@
 > 状态：**计划 + 用例骨架**（未实现全部测试，按主理人要求等骨架确认后开闸）。
 > 契约源已定稿：`docs/01-architecture.md`（18 条 `ErrorCode` / 7 态迁移表 / 18 条文案映射表 / 全部签名）。
 > **签名以 §1.3 为准**（本轮把架构给的权威签名逐项替换进来，我原先猜的 `MaaWrapper`/`ReleaseSpec`/`EnginePaths`/6 档 `stage` 全部作废）。
-> 规模：**184 条用例 / 51 条变异**（A2360 新增 **S28–S31 / C1**；此前 W26/W27/A15/S12/S13 按主理人改判补齐，A1920 复审补登记 **L 组 22 条** + 新增 **S24 / L22**）。
+> 规模：**255 条用例**（A2360 新增 **S28–S31 / C1**；此前 W26/W27/A15/S12/S13 按主理人改判补齐，A1920 复审补登记 **L 组 22 条** + 新增 **S24 / L22**；本轮新增 **X07** 并把 X05 扩到全部 22 个入口 / 12 个 `@llm_tool` / 10 条 `agent_hidden` 边界）。
 > 本文档的异常名、`ai_behavior`、`parts` 形状、状态迁移均已与架构对齐；剩 5 项待实测见 §7.1，改判记录见 §7.4。
 > 证据分级：`[FACT]` 有源码/实测支撑并附出处；`[INFERENCE]` 由 FACT 推导；`[GUESS]` 未验证推测。
 > 目标：把 MAA C API 的契约钉死，让上一版踩过的坑每一条都有**一条会变红的用例**守着。
@@ -14,11 +14,11 @@
 
 | 项 | 结论 |
 |---|---|
-| 用例总数 | **184 条**（W 35 / A 20 / R 36 / **S 31** / **C 1** / P 33 / X 6 / **L 22**）—— 以 `python tests/test_x.py --list` 的末行计数为准；A2360 新增 S28–S31 / C1 |
-| **当前进度** | A2360 实测：`test_contract.py` **135/135**、`test_service.py` **27/27**、`test_lifecycle.py` **22/22**，三个入口均 exit 0（合计 **184**）；`test_smoke.py` 通过。历史验牙：`_mut_a.py`(9/9) / `_mut_r.py`(4/4) / `_mut_p.py`(4/4) / `_mut_matrix.py`(**26 杀 22**，4 条等价变异) / `_mut_s.py`(**9 杀 8**，1 条等价变异)，见 §4.1（本轮未重跑变异组） |
+| 用例总数 | **255 条**（W 35 / A 20 / R 36 / S 33 / C 1 / P 33 / X 7 / L 24 / K 15 / U 6 / TK 45；另 `test_smoke.py` 2 个测试函数）—— 以 `python tests/test_x.py --list` 的末行计数为准；本轮新增 X07、X05 扩到全部 22 入口 / 12 工具 / 10 条 agent_hidden |
+| **当前进度** | 本轮实测：`test_contract.py` **136/136**、`test_service.py` **29/29**、`test_lifecycle.py` **24/24**、`test_task.py` **45/45**、`test_kb.py` **15/15**、`test_win32.py` **6/6**，六套入口均 exit 0（合计 **255**）；`test_smoke.py` 通过。历史验牙：`_mut_a.py`(9/9) / `_mut_r.py`(4/4) / `_mut_p.py`(4/4) / `_mut_matrix.py`(**26 杀 22**，4 条等价变异) / `_mut_s.py`(**9 杀 8**，1 条等价变异)，见 §4.1（本轮未重跑变异组） |
 | 变异条目 | **53 条**，每条必须至少让 1 条指定用例变红（M46–M51 是新增用例的配对变异，见 §4 注） |
 | 可完全脱离真机的层 | `wrapper.py`、`adapter.py`、`runtime.py`、`service.py` 的 **逻辑**全部可测；真机只剩"fake 规格是否与真实 MAA 一致"这一件事 |
-| 测试执行方式 | `python tests/test_contract.py`（135 条）+ `python tests/test_service.py`（27 条）+ `python tests/test_lifecycle.py`（22 条），零依赖、Python 3.13 标准库即可；`python tests/test_smoke.py` 是第四套冒烟入口；有 pytest 时 `python -m pytest tests` 作为第二意见（自定义 runner 用例不纳入 pytest 计数） |
+| 测试执行方式 | `python tests/test_contract.py`（136 条）+ `python tests/test_service.py`（29 条）+ `python tests/test_lifecycle.py`（24 条）+ `python tests/test_task.py`（45 条）+ `python tests/test_kb.py`（15 条）+ `python tests/test_win32.py`（6 条），零依赖、Python 3.13 标准库即可；`python tests/test_smoke.py` 是冒烟入口；有 pytest 时 `python -m pytest tests` 作为第二意见（自定义 runner 用例不纳入 pytest 计数） |
 | 最大的验收风险 | 不是"测试写不完"，而是"**写了但没牙**"——所以第 4 节变异清单是唯一验收标准，第 5 节的收集器一致性校验是防止"静默跳过"的硬闸 |
 
 ---
@@ -474,8 +474,9 @@ SetConnectionExtras → Connect`。
 | X02 | infra | 导入 `test_contract`/`test_service` 模块 | 模块内所有 `test_*` 可调用对象都已被登记（反之亦然）；编号无重复 | **上一版栽的正是这个**：`pytest` 能跑但脚本入口静默跳过 |
 | X03 | infra | `ast` 解析 `companion/service.py` | ①其 `import` / `from ... import` 节点**不得**出现 `maa.wrapper` / `maa.provision` / `maa.runtime`；允许 `maa.errors` 与 `maa.adapter`（service 持有 adapter 的只读句柄）；②**全文不得出现 `get_image_bgr` 标识符**（`Name`/`Attribute` 节点都扫）——`AsstGetImageBgr` 保留但"禁上行"，用**静态不可达**达成，而不是靠删方法（留着它才能写"PNG 与裸像素字节不同、只有 PNG 过魔数"的对照测试） | 有人为图方便在业务层直接 `from ..maa.provision import KNOWN_RELEASES`，把供应链逻辑漏进业务层；或把裸 BGR 当 PNG 上行（图全坏且无魔数可查） |
 | X04 | infra | `ast` 解析 `maa/adapter.py` | 所有 `EngineNotReady(state=...)` 的取值 ⊆ `{s.value for s in EngineState}`：字符串字面量、模块级常量（`STATE_ABSENT: Final[str] = "absent"`）、`EngineState.X` 三种写法都要**解析出来再比**；解析不出来（变量/`getattr`/f-string 拼的）判失败 | 已经出现过 `state="unloaded"`——异常类型完全正确，不会让任何用例红，只会让状态页显示一个不存在的阶段 |
-| X05 | infra（接线层） | 真跑一遍 `__init__.py`（宿主 SDK 用 `tests/_fakesdk.py` 顶替），读 `@plugin_entry` / `@llm_tool` 留在函数上的 `__neko_decorators__` | 7 个入口逐个查：①`plugin_entry` 存在且 `id` 与表一致（id 漂移 = 宿主派发不到）；②声明的 `timeout` 与 `docs/01-architecture.md` §5.2 的预算一致且 ≤ 宿主上限 300；③**模型必须能主动调的四个**（capture / status / analyze / roguelike）必须有 `llm_tool`，且 `name` 与入口名一致、`description` 非空、`parameters` 是合法对象 schema（`type=="object"`、每个 property 的 `type` 在白名单内） | `arknights_status` 只有 `@plugin_entry`、**没有** `@llm_tool`：模型不知道有这个入口，用户问"引擎卡在哪"时手上没有可调的工具；而这个入口恰恰是唯一能看见 `state` / `last_error` / `boot_error` 的地方。更根本的是 `__neko_decorators__` 全仓只被写入、从未被断言 —— 少一个装饰器、id 写错、timeout 写成字符串，现有用例没有一条会红 |
+| X05 | infra（接线层） | 真跑一遍 `__init__.py`（宿主 SDK 用 `tests/_fakesdk.py` 顶替），读 `@plugin_entry` / `@llm_tool` 留在函数上的 `__neko_decorators__` | 全部 22 个入口与 12 个 `@llm_tool` 精确锁定（多一个/少一个都红）：①入口 `plugin_entry` 存在、`id` 唯一且等于方法名、声明 `timeout` 与表一致且落在 (0, 300] 内、`description` 非空、handler 是 `async def`；②10 个有副作用入口（reconnect / engine_repair / task_probe / fight_probe / request_fight / fight_confirm / fight_ui_submit / fight_ui_stop / kb_sync / prts_sync）必须 `metadata.agent_hidden is True`，其余 12 个不得为 True（官方文档 entries「Agent 能看到哪些入口」）；③12 个 `@llm_tool` 的 name 合法（`^[A-Za-z0-9_.\-]{1,64}$` 且非全点）、timeout ≤ 300、description 非空、parameters 是合法对象 schema 且 `required ⊆ properties` | 原先只锁 7/16 个入口与 4/11 个工具：id 漂移、timeout 改错、漏挂 `@llm_tool`、高权限入口对 Agent 默认可选，都不会让任何用例变红 |
 | X06 | infra（接线层） | 同 X05 的加载方式；把 `plugin._service` 换成一个只记录入参的替身（**挡住引导**，否则会起真下载），再调 `arknights_roguelike_advice` | ①`current_operators="银灰,艾雅法拉"` → 恰好 `("银灰", "艾雅法拉")`；②**等价性**：同一个名单用 list 写与用字符串写，宿主可见的 `data` 完全相同；③边界：`"银灰, 艾雅法拉"`（带空格）→ 同样两个名字；`""` / `"   "` / `None` → 空名单（走"名单还空着"） | `__init__.py` 写的是 `tuple(current_operators or ())`：对字符串会逐**字符**迭代，`"银灰,艾雅法拉"` 变成 7 个元素（其中一个是逗号），2 个干员被说成"队伍里已经有 7 个干员喵"。schema 声明的是 `array`，但模型/手写 JSON 传逗号串是极常见的降级形态，入口必须容错 |
+| X07 | infra（接线层） | 真跑 `__init__.py`；`plugin._service` 换成按真实 `CompanionService` 纯关键字签名记录入参的 `_TraceService`（挡住引导与下载），再把 `_service=None` / `_booted=True` | ①表驱动调用全部 22 个入口：每个返回 `Ok(dict)` 且恰好调用一次对应的 `handle_*`，收到的关键字参数与入口声明/归一化结果逐一相等（`_as_bool`、`normalize_operator_names`、`session_id` 整数化按实际结果断言）；②service 缺失时除 `arknights_status` 外其余 21 个入口都返回 `Err(SdkError)` 且文案非空 | 此前 9 个知识库入口里只有 2 个在入口层被调用过，`arknights_find_operator` / `arknights_get_operator` / `arknights_stage_enemies` / `arknights_material_stages` / `arknights_search_lore` / `arknights_stage_copilots` / `arknights_prts_sync` 的"参数有没有原样传到正确的 handle_*"与"service 没起来时是否返回 Err 而非抛错/Ok"都没有守门；改错转发或吞掉参数时测试不会红 |
 
 ---
 
@@ -1330,6 +1331,7 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | X04 | `test_x04_adapter_state_literals_are_real_engine_states` | test_contract.py |
 | X05 | `test_x05_entry_registration_table` | test_contract.py |
 | X06 | `test_x06_roguelike_current_operators_accepts_csv_string` | test_contract.py |
+| X07 | `test_x07_entry_args_forwarding_and_no_service_err` | test_contract.py |
 | P01 | `test_p01_zip_slip_variants_leave_no_files_outside_dest` | test_contract.py |
 | P02 | `test_p02_symlink_member_is_rejected` | test_contract.py |
 | P03 | `test_p03_encrypted_member_is_rejected` | test_contract.py |
