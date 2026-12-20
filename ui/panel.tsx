@@ -1,15 +1,20 @@
 import {
+  ActionButton,
   Alert,
   Card,
+  DataTable,
   Divider,
   EmptyState,
+  Field,
   Grid,
   ImagePreview,
   KeyValue,
   List,
+  NumberInput,
   Page,
   Progress,
   RefreshButton,
+  Select,
   Stack,
   StatCard,
   StatusBadge,
@@ -17,8 +22,10 @@ import {
   Tip,
   Toolbar,
   ToolbarGroup,
+  useEffect,
+  useLocalState,
 } from "@neko/plugin-ui"
-import type { PluginSurfaceProps, Tone } from "@neko/plugin-ui"
+import type { HostedAction, PluginSurfaceProps, Tone } from "@neko/plugin-ui"
 
 type EngineView = {
   state?: string
@@ -72,6 +79,76 @@ type MemoryView = {
   state?: string
 }
 
+type ControlView = {
+  control_enabled?: boolean
+  fight_enabled?: boolean
+  mode?: string
+  runtime_ready?: boolean
+  session_id?: number | null
+  can_submit?: boolean
+  block_reason?: string
+  limits?: {
+    stages?: string[]
+    times_max?: number
+    medicine_cap?: number
+    queue_max_pending?: number
+    intent_ttl_s?: number
+  }
+}
+
+type FightJobView = {
+  job_id?: string
+  stage?: string
+  times?: number
+  medicine?: number
+  state?: string
+  origin?: string
+  error_code?: string
+  cancel_reason?: string
+  battles_done?: number
+  medicine_used?: number
+  stop_reason?: string
+}
+
+type FightEventView = {
+  at?: number
+  job_id?: string
+  phase?: string
+  what?: string
+  stage?: string
+  battles_done?: number
+  medicine_used?: number
+}
+
+type FightView = {
+  queue?: {
+    running?: FightJobView | null
+    pending?: FightJobView[]
+    recent?: FightJobView[]
+    max_pending?: number
+  }
+  task?: {
+    active?: boolean
+    stage?: string
+    elapsed_s?: number
+    stop_pending?: boolean
+    fight?: {
+      times_requested?: number
+      battles_done?: number
+      medicine_used?: number
+      sanity_before?: number | null
+    } | null
+  } | null
+  pending_intent?: {
+    intent_id?: string
+    stage?: string
+    times?: number
+    medicine?: number
+    expires_in_s?: number
+  } | null
+  events?: FightEventView[]
+}
+
 type CompanionDashboardState = {
   service_ready?: boolean
   engine?: EngineView
@@ -79,6 +156,8 @@ type CompanionDashboardState = {
   stage_analysis?: StageAnalysisView | null
   roguelike_advice?: RoguelikeAdviceView | null
   memory?: MemoryView
+  control?: ControlView
+  fight?: FightView
 }
 
 type ArknightsConfigSection = {
@@ -102,6 +181,291 @@ function formatSizeKb(bytes: number | undefined): string {
   return `${Math.max(1, Math.round(bytes / 1024))} KB`
 }
 
+function FightControlCard(props: PluginSurfaceProps<CompanionDashboardState>) {
+  const { t, state, actions, api } = props
+  const control = state?.control || {}
+  const fight = state?.fight || {}
+  const queue = fight.queue || {}
+  const task = fight.task || null
+  const pending = fight.pending_intent || null
+  const limits = control.limits || {}
+  const stages = Array.isArray(limits.stages) ? limits.stages : []
+
+  const [stage, setStage] = useLocalState<string>("fight.stage", "")
+  const [times, setTimes] = useLocalState<number>("fight.times", 1)
+  const [medicine, setMedicine] = useLocalState<number>("fight.medicine", 0)
+  const [actionError, setActionError] = useLocalState<string>("fight.error", "")
+
+  const safeActions = Array.isArray(actions) ? actions : []
+  const submitAct = safeActions.find((a: HostedAction) => a.id === "arknights_fight_ui_submit")
+  const stopAct = safeActions.find((a: HostedAction) => a.id === "arknights_fight_ui_stop")
+  const confirmAct = safeActions.find((a: HostedAction) => a.id === "arknights_fight_confirm")
+
+  const pendingList = Array.isArray(queue.pending) ? queue.pending : []
+  const recentList = Array.isArray(queue.recent) ? queue.recent : []
+  const eventsList = Array.isArray(fight.events) ? fight.events : []
+  const busy = !!queue.running || pendingList.length > 0
+  const live = busy || !!pending
+
+  useEffect(() => {
+    if (!live || typeof setInterval !== "function") return
+    const id = setInterval(() => {
+      api.refresh()
+    }, 5000)
+    return () => clearInterval(id)
+  }, [live])
+
+  const blocked: Record<string, string> = {
+    control_disabled: t("fight.blocked.control"),
+    fight_disabled: t("fight.blocked.fight"),
+    win32_unsupported: t("fight.blocked.win32"),
+    not_ready: t("fight.blocked.notReady"),
+    link_reconnecting: t("fight.blocked.reconnecting"),
+  }
+  const stateText: Record<string, string> = {
+    queued: t("fight.state.queued"),
+    running: t("fight.state.running"),
+    succeeded: t("fight.state.succeeded"),
+    stopped: t("fight.state.stopped"),
+    failed: t("fight.state.failed"),
+    cancelled: t("fight.state.cancelled"),
+  }
+
+  if (!submitAct) {
+    return (
+      <Card title={t("fight.cardTitle")}>
+        <Alert tone="warning" message={t("fight.noActions")} />
+      </Card>
+    )
+  }
+
+  const canSubmit = control.can_submit === true
+  const blockMsg = blocked[control.block_reason || ""] || t("fight.blocked.control")
+
+  const runningJob = queue.running || null
+  const activeFight = task?.fight || null
+  const battlesDone = activeFight?.battles_done ?? runningJob?.battles_done ?? 0
+  const timesTarget = Math.max(1, activeFight?.times_requested ?? runningJob?.times ?? 1)
+  const medUsed = activeFight?.medicine_used ?? runningJob?.medicine_used ?? 0
+  const medCap = runningJob?.medicine ?? 0
+  const progressPct = Math.min(100, Math.round((100 * battlesDone) / timesTarget))
+
+  const allJobs: FightJobView[] = [
+    ...(runningJob ? [runningJob] : []),
+    ...pendingList,
+    ...recentList,
+  ]
+  const recentEvents = eventsList.slice(-10).reverse()
+
+  return (
+    <Card title={t("fight.cardTitle")}>
+      <Stack gap={12}>
+        {!canSubmit ? <Alert tone="info" message={blockMsg} /> : null}
+        {actionError ? <Alert tone="warning" message={actionError} /> : null}
+
+        {canSubmit ? (
+          <Stack gap={10}>
+            <Grid cols={3} gap={12}>
+              <Field label={t("fight.form.stage")}>
+                <Select
+                  value={stage}
+                  options={stages.map((s) => ({ label: s, value: s }))}
+                  onChange={(v) => {
+                    setStage(String(v || ""))
+                    setActionError("")
+                  }}
+                />
+              </Field>
+              <Field label={t("fight.form.times")}>
+                <NumberInput
+                  value={times}
+                  min={1}
+                  max={limits.times_max ?? 10}
+                  onChange={(v) => setTimes(Number(v || 1))}
+                />
+              </Field>
+              <Field label={t("fight.form.medicine")}>
+                <NumberInput
+                  value={medicine}
+                  min={0}
+                  max={limits.medicine_cap ?? 3}
+                  onChange={(v) => setMedicine(Number(v || 0))}
+                />
+              </Field>
+            </Grid>
+            <KeyValue
+              items={[
+                {
+                  key: "stone",
+                  label: t("fight.form.stone"),
+                  value: t("fight.form.stoneNever"),
+                },
+              ]}
+            />
+            {stage ? (
+              <ActionButton
+                action={submitAct}
+                label={t("fight.form.submit")}
+                tone="primary"
+                values={{
+                  stage,
+                  times: Number(times),
+                  medicine: Number(medicine),
+                  session_id: control.session_id ?? null,
+                }}
+                confirm={t("fight.confirmSubmit")}
+                onError={(e) => setActionError(e?.message || "")}
+              />
+            ) : (
+              <Text>{t("fight.form.pickStage")}</Text>
+            )}
+          </Stack>
+        ) : null}
+
+        {canSubmit && pending && confirmAct && pending.intent_id ? (
+          <Stack gap={8}>
+            <Divider />
+            <Text>{t("fight.pending.title")}</Text>
+            <KeyValue
+              items={[
+                { key: "p_stage", label: t("fight.form.stage"), value: pending.stage || "-" },
+                { key: "p_times", label: t("fight.form.times"), value: String(pending.times ?? 1) },
+                { key: "p_med", label: t("fight.form.medicine"), value: String(pending.medicine ?? 0) },
+                {
+                  key: "p_exp",
+                  label: t("fight.pending.expires"),
+                  value: `${pending.expires_in_s ?? 0}s`,
+                },
+              ]}
+            />
+            <Toolbar>
+              <ToolbarGroup>
+                <ActionButton
+                  action={confirmAct}
+                  label={t("fight.pending.approve")}
+                  tone="primary"
+                  args={{ intent_id: pending.intent_id, decision: "approve" }}
+                  onError={(e) => setActionError(e?.message || "")}
+                />
+                <ActionButton
+                  action={confirmAct}
+                  label={t("fight.pending.reject")}
+                  args={{ intent_id: pending.intent_id, decision: "reject" }}
+                  onError={(e) => setActionError(e?.message || "")}
+                />
+              </ToolbarGroup>
+            </Toolbar>
+          </Stack>
+        ) : null}
+
+        <Divider />
+        <Text>{t("fight.progress.title")}</Text>
+        {runningJob || task?.active ? (
+          <Stack gap={8}>
+            <Progress label={runningJob?.stage || task?.stage || "-"} value={progressPct} />
+            {task?.stop_pending ? (
+              <StatusBadge tone="warning" label={t("fight.progress.stopping")} />
+            ) : null}
+            <KeyValue
+              items={[
+                {
+                  key: "battles",
+                  label: t("fight.progress.battles"),
+                  value: `${battlesDone} / ${timesTarget}`,
+                },
+                {
+                  key: "med",
+                  label: t("fight.progress.medicine"),
+                  value: `${medUsed} / ${medCap}`,
+                },
+                {
+                  key: "sanity",
+                  label: t("fight.progress.sanity"),
+                  value:
+                    activeFight?.sanity_before !== null && activeFight?.sanity_before !== undefined
+                      ? String(activeFight.sanity_before)
+                      : "-",
+                },
+                {
+                  key: "elapsed",
+                  label: t("fight.progress.elapsed"),
+                  value: `${Math.round(task?.elapsed_s ?? 0)}s`,
+                },
+              ]}
+            />
+          </Stack>
+        ) : (
+          <EmptyState title={t("fight.progress.idle")} />
+        )}
+
+        {stopAct && busy ? (
+          <Stack gap={6}>
+            <Toolbar>
+              <ToolbarGroup>
+                <ActionButton
+                  action={stopAct}
+                  label={t("fight.stop.all")}
+                  tone="danger"
+                  args={{ scope: "all" }}
+                  confirm={t("fight.stop.confirm")}
+                  onError={(e) => setActionError(e?.message || "")}
+                />
+                <ActionButton
+                  action={stopAct}
+                  label={t("fight.stop.current")}
+                  tone="danger"
+                  args={{ scope: "current" }}
+                  onError={(e) => setActionError(e?.message || "")}
+                />
+              </ToolbarGroup>
+            </Toolbar>
+            <Tip>{t("fight.stop.currentHint")}</Tip>
+          </Stack>
+        ) : null}
+
+        {allJobs.length > 0 ? (
+          <Stack gap={6}>
+            <Divider />
+            <Text>{t("fight.queue.title")}</Text>
+            <DataTable
+              columns={[
+                { key: "stage", label: t("fight.queue.colStage") },
+                { key: "times", label: t("fight.queue.colTimes") },
+                { key: "medicine", label: t("fight.queue.colMedicine") },
+                { key: "stateLabel", label: t("fight.queue.colState") },
+                { key: "origin", label: t("fight.queue.colOrigin") },
+              ]}
+              rows={allJobs.map((j, idx) => ({
+                key: j.job_id || String(idx),
+                stage: j.stage || "-",
+                times: String(j.times ?? 1),
+                medicine: String(j.medicine ?? 0),
+                stateLabel: stateText[j.state || ""] || j.state || "-",
+                origin: j.origin || "manual",
+              }))}
+            />
+          </Stack>
+        ) : null}
+
+        <Divider />
+        <Text>{t("fight.events.title")}</Text>
+        {recentEvents.length > 0 ? (
+          <List
+            items={recentEvents.map((ev, idx) => ({
+              key: `${ev.job_id || "e"}-${ev.at || idx}-${idx}`,
+              text: `${ev.stage || "-"} · ${ev.phase || ""}${ev.what ? ` (${ev.what})` : ""}${
+                typeof ev.battles_done === "number" ? ` · ${ev.battles_done}` : ""
+              }`,
+            }))}
+          />
+        ) : (
+          <Text>{t("fight.events.empty")}</Text>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
 export default function CompanionPanel(props: PluginSurfaceProps<CompanionDashboardState>) {
   const { t, state, config } = props
   const safeState = state || {}
@@ -110,6 +474,7 @@ export default function CompanionPanel(props: PluginSurfaceProps<CompanionDashbo
   const stage = safeState.stage_analysis || null
   const roguelike = safeState.roguelike_advice || null
   const memory = safeState.memory || {}
+  const control = safeState.control || {}
 
   const rawConfig = (config?.value || {}) as { arknights?: ArknightsConfigSection }
   const arknightsCfg = rawConfig.arknights || {}
@@ -160,7 +525,10 @@ export default function CompanionPanel(props: PluginSurfaceProps<CompanionDashbo
               <StatCard label={t("overview.engineState")} value={stateLabel} />
               <StatCard label={t("overview.device")} value={deviceLabel} />
               <StatCard label={t("overview.lastStage")} value={memory.last_stage || "-"} />
-              <StatCard label={t("overview.mode")} value={t("overview.modeReadonly")} />
+              <StatCard
+                label={t("overview.mode")}
+                value={control.control_enabled ? t("overview.modeControl") : t("overview.modeReadonly")}
+              />
             </Grid>
 
             {engine.state_text ? <Text>{engine.state_text}</Text> : null}
@@ -188,6 +556,8 @@ export default function CompanionPanel(props: PluginSurfaceProps<CompanionDashbo
             ) : null}
           </Stack>
         </Card>
+
+        <FightControlCard {...props} />
 
         <Card title={t("screenshot.cardTitle")}>
           {screenshot ? (

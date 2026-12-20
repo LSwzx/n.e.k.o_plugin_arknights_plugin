@@ -5,7 +5,8 @@
 * 只做「线程 → 事件循环」与「call_id → Future」两件事；
 * 所有超时、取消、迟到事件的处置都在本类，外部看不到线程；
 * **不推进 EngineState，不出文案，不碰 ctypes**（C 调用全部经由 ``wrapper``）；
-* 只读白名单的第一层守卫在本类（runtime 再防一层）。
+* 只读白名单的第一层守卫在本类（runtime 再防一层）；第二档「操控任务」
+  （``CONTROL_TASK_SPECS``，含 ``StartUp`` / ``CloseDown`` / ``Fight``）独立成表，与只读白名单完全隔离。
 
 三条结构性事实（决定了本文件的形状）
 ------------------------------------
@@ -35,7 +36,10 @@ import asyncio
 import enum
 import json
 import logging
+import re
 import threading
+import time
+import uuid
 from collections import deque
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -51,14 +55,37 @@ from .errors import (
     CaptureTimeout,
     EngineError,
     EngineNotReady,
+    TaskBusy,
+    TaskChainFailed,
+    TaskEngineError,
+    TaskInterrupted,
+    TaskLinkLost,
+    TaskMedicineOverCap,
     TaskNotAllowed,
+    TaskParamsInvalid,
+    TaskRejected,
+    TaskSanityInsufficient,
+    TaskStageNotAllowed,
+    TaskTimeout,
     Win32AttachFailed,
     Win32AttachTimeout,
     Win32WindowNotFound,
 )
+from .fight import (
+    FIGHT_DEADLINE_CAP_S,
+    FIGHT_MEDICINE_CAP,
+    FIGHT_RUNTIME_GUARDS,
+    FIGHT_STAGE_ALLOWLIST,
+    FIGHT_STALL_S,
+    FightAccumulator,
+    FightRequest,
+    FightSummary,
+    build_fight_params,
+)
 from .wrapper import (
     PNG_SIGNATURE,
     AsstHandle,
+    AsstMsg,
     AsyncCallId,
     MaaCallError,
     MaaCallStatus,
@@ -70,6 +97,18 @@ logger = logging.getLogger(__name__)
 __all__ = [
     "READONLY_TASK_TYPES",
     "ALLOWED_DEBUG_MODES",
+    "ALLOWED_CLIENT_TYPES",
+    "ControlTaskSpec",
+    "CONTROL_TASK_SPECS",
+    "TASK_SETTLE_GRACE_S",
+    "TASK_STOP_GRACE_S",
+    "TASK_STOP_PENDING_TTL_S",
+    "TASK_STALL_POLL_S",
+    "TaskPhase",
+    "TaskEvent",
+    "TaskResult",
+    "FightRequest",
+    "FightSummary",
     "ResolutionStatus",
     "LinkState",
     "Resolution",
@@ -96,6 +135,144 @@ READONLY_TASK_TYPES: Final[frozenset[str]] = frozenset({
 
 ALLOWED_DEBUG_MODES: Final[frozenset[str]] = frozenset({"ocr"})
 """``Debug`` 任务只允许 OCR 模式。其它 mode 可能触发游戏内交互，必须拒。"""
+
+# --- 第二档：操控试金石（独立成表，与 READONLY_TASK_TYPES 完全隔离） ---
+ALLOWED_CLIENT_TYPES: Final[frozenset[str]] = frozenset({"Official"})
+"""与 ``runtime.SUPPORTED_CLIENT_SCOPE="cn-official"`` 对齐。"""
+
+
+@dataclass(frozen=True, slots=True)
+class ControlTaskSpec:
+    """操控任务规格：参数与超时硬编码，调用方不得覆盖。"""
+
+    task_type: str
+    risk: str                              # "low" | "disruptive" | "consumes_sanity"
+    deadline_s: float                      # 整轮硬上限
+    stall_s: float                         # 连续无任务事件多久算卡死
+    fixed_params: Mapping[str, Any]        # 写死的参数，调用方不能覆盖
+    adb_only: bool = False
+    needs_confirm: bool = False
+    params_kind: str = ""                  # "" | "fight"
+    forward_client_type: bool = True
+
+
+CONTROL_TASK_SPECS: Final[Mapping[str, ControlTaskSpec]] = {
+    "StartUp": ControlTaskSpec(
+        "StartUp",
+        "low",
+        90.0,
+        45.0,
+        {"enable": True, "start_game_enabled": False},
+    ),
+    "CloseDown": ControlTaskSpec(
+        "CloseDown",
+        "disruptive",
+        30.0,
+        20.0,
+        {"enable": True},
+        adb_only=True,
+        needs_confirm=True,
+    ),
+    "Fight": ControlTaskSpec(
+        "Fight",
+        "consumes_sanity",
+        FIGHT_DEADLINE_CAP_S,
+        FIGHT_STALL_S,
+        {},
+        adb_only=True,
+        needs_confirm=True,
+        params_kind="fight",
+        forward_client_type=False,
+    ),
+}
+TASK_SETTLE_GRACE_S: Final[float] = 2.0      # 终态后等 AllTasksCompleted 的最长时间
+TASK_IDLE_GRACE_S: Final[float] = 1.5        # AllTasksCompleted 后等 AsstRunning 归零的最长时间
+TASK_IDLE_POLL_S: Final[float] = 0.05        # 轮询 AsstRunning 归零的间隔
+TASK_STOP_GRACE_S: Final[float] = 3.0        # AsstStop 后等 TaskChainStopped 的最长时间
+TASK_STOP_PENDING_TTL_S: Final[float] = 30.0
+TASK_STALL_POLL_S: Final[float] = 1.0
+_STAGE_RE: Final[re.Pattern[str]] = re.compile(r"[A-Za-z0-9_@.\-]{1,64}")
+_CONN_WHATS: Final[frozenset[str]] = frozenset({
+    "Connected",
+    "Reconnected",
+    "Reconnecting",
+    "Disconnect",
+    "UuidGot",
+    "ResolutionGot",
+    "ResolutionError",
+    "ScreencapFailed",
+    "TouchModeNotAvailable",
+    "ConnectFailed",
+})
+
+
+class TaskPhase(enum.Enum):
+    """插件侧任务生命周期阶段。"""
+
+    QUEUED = "queued"
+    STARTED = "started"
+    SUBTASK = "subtask"
+    PROGRESS = "progress"
+    RECONNECTING = "reconnecting"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    STOPPING = "stopping"
+    STOPPED = "stopped"
+    LINK_LOST = "link_lost"
+    ALL_DONE = "all_done"
+
+
+@dataclass(frozen=True, slots=True)
+class TaskEvent:
+    """回传给 ``on_status`` 的结构化任务状态事件（不含 MAA 自由原文）。"""
+
+    run_id: str
+    task_type: str
+    task_id: int
+    phase: TaskPhase
+    stage: str
+    elapsed_s: float
+    msg: int
+    detail: Mapping[str, Any]
+
+
+@dataclass(frozen=True, slots=True)
+class TaskResult:
+    """一次操控任务的成功/主动停止结果（失败统一抛 ``task.*`` 异常）。"""
+
+    run_id: str
+    task_type: str
+    task_id: int
+    status: str                            # "succeeded" | "stopped"
+    stage: str
+    elapsed_s: float
+    events: int
+    all_completed_seen: bool
+    stop_confirmed: bool | None
+    fight: FightSummary | None = None
+
+
+@dataclass(slots=True)
+class _TaskRun:
+    """仅 adapter 内部使用的在飞任务上下文。"""
+
+    run_id: str
+    task_type: str
+    spec: ControlTaskSpec
+    on_status: Callable[[TaskEvent], None] | None
+    started_at: float
+    last_event_at: float
+    future: asyncio.Future[tuple[str, Mapping[str, Any]]]
+    stopped_evt: asyncio.Event
+    all_done_evt: asyncio.Event
+    task_id: int = 0
+    stage: str = ""
+    events: int = 0
+    stop_requested: bool = False
+    all_completed_seen: bool = False
+    gate_held: bool = False
+    fight: FightAccumulator | None = None
+    guard_reason: str = ""
 
 STATE_ABSENT: Final[str] = "absent"
 """``EngineState`` 七态之一（adapter 不能 import runtime：runtime 会 import adapter，成环）。
@@ -258,6 +435,7 @@ class MaaAdapter:
     ) -> None:
         self._wrapper = wrapper
         self._handle = int(handle or 0)
+        self._closed = False
         self._connect_timeout = float(connect_timeout)
         self._capture_timeout = float(capture_timeout)
         self._resolution_grace = float(resolution_grace)
@@ -293,6 +471,15 @@ class MaaAdapter:
         # （它们在 _dispatch 里按 call_id 就被丢弃了）。
         self._last_error: EngineError | None = None
         self._error_seq = 0
+
+        # --- 操控任务单飞状态（threading.Lock 免疫宿主多代一次性事件循环） ---
+        self._run: _TaskRun | None = None
+        self._run_gate = threading.Lock()
+        self._stop_pending_run_id = ""
+        self._stop_pending_task_id = 0
+        self._stop_pending_until = 0.0
+        self._last_task: TaskResult | None = None
+        self._task_events_foreign = 0
 
     # --- 生命周期 ---
     def bind_loop(self) -> asyncio.AbstractEventLoop:
@@ -341,6 +528,16 @@ class MaaAdapter:
             except RuntimeError:
                 # 旧 loop 已关闭：连 call_soon 都进不去，只能取消，等超时兜底。
                 slot.future.cancel()
+        run = self._run
+        if run is not None:
+            self._stop_quiet()
+            self._mark_stop_pending(run)
+            if not run.future.done():
+                try:
+                    run.future.cancel()
+                except RuntimeError:
+                    pass
+            self._release_run(run)
 
     def on_event(self, handler: EventHandler) -> UNSUBSCRIBE:
         """订阅全部事件（供 runtime 观察 InternalError / InitFailed / Destroyed）。"""
@@ -357,8 +554,18 @@ class MaaAdapter:
         return unsubscribe
 
     async def aclose(self) -> None:
-        """取消全部挂起 Future、清空队列。**不**调 ``AsstDestroy``（那是 runtime 的事）。"""
+        """先吊销本地句柄并标 closed，再取消全部挂起 Future、清空队列。
+
+        **不**调 ``AsstDestroy``（那是 runtime 的事），但必须在唤醒等待者之前撤销
+        ``self._handle``，防止被取消的 ``run_task`` 协程在 ``runtime.destroy()``
+        销毁原生句柄的同时并发调用 ``AsstStop``。
+        """
         with self._lock:
+            self._closed = True
+            self._handle = 0
+            self._stop_pending_run_id = ""
+            self._stop_pending_task_id = 0
+            self._stop_pending_until = 0.0
             slots = list(self._pending.values())
             self._pending.clear()
             self._inbox.clear()
@@ -367,6 +574,12 @@ class MaaAdapter:
             slot.abandoned = True
             if not slot.future.done():
                 slot.future.cancel()
+        run = self._run
+        if run is not None and not run.future.done():
+            try:
+                run.future.cancel()
+            except RuntimeError:
+                pass
 
     # --- 连接 ---
     async def connect(
@@ -707,6 +920,668 @@ class MaaAdapter:
         params = json.dumps({"mode": mode}) if task_type == "Debug" else "{}"
         return self._wrapper.append_task(self._handle, task_type, params)
 
+    # --- 第二档：操控试金石任务（先预检、先登记、再发号） ---
+    @property
+    def task_active(self) -> bool:
+        """当前是否有操控任务在飞。"""
+        return self._run is not None
+
+    @property
+    def task_stop_pending(self) -> bool:
+        """是否仍处于未确认停止的锁窗内（或锁窗到期但原生任务仍在运行）。"""
+        if self._closed or not self._stop_pending_run_id:
+            return False
+        if time.monotonic() < self._stop_pending_until:
+            return True
+        if self._handle:
+            try:
+                if self._wrapper.is_running(self._handle) is True:
+                    return True
+            except MaaCallError:
+                pass
+        self._stop_pending_run_id = ""
+        self._stop_pending_task_id = 0
+        self._stop_pending_until = 0.0
+        return False
+
+    @property
+    def task_busy(self) -> bool:
+        """任务在飞或处于未确认停止锁窗时返回 ``True``（供 runtime 互斥 capture/connect）。"""
+        return self._run is not None or self.task_stop_pending
+
+    def task_snapshot(self) -> dict[str, Any]:
+        """操控任务诊断快照（闭集标量，不含 MAA 原文或本地路径）。"""
+        run = self._run
+        stop_pending = self.task_stop_pending
+        last = self._last_task
+        last_dict: dict[str, Any] | None = None
+        if last is not None:
+            last_dict = {
+                "run_id": last.run_id,
+                "task_type": last.task_type,
+                "task_id": last.task_id,
+                "status": last.status,
+                "stage": last.stage,
+                "elapsed_s": round(last.elapsed_s, 3),
+                "events": last.events,
+                "all_completed_seen": last.all_completed_seen,
+                "stop_confirmed": last.stop_confirmed,
+            }
+            if last.fight is not None:
+                last_dict["fight"] = {
+                    "battles_done": last.fight.battles_done,
+                    "medicine_used": last.fight.medicine_used,
+                    "stop_reason": last.fight.stop_reason,
+                }
+        elapsed = 0.0
+        if run is not None and self._loop is not None:
+            try:
+                elapsed = max(0.0, self._loop.time() - run.started_at)
+            except Exception:  # noqa: BLE001
+                elapsed = 0.0
+        return {
+            "active": run is not None,
+            "run_id": run.run_id if run is not None else "",
+            "task_type": run.task_type if run is not None else "",
+            "task_id": run.task_id if run is not None else 0,
+            "stage": run.stage if run is not None else "",
+            "elapsed_s": round(elapsed, 3),
+            "events": run.events if run is not None else 0,
+            "stop_pending": stop_pending,
+            "fight": run.fight.snapshot() if (run is not None and run.fight is not None) else None,
+            "last": last_dict,
+        }
+
+    def _validate_control_task(
+        self,
+        task_type: str,
+        client_type: str,
+        confirm: bool,
+        mode: str,
+        *,
+        fight: FightRequest | None = None,
+    ) -> ControlTaskSpec:
+        """P3 白名单与参数预检（0 次 C 调用）。"""
+        spec = CONTROL_TASK_SPECS.get(task_type)
+        if spec is None:
+            raise self._fault(
+                TaskNotAllowed(task_type=task_type, allowlist=sorted(CONTROL_TASK_SPECS))
+            )
+        if client_type not in ALLOWED_CLIENT_TYPES:
+            raise self._fault(
+                TaskParamsInvalid(task_type=task_type, reason="bad_client_type")
+            )
+        if spec.needs_confirm and not confirm:
+            raise self._fault(
+                TaskParamsInvalid(task_type=task_type, reason="confirm_required")
+            )
+        if spec.adb_only and str(mode or "adb").strip().lower() == "win32":
+            raise self._fault(
+                TaskParamsInvalid(task_type=task_type, reason="mode_unsupported")
+            )
+        if spec.params_kind == "fight":
+            if not isinstance(fight, FightRequest):
+                raise self._fault(
+                    TaskParamsInvalid(task_type=task_type, reason="fight_params_required")
+                )
+            try:
+                FightRequest.parse(
+                    fight.stage,
+                    fight.times,
+                    fight.medicine,
+                    task_type=task_type,
+                )
+            except EngineError as exc:
+                raise self._fault(exc) from None
+        elif fight is not None:
+            raise self._fault(
+                TaskParamsInvalid(task_type=task_type, reason="unexpected_fight_params")
+            )
+        return spec
+
+    def _preflight_run(self, task_type: str) -> None:
+        """P4 链路、健康、单飞与 AsstRunning 预检（0 次 append/start 调用）。"""
+        if not self._handle:
+            raise self._fault(EngineNotReady(state=STATE_ABSENT, required=("handle",)))
+        if self._link is LinkState.DISCONNECTED:
+            raise self._fault(
+                TaskLinkLost(
+                    task_type=task_type,
+                    run_id="",
+                    why=self._link_reason,
+                    phase="preflight",
+                )
+            )
+        if self._link is LinkState.RECONNECTING:
+            raise self._fault(
+                TaskBusy(task_type=task_type, reason="link_reconnecting", active_run_id="")
+            )
+        if not self.is_healthy():
+            raise self._fault(
+                TaskLinkLost(
+                    task_type=task_type,
+                    run_id="",
+                    why="AsstConnected=false",
+                    phase="preflight",
+                )
+            )
+        if self._run is not None:
+            raise self._fault(
+                TaskBusy(
+                    task_type=task_type,
+                    reason="run_active",
+                    active_run_id=self._run.run_id,
+                )
+            )
+        if self.task_stop_pending:
+            raise self._fault(
+                TaskBusy(
+                    task_type=task_type,
+                    reason="stop_pending",
+                    active_run_id=self._stop_pending_run_id,
+                )
+            )
+        try:
+            running = self._wrapper.is_running(self._handle)
+        except MaaCallError:
+            running = None
+        if running is True:
+            raise self._fault(
+                TaskBusy(task_type=task_type, reason="engine_running", active_run_id="")
+            )
+
+    async def run_task(
+        self,
+        task_type: str,
+        *,
+        client_type: str = "Official",
+        confirm: bool = False,
+        mode: str = "adb",
+        fight: FightRequest | None = None,
+        on_status: Callable[[TaskEvent], None] | None = None,
+        deadline_s: float | None = None,
+    ) -> TaskResult:
+        """下发并等待一个白名单操控任务，回传结构化状态与终态结果。"""
+        self.bind_loop()
+        spec = self._validate_control_task(task_type, client_type, confirm, mode, fight=fight)
+        self._preflight_run(task_type)
+        if not self._run_gate.acquire(blocking=False):
+            active_id = self._run.run_id if self._run is not None else ""
+            raise self._fault(
+                TaskBusy(task_type=task_type, reason="run_active", active_run_id=active_id)
+            )
+        loop = self._loop
+        assert loop is not None
+        now = loop.time()
+        run = _TaskRun(
+            run_id=uuid.uuid4().hex[:8],
+            task_type=task_type,
+            spec=spec,
+            on_status=on_status,
+            started_at=now,
+            last_event_at=now,
+            future=loop.create_future(),
+            stopped_evt=asyncio.Event(),
+            all_done_evt=asyncio.Event(),
+            gate_held=True,
+            fight=FightAccumulator(fight) if fight is not None else None,
+        )
+        # 必须先登记 self._run 再 append/start（此后到 await 之前无 await，不会让出事件循环）。
+        self._run = run
+        if spec.params_kind == "fight":
+            assert fight is not None
+            params_dict = build_fight_params(fight)
+        else:
+            params_dict = dict(spec.fixed_params)
+            if spec.forward_client_type:
+                params_dict["client_type"] = client_type
+        params = json.dumps(
+            params_dict,
+            ensure_ascii=False,
+            separators=(",", ":"),
+        )
+        eff_deadline = (
+            deadline_s
+            if deadline_s is not None
+            else (fight.deadline_s() if fight is not None else None)
+        )
+        try:
+            task_id = self._wrapper.append_task(self._handle, task_type, params)
+            if task_id <= 0:
+                raise self._fault(
+                    TaskRejected(task_type=task_type, reason="append_returned_0")
+                )
+            run.task_id = task_id
+            self._emit_task(run, TaskPhase.QUEUED, -1)
+            if not self._wrapper.start(self._handle):
+                self._stop_quiet()
+                raise self._fault(
+                    TaskBusy(task_type=task_type, reason="start_rejected", active_run_id="")
+                )
+            verdict = await self._wait_run(run, eff_deadline)
+            return await self._conclude(run, verdict)
+        except asyncio.CancelledError:
+            if not self._closed:
+                self._stop_quiet()
+                self._mark_stop_pending(run)
+            raise
+        finally:
+            self._release_run(run)
+
+    async def stop_task(self, reason: str = "user") -> bool:
+        """主动停止当前在飞任务（无任务返回 ``False``；有任务则发 ``AsstStop`` 并等确认）。"""
+        self.bind_loop()
+        run = self._run
+        if run is None:
+            return False
+        logger.debug("stop_task requested (run_id=%s, reason=%s)", run.run_id, reason)
+        await self._request_stop(run)
+        return True
+
+    async def _wait_run(
+        self,
+        run: _TaskRun,
+        deadline_s: float | None,
+    ) -> tuple[str, Mapping[str, Any]]:
+        loop = self._loop
+        assert loop is not None
+        effective_deadline = float(deadline_s if deadline_s is not None else run.spec.deadline_s)
+        hard = run.started_at + effective_deadline
+        while True:
+            now = loop.time()
+            rem_hard = hard - now
+            if rem_hard <= 0:
+                await self._timeout(run, "deadline", effective_deadline)
+            stalled = now - run.last_event_at
+            rem_stall = run.spec.stall_s - stalled
+            if rem_stall <= 0:
+                await self._timeout(run, "stall", run.spec.stall_s)
+            step = max(0.01, min(rem_hard, rem_stall, TASK_STALL_POLL_S))
+            try:
+                return await asyncio.wait_for(asyncio.shield(run.future), step)
+            except (asyncio.TimeoutError, TimeoutError):
+                continue
+
+    def _mark_stop_pending(self, run: _TaskRun) -> None:
+        """登记停止待确认锁窗，防止 AsstStop 返回后旧任务链仍在跑时立即下发新任务。"""
+        self._stop_pending_run_id = run.run_id
+        self._stop_pending_task_id = run.task_id
+        self._stop_pending_until = time.monotonic() + TASK_STOP_PENDING_TTL_S
+
+    async def _request_stop(self, run: _TaskRun) -> bool:
+        run.stop_requested = True
+        self._emit_task(run, TaskPhase.STOPPING, -1)
+        self._stop_quiet()
+        try:
+            await asyncio.wait_for(run.stopped_evt.wait(), TASK_STOP_GRACE_S)
+            return True
+        except (asyncio.TimeoutError, TimeoutError):
+            self._mark_stop_pending(run)
+            return False
+
+    async def _timeout(self, run: _TaskRun, kind: str, timeout_s: float) -> None:
+        stop_confirmed = await self._request_stop(run)
+        raise self._fault(
+            TaskTimeout(
+                task_type=run.task_type,
+                run_id=run.run_id,
+                task_id=run.task_id,
+                timeout_s=timeout_s,
+                kind=kind,
+                stage=run.stage,
+                stop_confirmed=stop_confirmed,
+            )
+        )
+
+    def _stop_quiet(self) -> None:
+        if self._closed or not self._handle:
+            return
+        try:
+            self._wrapper.stop_tasks(self._handle)
+        except MaaCallError:
+            logger.debug("stop_tasks raised during quiet stop", exc_info=True)
+
+    async def _wait_native_idle(self) -> None:
+        """在 ``AllTasksCompleted`` 后做有界等待，直至 ``AsstRunning`` 归零。
+
+        MaaCore v6.22.0 在任务收尾后有约 500ms 延迟才清空 ``m_running``；若不等待，
+        串行队列的下一个 Fight 任务会撞上 ``TaskBusy(engine_running)`` 并误触发 fail-stop。
+        """
+        if self._closed or not self._handle:
+            return
+        loop = self._loop
+        if loop is None:
+            return
+        deadline = loop.time() + max(0.0, float(TASK_IDLE_GRACE_S))
+        while not self._closed and self._handle:
+            try:
+                running = self._wrapper.is_running(self._handle)
+            except MaaCallError:
+                return
+            if running is not True:
+                return
+            rem = deadline - loop.time()
+            if rem <= 0:
+                return
+            await asyncio.sleep(min(TASK_IDLE_POLL_S, rem))
+
+    async def _settle(self, run: _TaskRun) -> None:
+        if not (run.all_completed_seen or run.all_done_evt.is_set()):
+            try:
+                await asyncio.wait_for(run.all_done_evt.wait(), TASK_SETTLE_GRACE_S)
+            except (asyncio.TimeoutError, TimeoutError):
+                pass
+        await self._wait_native_idle()
+
+    async def _conclude(
+        self,
+        run: _TaskRun,
+        verdict: tuple[str, Mapping[str, Any]],
+    ) -> TaskResult:
+        kind, info = verdict
+        loop = self._loop
+        elapsed = max(0.0, (loop.time() - run.started_at) if loop is not None else 0.0)
+        if kind == "guard_trip":
+            await self._request_stop(run)
+            reason = str(info.get("reason") or run.guard_reason or "")
+            acc = run.fight
+            if reason == "stage_mismatch":
+                raise self._fault(
+                    TaskStageNotAllowed(
+                        task_type=run.task_type,
+                        stage=acc.observed_stage if acc is not None else "",
+                        reason="runtime_mismatch",
+                        allowlist=sorted(FIGHT_STAGE_ALLOWLIST),
+                    )
+                )
+            used = (acc.medicine_used + acc.expiring_used) if acc is not None else 0
+            requested = acc.req.medicine if acc is not None else 0
+            raise self._fault(
+                TaskMedicineOverCap(
+                    task_type=run.task_type,
+                    requested=requested,
+                    cap=FIGHT_MEDICINE_CAP,
+                    used=used,
+                    phase="runtime",
+                )
+            )
+        if kind == "completed":
+            await self._settle(run)
+            fight_summary: FightSummary | None = None
+            if run.fight is not None:
+                fight_summary = run.fight.summary(outcome="completed")
+                if fight_summary.battles_done == 0 and fight_summary.saw_sanity_prompt:
+                    raise self._fault(
+                        TaskSanityInsufficient(
+                            task_type=run.task_type,
+                            run_id=run.run_id,
+                            stage=fight_summary.stage,
+                            sanity_before=fight_summary.sanity_before,
+                        )
+                    )
+            result = TaskResult(
+                run_id=run.run_id,
+                task_type=run.task_type,
+                task_id=run.task_id,
+                status="succeeded",
+                stage=run.stage,
+                elapsed_s=elapsed,
+                events=run.events,
+                all_completed_seen=run.all_completed_seen,
+                stop_confirmed=None,
+                fight=fight_summary,
+            )
+            self._last_task = result
+            return result
+        if kind == "chain_error":
+            await self._settle(run)
+            raise self._fault(
+                TaskChainFailed(
+                    task_type=run.task_type,
+                    run_id=run.run_id,
+                    task_id=run.task_id,
+                    stage=run.stage,
+                    elapsed_s=elapsed,
+                )
+            )
+        if kind == "stopped":
+            if run.stop_requested:
+                fight_summary = (
+                    run.fight.summary(outcome="stopped") if run.fight is not None else None
+                )
+                result = TaskResult(
+                    run_id=run.run_id,
+                    task_type=run.task_type,
+                    task_id=run.task_id,
+                    status="stopped",
+                    stage=run.stage,
+                    elapsed_s=elapsed,
+                    events=run.events,
+                    all_completed_seen=run.all_completed_seen,
+                    stop_confirmed=True,
+                    fight=fight_summary,
+                )
+                self._last_task = result
+                return result
+            raise self._fault(
+                TaskInterrupted(
+                    task_type=run.task_type,
+                    run_id=run.run_id,
+                    task_id=run.task_id,
+                    stage=run.stage,
+                )
+            )
+        if kind == "link_lost":
+            self._stop_quiet()
+            self._mark_stop_pending(run)
+            raise self._fault(
+                TaskLinkLost(
+                    task_type=run.task_type,
+                    run_id=run.run_id,
+                    why=self._link_reason,
+                    phase="running",
+                )
+            )
+        msg_code = int(info.get("msg", AsstMsg.INTERNAL_ERROR))
+        why = str(info.get("why", ""))
+        raise self._fault(
+            TaskEngineError(
+                task_type=run.task_type,
+                run_id=run.run_id,
+                msg=msg_code,
+                why=why,
+            )
+        )
+
+    def _release_run(self, run: _TaskRun) -> None:
+        if self._run is run:
+            self._run = None
+        if run.gate_held:
+            run.gate_held = False
+            try:
+                self._run_gate.release()
+            except RuntimeError:
+                pass
+
+    def _resolve_task(
+        self,
+        run: _TaskRun,
+        kind: str,
+        info: Mapping[str, Any],
+    ) -> None:
+        if not run.future.done():
+            run.future.set_result((kind, dict(info)))
+
+    def _emit_task(
+        self,
+        run: _TaskRun,
+        phase: TaskPhase,
+        msg: int,
+        *,
+        detail: Mapping[str, Any] | None = None,
+    ) -> None:
+        cb = run.on_status
+        if cb is None:
+            return
+        loop = self._loop
+        elapsed = max(0.0, (loop.time() - run.started_at) if loop is not None else 0.0)
+        evt = TaskEvent(
+            run_id=run.run_id,
+            task_type=run.task_type,
+            task_id=run.task_id,
+            phase=phase,
+            stage=run.stage,
+            elapsed_s=elapsed,
+            msg=int(msg),
+            detail=dict(detail) if detail else {},
+        )
+        try:
+            cb(evt)
+        except BaseException:  # noqa: BLE001 - K4: 回调方故障不得打断事件派发
+            self._dispatch_errors += 1
+            logger.debug("task on_status callback raised", exc_info=True)
+
+    def _observe_task(self, event: MaaEvent) -> None:
+        """在 ``_observe`` 末尾消费任务相关回调（读 ``event.raw`` 顶层字段）。"""
+        run = self._run
+        msg = int(event.msg)
+        raw = event.raw
+
+        # 无活跃任务时：仅用于清理 stop_pending
+        if run is None:
+            if self._stop_pending_run_id:
+                if msg == AsstMsg.TASK_CHAIN_STOPPED:
+                    tid = raw.get("taskid")
+                    if self._stop_pending_task_id == 0 or tid == self._stop_pending_task_id:
+                        self._stop_pending_run_id = ""
+                        self._stop_pending_task_id = 0
+                        self._stop_pending_until = 0.0
+                elif msg == AsstMsg.ALL_TASKS_COMPLETED:
+                    finished = raw.get("finished_tasks")
+                    if isinstance(finished, list) and (
+                        self._stop_pending_task_id == 0 or self._stop_pending_task_id in finished
+                    ):
+                        self._stop_pending_run_id = ""
+                        self._stop_pending_task_id = 0
+                        self._stop_pending_until = 0.0
+            return
+
+        loop = self._loop
+        now = loop.time() if loop is not None else run.last_event_at
+
+        # 1) 连接类事件按 what 判
+        if event.what == "Disconnect":
+            run.last_event_at = now
+            run.events += 1
+            self._emit_task(run, TaskPhase.LINK_LOST, msg, detail={"why_code": "disconnect"})
+            self._resolve_task(run, "link_lost", {})
+            return
+        if event.what == "Reconnecting":
+            run.last_event_at = now
+            run.events += 1
+            self._emit_task(run, TaskPhase.RECONNECTING, msg)
+            return
+        if event.what == "Reconnected":
+            run.last_event_at = now
+            run.events += 1
+            return
+
+        # 2) 引擎致命错误（仅在有任务时处理，且排除连接类 what 以免误伤旧测试默认 msg=0/1）
+        if msg in (AsstMsg.INTERNAL_ERROR, AsstMsg.INIT_FAILED) and event.what not in _CONN_WHATS:
+            run.last_event_at = now
+            run.events += 1
+            self._emit_task(run, TaskPhase.FAILED, msg, detail={"why_code": f"msg_{msg}"})
+            self._resolve_task(run, "engine_error", {"msg": msg, "why": str(raw.get("why") or "")})
+            return
+        if msg == AsstMsg.DESTROYED:
+            run.last_event_at = now
+            run.events += 1
+            self._emit_task(run, TaskPhase.FAILED, msg, detail={"why_code": "destroyed"})
+            self._resolve_task(run, "engine_error", {"msg": msg, "why": "destroyed"})
+            return
+
+        # 3) AllTasksCompleted (msg=3)：按 finished_tasks 匹配
+        if msg == AsstMsg.ALL_TASKS_COMPLETED:
+            finished_raw = raw.get("finished_tasks")
+            finished = [x for x in finished_raw if isinstance(x, int) and not isinstance(x, bool)] if isinstance(finished_raw, list) else []
+            if run.task_id not in finished:
+                self._task_events_foreign += 1
+                return
+            run.last_event_at = now
+            run.events += 1
+            run.all_completed_seen = True
+            run.all_done_evt.set()
+            self._emit_task(run, TaskPhase.ALL_DONE, msg, detail={"finished": finished})
+            # 若 TaskChainCompleted 丢失，AllTasksCompleted 作为兜底终态
+            self._resolve_task(run, "completed", {})
+            return
+
+        # 4) TaskChain* / SubTask* (10000..10004, 20000..20004)：按 taskid 精确匹配
+        if msg not in (
+            AsstMsg.TASK_CHAIN_ERROR,
+            AsstMsg.TASK_CHAIN_START,
+            AsstMsg.TASK_CHAIN_COMPLETED,
+            AsstMsg.TASK_CHAIN_EXTRA_INFO,
+            AsstMsg.TASK_CHAIN_STOPPED,
+            AsstMsg.SUB_TASK_ERROR,
+            AsstMsg.SUB_TASK_START,
+            AsstMsg.SUB_TASK_COMPLETED,
+            AsstMsg.SUB_TASK_EXTRA_INFO,
+            AsstMsg.SUB_TASK_STOPPED,
+        ):
+            return
+
+        tid = raw.get("taskid")
+        if not isinstance(tid, int) or isinstance(tid, bool) or tid != run.task_id:
+            self._task_events_foreign += 1
+            return
+
+        run.last_event_at = now
+        run.events += 1
+
+        if msg == AsstMsg.TASK_CHAIN_START:
+            self._emit_task(run, TaskPhase.STARTED, msg)
+        elif msg in (AsstMsg.SUB_TASK_START, AsstMsg.SUB_TASK_COMPLETED, AsstMsg.SUB_TASK_ERROR):
+            subtask = str(raw.get("subtask") or "")
+            cand: str | None = None
+            if subtask == "ProcessTask":
+                details = raw.get("details")
+                if isinstance(details, Mapping):
+                    raw_cand = details.get("task")
+                    if isinstance(raw_cand, str) and _STAGE_RE.fullmatch(raw_cand):
+                        cand = raw_cand
+                        run.stage = cand
+            if run.fight is not None:
+                if msg == AsstMsg.SUB_TASK_ERROR:
+                    run.fight.on_subtask_error(subtask)
+                elif cand is not None:
+                    run.fight.on_process_task(cand)
+            self._emit_task(run, TaskPhase.SUBTASK, msg, detail={"subtask": subtask[:32]})
+        elif msg == AsstMsg.SUB_TASK_EXTRA_INFO and run.fight is not None:
+            what = event.what or ""
+            progress, guard = run.fight.on_extra(what, event.details)
+            if progress is not None:
+                self._emit_task(run, TaskPhase.PROGRESS, msg, detail=progress)
+            if guard and FIGHT_RUNTIME_GUARDS:
+                run.guard_reason = guard
+                self._emit_task(
+                    run,
+                    TaskPhase.FAILED,
+                    msg,
+                    detail={"why_code": f"guard_{guard}"},
+                )
+                self._resolve_task(run, "guard_trip", {"reason": guard})
+        elif msg == AsstMsg.TASK_CHAIN_COMPLETED:
+            self._emit_task(run, TaskPhase.COMPLETED, msg)
+            self._resolve_task(run, "completed", {})
+        elif msg == AsstMsg.TASK_CHAIN_ERROR:
+            self._emit_task(run, TaskPhase.FAILED, msg, detail={"why_code": "chain_error"})
+            self._resolve_task(run, "chain_error", {})
+        elif msg == AsstMsg.TASK_CHAIN_STOPPED:
+            run.stopped_evt.set()
+            self._emit_task(run, TaskPhase.STOPPED, msg)
+            self._resolve_task(run, "stopped", {})
+
     # --- 健康与统计 ---
     def is_healthy(self) -> bool:
         """``wrapper.is_connected(handle)`` —— 同步、无锁、不依赖事件。
@@ -907,6 +1782,9 @@ class MaaAdapter:
             why = event.raw.get("why") or event.details.get("why")
             if isinstance(why, str) and why:
                 self._connect_failed_why = why
+
+        if self._run is not None or self._stop_pending_run_id:
+            self._observe_task(event)
 
     def _set_resolution(self, resolution: Resolution) -> None:
         self._resolution = resolution

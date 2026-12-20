@@ -17,6 +17,7 @@ from __future__ import annotations
 import ctypes
 import struct
 import zlib
+from typing import Any
 
 NULL_SIZE_DEFAULT = (1 << 64) - 1
 
@@ -140,6 +141,8 @@ class FakeMaaCore:
         connected_returns: int = 1,
         start_returns: int = 1,
         stop_returns: int = 1,
+        running_returns: int = 0,
+        start_hook: Any = None,
         append_task_returns: int = 1,
         instance_option_returns: int = 1,
         destroy_delay: float = 0.0,
@@ -159,6 +162,8 @@ class FakeMaaCore:
         self.connected_returns = connected_returns
         self.start_returns = start_returns
         self.stop_returns = stop_returns
+        self.running_returns = running_returns
+        self.start_hook = start_hook
         self.append_task_returns = append_task_returns
         self.instance_option_returns = instance_option_returns
         # 模拟"AsstDestroy 会 join 三条内部线程、可能长时间阻塞"（R20 用）
@@ -169,6 +174,7 @@ class FakeMaaCore:
         self.loaded_resource_parents: list[str] = []
         self.user_dirs: list[str] = []
         self.appended_tasks: list[str] = []
+        self.appended_params: list[str] = []
         self.destroyed_handles: list = []
         self.connection_extras: list[tuple[str, str]] = []
         self.connect_configs: list[str] = []
@@ -257,7 +263,8 @@ class FakeMaaCore:
         # 一条安全断言被静默降级成"读代码的人相信它是这样"。
         fn("AsstStop", self._asst_stop)
         fn("AsstAppendTask", self._asst_append_task)
-        fn("AsstStart", lambda h: self.start_returns)
+        fn("AsstStart", self._asst_start)
+        fn("AsstRunning", self._asst_running)
         fn("AsstSetConnectionExtras", self._asst_set_connection_extras)
         fn("AsstSetInstanceOption", self._asst_set_instance_option)
         fn("AsstLog", lambda level, msg: self._log("AsstLog"))
@@ -322,7 +329,18 @@ class FakeMaaCore:
     def _asst_append_task(self, handle, task_type, params):
         self._log("AsstAppendTask")
         self.appended_tasks.append(_as_text(task_type))
+        self.appended_params.append(_as_text(params))
         return self.append_task_returns
+
+    def _asst_start(self, handle):
+        self._log("AsstStart")
+        if callable(self.start_hook):
+            self.start_hook(handle)
+        return self.start_returns
+
+    def _asst_running(self, handle):
+        self._log("AsstRunning")
+        return self.running_returns
 
     def _asst_set_connection_extras(self, name, value):
         self._log("AsstSetConnectionExtras")

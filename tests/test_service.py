@@ -543,6 +543,75 @@ def _samples() -> list[tuple[str, Any]]:
         "win32.mode_requires_reload",
         E.Win32ModeRequiresReload(current_mode="adb", requested_mode="win32"),
     ))
+    out.append((
+        "task.params_invalid",
+        E.TaskParamsInvalid(task_type="StartUp", reason="bad_client_type"),
+    ))
+    out.append((
+        "task.busy",
+        E.TaskBusy(task_type="StartUp", reason="run_active", active_run_id="abcd1234"),
+    ))
+    out.append((
+        "task.rejected",
+        E.TaskRejected(task_type="StartUp", reason="append_returned_0"),
+    ))
+    out.append((
+        "task.chain_error",
+        E.TaskChainFailed(task_type="StartUp", run_id="abcd1234", task_id=1, stage="StartUpBegin", elapsed_s=2.5),
+    ))
+    out.append((
+        "task.timeout",
+        E.TaskTimeout(
+            task_type="StartUp",
+            run_id="abcd1234",
+            task_id=1,
+            timeout_s=90.0,
+            kind="deadline",
+            stage="StartUpBegin",
+            stop_confirmed=True,
+        ),
+    ))
+    out.append((
+        "task.link_lost",
+        E.TaskLinkLost(task_type="StartUp", run_id="abcd1234", why="device disconnected", phase="running"),
+    ))
+    out.append((
+        "task.engine_error",
+        E.TaskEngineError(task_type="StartUp", run_id="abcd1234", msg=0, why="internal"),
+    ))
+    out.append((
+        "task.interrupted",
+        E.TaskInterrupted(task_type="StartUp", run_id="abcd1234", task_id=1, stage="StartUpBegin"),
+    ))
+    out.append((
+        "task.stage_not_allowed",
+        E.TaskStageNotAllowed(
+            task_type="Fight",
+            stage="H7-4",
+            reason="not_in_allowlist",
+            allowlist=("1-7", "CE-5"),
+        ),
+    ))
+    out.append((
+        "task.medicine_over_cap",
+        E.TaskMedicineOverCap(task_type="Fight", requested=5, cap=3, used=0, phase="preflight"),
+    ))
+    out.append((
+        "task.queue_full",
+        E.TaskQueueFull(task_type="Fight", pending=3, max_pending=3),
+    ))
+    out.append((
+        "task.sanity_insufficient",
+        E.TaskSanityInsufficient(task_type="Fight", run_id="abcd1234", stage="1-7", sanity_before=5),
+    ))
+    out.append((
+        "task.confirm_pending",
+        E.TaskConfirmPending(task_type="Fight", expires_in_s=88),
+    ))
+    out.append((
+        "task.confirm_expired",
+        E.TaskConfirmExpired(task_type="Fight", reason="expired", ttl_s=120),
+    ))
     return out
 
 
@@ -590,6 +659,20 @@ _ACTION_RULES: dict[str, tuple[tuple[str, ...], ...]] = {
     "win32.attach_failed": (("win32_screencap_method",), ("arknights_reconnect",)),
     "win32.attach_timeout": (("win32_screencap_method",), ("arknights_reconnect",)),
     "win32.mode_requires_reload": (("重载",),),
+    "task.params_invalid": (("白名单",),),
+    "task.busy": (("等它结束",),),
+    "task.rejected": (("arknights_status",),),
+    "task.chain_error": (("主界面", "弹窗"),),
+    "task.timeout": (("确认画面",),),
+    "task.link_lost": (("arknights_reconnect",),),
+    "task.engine_error": (("arknights_status",), ("重试",)),
+    "task.interrupted": (("确认后再试",),),
+    "task.stage_not_allowed": (("1-7",), ("别的关我不接",)),
+    "task.medicine_over_cap": (("上限",), ("源石",)),
+    "task.queue_full": (("arknights_fight_probe",), ("cancel",)),
+    "task.sanity_insufficient": (("理智",), ("源石",)),
+    "task.confirm_pending": (("确认",), ("不要重复",)),
+    "task.confirm_expired": (("重新发起",), ("有效",)),
 }
 
 #: S02 的**负向**锁：这些词一旦出现就说明归因猜错了。
@@ -606,8 +689,9 @@ _FORBIDDEN_WORDS: dict[str, tuple[str, ...]] = {
 _VISIBILITY_OVERRIDE: dict[str, tuple[str, ...]] = {
     "adb.disconnected": ("chat", "hud"),
     "win32.window_gone": ("chat", "hud"),
+    "task.link_lost": ("chat", "hud"),
 }
-#: §3.5.1「ai_behavior」列（以及 Win32 需要即时响应的码）
+#: §3.5.1「ai_behavior」列（以及 Win32 / Task 需要即时响应的码）
 _RESPOND_CODES = frozenset({
     "adb.address_missing",
     "adb.connect_timeout",
@@ -620,6 +704,14 @@ _RESPOND_CODES = frozenset({
     "win32.attach_failed",
     "win32.attach_timeout",
     "win32.mode_requires_reload",
+    "task.params_invalid",
+    "task.chain_error",
+    "task.timeout",
+    "task.link_lost",
+    "task.engine_error",
+    "task.stage_not_allowed",
+    "task.medicine_over_cap",
+    "task.sanity_insufficient",
 })
 #: §3.5.1「priority」列，逐码抄下来；带 kind 的码只在**表里显式点名**的地方例外。
 _PRIORITY: dict[str, int] = {
@@ -652,6 +744,20 @@ _PRIORITY: dict[str, int] = {
     "win32.attach_failed": 4,
     "win32.attach_timeout": 4,
     "win32.mode_requires_reload": 4,
+    "task.params_invalid": 6,
+    "task.busy": 3,
+    "task.rejected": 4,
+    "task.chain_error": 4,
+    "task.timeout": 4,
+    "task.link_lost": 5,
+    "task.engine_error": 4,
+    "task.interrupted": 3,
+    "task.stage_not_allowed": 6,
+    "task.medicine_over_cap": 6,
+    "task.queue_full": 3,
+    "task.sanity_insufficient": 3,
+    "task.confirm_pending": 3,
+    "task.confirm_expired": 3,
     "guard.task_not_allowed": 6,
     "guard.engine_not_ready": 3,
 }
@@ -3320,7 +3426,7 @@ async def test_s33_config_schema_and_readonly_hosted_ui_panel():
                 f"字段 {key} 缺少 {i18n_field} 中英文文案"
             )
 
-    # 2) plugin.toml Hosted UI 声明：最小只读权限，无 action:call
+    # 2) plugin.toml Hosted UI 声明：只读展示 + 刷关操控动作（需 action:call）
     ui_cfg = manifest.get("plugin", {}).get("ui", {})
     assert ui_cfg.get("enabled") is True
     panels = ui_cfg.get("panel", [])
@@ -3329,7 +3435,7 @@ async def test_s33_config_schema_and_readonly_hosted_ui_panel():
     assert panel.get("id") == "companion"
     assert panel.get("entry") == "ui/panel.tsx"
     assert panel.get("context") == "dashboard"
-    assert panel.get("permissions") == ["state:read", "config:read"]
+    assert panel.get("permissions") == ["state:read", "config:read", "action:call"]
 
     # 3) ui/panel.tsx 仅从 @neko/plugin-ui 导入，且全部 t(...) key 在 zh-CN / en 中存在
     tsx_path = PLUGIN_ROOT / "ui" / "panel.tsx"

@@ -15,11 +15,11 @@
     "captured_at": "2026-12-19 18:30:00",
     "width": 1280,
     "height": 720,
-    "format": "PNG",
+    "format": "png",
     "bytes": 245760,
     "delivery": "upload",
     "url": null,
-    "mime": "image/jpeg",
+    "mime": "image/png",
     "pushed": true,
     "summary": "示例截图元数据：主界面 / 作战准备画面（静态页不渲染外部图片 URL）"
   },
@@ -31,9 +31,9 @@
       "优先保证代理指挥稳定不漏怪，避免单核干员技力轴漂移。",
       "批量刷取时注意理智药上限与源石保护（本插件固定源石 = 0）。"
     ],
-    "suggested_entry": "arknights_fight_probe",
+    "suggested_entry": "arknights_analyze_stage",
     "ocr_ok": false,
-    "ocr_error_code": null
+    "ocr_error_code": "ocr.not_wired"
   },
   "roguelike_advice": {
     "updated_at": "2026-12-19 18:20:00",
@@ -54,13 +54,13 @@
     "state": "ready"
   },
   "control": {
-    "control_enabled": false,
-    "fight_enabled": false,
+    "control_enabled": true,
+    "fight_enabled": true,
     "mode": "adb",
     "runtime_ready": true,
     "session_id": 1,
-    "can_submit": false,
-    "block_reason": "control_disabled",
+    "can_submit": true,
+    "block_reason": "",
     "limits": {
       "stages": ["1-7", "AP-5", "CA-5", "CE-5", "LS-5", "SK-5"],
       "times_max": 10,
@@ -80,10 +80,7 @@
         "origin": "panel",
         "run_id": "run00001",
         "error_code": "",
-        "cancel_reason": "",
-        "battles_done": 1,
-        "medicine_used": 0,
-        "stop_reason": ""
+        "cancel_reason": ""
       },
       "pending": [
         {
@@ -155,11 +152,13 @@
     "task": {
       "active": true,
       "run_id": "run00001",
+      "task_id": 101,
       "task_type": "Fight",
       "stage": "1-7",
       "elapsed_s": 74.5,
       "events": 6,
       "stop_pending": false,
+      "error_code": "",
       "fight": {
         "stage": "1-7",
         "times_requested": 3,
@@ -169,6 +168,22 @@
         "sanity_before": 124,
         "drop_errors": 0,
         "observed_stage": ""
+      },
+      "last": {
+        "run_id": "run00000",
+        "task_type": "Fight",
+        "status": "succeeded",
+        "stage": "1-7",
+        "fight": {
+          "stage": "1-7",
+          "times_requested": 2,
+          "battles_done": 2,
+          "medicine_used": 0,
+          "expiring_used": 0,
+          "sanity_before": 136,
+          "drop_errors": 0,
+          "observed_stage": ""
+        }
       }
     },
     "recent_intents": [
@@ -182,11 +197,11 @@
       }
     ],
     "events": [
-      {"at": 1766139900, "job_id": "demo0001", "phase": "started", "what": "", "stage": "1-7"},
-      {"at": 1766139912, "job_id": "demo0001", "phase": "progress", "what": "SanityBeforeStage", "stage": "1-7", "current_sanity": 124},
-      {"at": 1766139960, "job_id": "demo0001", "phase": "progress", "what": "StageDrops", "stage": "1-7", "battles_done": 1},
-      {"at": 1766139965, "job_id": "demo0001", "phase": "progress", "what": "FightTimes", "stage": "1-7", "battles_done": 1},
-      {"at": 1766139970, "job_id": "demo0000", "phase": "completed", "what": "", "stage": "1-7", "battles_done": 2, "medicine_used": 0}
+      {"at": 1797675900, "job_id": "demo0000", "phase": "completed", "what": "", "stage": "1-7", "battles_done": 2, "medicine_used": 0},
+      {"at": 1797676100, "job_id": "demo0001", "phase": "started", "what": "", "stage": "1-7"},
+      {"at": 1797676112, "job_id": "demo0001", "phase": "progress", "what": "SanityBeforeStage", "stage": "1-7", "current_sanity": 124},
+      {"at": 1797676160, "job_id": "demo0001", "phase": "progress", "what": "StageDrops", "stage": "1-7", "battles_done": 1},
+      {"at": 1797676165, "job_id": "demo0001", "phase": "progress", "what": "FightTimes", "stage": "1-7"}
     ]
   }
 }
