@@ -8,12 +8,16 @@ from __future__ import annotations
 import html
 from typing import Any
 
+from ..maa.award import AWARD_OPTION_LABELS, AWARD_OPTION_ORDER
 from .fight_intent import FightIntent
 
 __all__ = [
     "render_confirm_card",
     "render_resolved_card",
     "confirm_card_actions",
+    "render_award_confirm_card",
+    "render_award_resolved_card",
+    "award_card_actions",
 ]
 
 _CARD_CSS = (
@@ -87,4 +91,66 @@ def render_resolved_card(intent: FightIntent, headline: str) -> tuple[str, str]:
         "</div>"
     )
     summary = f"刷关申请（{intent.request.stage} × {times} 把）：{headline}"
+    return body_html, summary
+
+
+def award_card_actions(intent_id: str) -> dict[str, Any]:
+    """返回领奖确认卡片的按钮动作映射（仅 ``approve`` / ``reject`` 两项）。"""
+    return {
+        "approve": {
+            "entry": "arknights_award_confirm",
+            "args": {"intent_id": intent_id, "decision": "approve"},
+        },
+        "reject": {
+            "entry": "arknights_award_confirm",
+            "args": {"intent_id": intent_id, "decision": "reject"},
+        },
+    }
+
+
+def _award_labels_text(intent: FightIntent) -> str:
+    opts = tuple(getattr(intent.request, "options", ()) or ())
+    labels = [AWARD_OPTION_LABELS[k] for k in AWARD_OPTION_ORDER if k in opts and k in AWARD_OPTION_LABELS]
+    return "、".join(labels) if labels else AWARD_OPTION_LABELS["award"]
+
+
+def render_award_confirm_card(intent: FightIntent, *, ttl_s: float) -> tuple[str, str, str]:
+    """渲染待确认领奖卡片，返回 ``(html, css, summary)``。"""
+    labels_raw = _award_labels_text(intent)
+    labels_html = html.escape(labels_raw, quote=True)
+    ttl_int = max(1, int(ttl_s))
+
+    body_html = (
+        '<div class="ak-card">'
+        '<div class="ak-title">领奖确认（需玩家点确认）</div>'
+        '<div class="ak-meta">'
+        f"勾选项目：<strong>{labels_html}</strong><br/>"
+        "不含限定池免费单抽（recruit 固定关闭） · 仅 ADB"
+        "</div>"
+        f'<div class="ak-note">{ttl_int} 秒内有效、只能点一次。</div>'
+        '<div class="ak-actions">'
+        '<button class="ak-btn ak-btn-ok" data-neko-action="approve">确认开始领奖</button>'
+        '<button class="ak-btn ak-btn-no" data-neko-action="reject">取消</button>'
+        "</div>"
+        "</div>"
+    )
+    summary = f"领奖确认：{labels_raw}（不含免费单抽，需玩家点确认）"
+    return body_html, _CARD_CSS, summary
+
+
+def render_award_resolved_card(intent: FightIntent, headline: str) -> tuple[str, str]:
+    """渲染已处理领奖卡片（无按钮），返回 ``(html, summary)``。"""
+    labels_raw = _award_labels_text(intent)
+    labels_html = html.escape(labels_raw, quote=True)
+    safe_headline = html.escape(str(headline), quote=True)
+
+    body_html = (
+        '<div class="ak-card">'
+        f'<div class="ak-title">{safe_headline}</div>'
+        '<div class="ak-meta">'
+        f"勾选项目：{labels_html} · 仅 ADB"
+        "</div>"
+        "</div>"
+    )
+    summary = f"领奖申请（{labels_raw}）：{headline}"
     return body_html, summary

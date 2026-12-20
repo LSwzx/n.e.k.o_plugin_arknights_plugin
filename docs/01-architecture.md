@@ -2006,8 +2006,8 @@ async def execute_automation(req: AutomationRequest) -> AutomationOutcome: ...
 
 三层判定顺序不可换：形状 → 白名单 → "本版本仍不执行"。
 
-* 写任务（Fight / Infrast / Recruit / Mall / Award / Roguelike / Copilot…）在**第二层**
-  就返回 ``task_not_allowed``，函数体里没有任何 adapter 引用 ——
+* 写任务（Infrast / Recruit / Mall / Roguelike / Copilot…，以及只读占位通路中的 Fight / Award）在**第二层**
+  就返回 ``task_not_allowed``，函数体里没有任何 adapter 引用（`Fight` 与 `Award` 仅经独立操控通路放行） ——
   所以"进 adapter 之前被拒"是**结构上成立**的，不是靠自觉；
 * 合法的只读三类也返回 ``not_implemented``：真正的只读执行链路
   （``append_readonly_task`` + 结果回收）本轮没接，接了才是越界；
@@ -2499,7 +2499,7 @@ PROVISION_CODES: Final[frozenset[ErrorCode]] = frozenset({
 ## 9. 本轮**不做**的事（防止范围蔓延）
 
 - 不实现 `execute_automation` 的**执行**（`logic.py` 只做白名单拒绝 + `not_implemented` 结果；不接 `append_readonly_task`。后续增量新增的实验性操控路径 `arknights_task_probe` / `arknights_fight_probe` / `arknights_fight_ui_submit` / `arknights_fight_ui_stop` / `arknights_fight_confirm` 均走 `CONTROL_TASK_SPECS` + `adapter.run_task`，默认关闭且不暴露为 `llm_tool`；对话模型仅可通过 `arknights_request_fight` 发起待玩家点击确认的卡片申请，不直接入队）。
-- 不实现 MAA 的 `Infrast` / `Recruit` / `Mall` / `Award` / `Roguelike` / `Copilot` 等任务链；只读白名单由 `TaskNotAllowed` 双层守住；`Fight` 仅经独立操控通路放行，并受关卡白名单、理智药上限、硬锁 `stone=0`、会话代际绑定与运行期熔断约束。
+- 不实现 MAA 的 `Infrast` / `Recruit` / `Mall` / `Roguelike` / `Copilot` 等任务链；只读白名单由 `TaskNotAllowed` 双层守住；`Fight` 与 `Award` 仅经独立操控通路放行（`Fight` 受关卡白名单、理智药上限、硬锁 `stone=0`、会话代际绑定与运行期熔断约束；`Award` 受 `control_enabled + award_enabled` 双门禁、选项白名单且不含 `recruit`、单槽追踪与双向互斥约束）。
 - 不写 `tests/`（归 `neko-tdd`），本文只提供可断言对象（§2 的码表、§3 的签名、§3.4.2 的迁移表、§3.5.1 的映射表）。
 - 不写 `plugin.toml`（字段依赖 G2 实测结论）。
 - 不引入任何第三方依赖（下载器用标准库 `urllib.request`，见 `provision.atomic_download`；**不引入 `httpx`/`requests`**——本插件唯一的联网行为是发版固定的一次性下载，用标准库更少攻击面）。

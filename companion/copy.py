@@ -606,6 +606,41 @@ def render_error(
             ))
         return parts
 
+    if exc.code is ErrorCode.TASK_BUSY and (
+        getattr(exc, "reason", "") == "award_running"
+        or getattr(exc, "task_type", "") == "Award"
+    ):
+        reason_val = str(getattr(exc, "reason", "") or "")
+        if reason_val == "award_running":
+            parts.append(_text("当前正在执行领奖任务，没法同时做「{task_type}」喵".format_map(fields)))
+            parts.append(_text("等领奖走完，或到领奖面板点「停止领奖」后再试。"))
+        elif reason_val == "fight_queue_busy":
+            parts.append(_text("刷关队列正在运行或排队中，暂时不能开始领奖喵"))
+            parts.append(_text("等刷关结束，或先在刷关面板停止刷关后再试。"))
+        else:
+            parts.append(_text("引擎正在忙，暂时不能开始领奖喵"))
+            parts.append(_text("等当前任务或重连结束后再试。"))
+        return parts
+
+    if exc.code is ErrorCode.TASK_PARAMS_INVALID and getattr(exc, "task_type", "") == "Award":
+        reason_val = str(getattr(exc, "reason", "") or "")
+        if reason_val == "mode_unsupported":
+            parts.append(_text("领奖功能目前只支持 ADB 模式，Win32 PC 端暂不支持喵"))
+            parts.append(_text("如需使用自动领奖，请切回 ADB 模式并重载插件。"))
+        elif reason_val == "award_option_not_allowed":
+            parts.append(_text("领奖参数里有未放行的项目喵（不含限定池免费单抽 recruit）"))
+            parts.append(_text("仅支持 award / mail / orundum / mining / specialaccess。"))
+        elif reason_val == "award_nothing_selected":
+            parts.append(_text("至少要勾选一项领奖内容才能开始喵"))
+            parts.append(_text("请在 award / mail / orundum / mining / specialaccess 中至少选一项。"))
+        elif reason_val == "award_option_not_bool":
+            parts.append(_text("领奖选项的值必须是布尔值（true / false）喵"))
+            parts.append(_text("请检查传入的勾选参数后再试。"))
+        else:
+            parts.append(_text("领奖参数不对（{reason}），我没下发喵".format_map(fields)))
+            parts.append(_text("确认领奖选项和确认标志后再试。"))
+        return parts
+
     if exc.code is ErrorCode.TASK_STAGE_NOT_ALLOWED and getattr(exc, "reason", "") == "runtime_mismatch":
         parts.append(_text(
             "运行中识别到关卡偏离目标（「{stage}」），已立即急停喵".format_map(fields)
@@ -620,15 +655,31 @@ def render_error(
         parts.append(_text("确认当前理智与药量状态后再决定是否继续；源石我一律不碰。"))
         return parts
 
+    if exc.code is ErrorCode.TASK_CONFIRM_PENDING and getattr(exc, "task_type", "") == "Award":
+        parts.append(_text(
+            "已经有一张领奖确认卡在等玩家点了喵（还剩 {expires_in_s} 秒）".format_map(fields)
+        ))
+        parts.append(_text("先让玩家确认或取消那一张；不要重复发起，也不要替玩家点确认。"))
+        return parts
+
     if exc.code is ErrorCode.TASK_CONFIRM_EXPIRED:
         expired_reason = str(getattr(exc, "reason", "") or "")
+        is_award = getattr(exc, "task_type", "") == "Award"
         if expired_reason == "panel_session_changed":
             parts.append(_text("设备会话已切换，本次面板提交被拦下了喵"))
-            parts.append(_text("请先刷新刷关面板确认当前设备，再重新提交。"))
+            panel_name = "领奖面板" if is_award else "刷关面板"
+            parts.append(_text(f"请先刷新{panel_name}确认当前设备，再重新提交。"))
             return parts
         if expired_reason == "session_changed":
-            parts.append(_text("设备会话已切换，这张刷关确认卡已经失效了喵"))
-            parts.append(_text("确认当前设备连接正常后，想刷的话请让我重新发起一张。"))
+            card_name = "领奖确认卡" if is_award else "刷关确认卡"
+            parts.append(_text(f"设备会话已切换，这张{card_name}已经失效了喵"))
+            parts.append(_text("确认当前设备连接正常后，想做的话请让我重新发起一张。"))
+            return parts
+        if is_award:
+            parts.append(_text("这张领奖确认卡已经失效了喵"))
+            parts.append(_text(
+                "确认卡只在 {ttl_s} 秒内有效、只能点一次；想领奖的话请让我重新发起一张。".format_map(fields)
+            ))
             return parts
 
     copy = _copy_for(exc)

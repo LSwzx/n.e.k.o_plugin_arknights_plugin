@@ -2,6 +2,7 @@ import {
   ActionButton,
   Alert,
   Card,
+  Checkbox,
   DataTable,
   Divider,
   EmptyState,
@@ -82,11 +83,14 @@ type MemoryView = {
 type ControlView = {
   control_enabled?: boolean
   fight_enabled?: boolean
+  award_enabled?: boolean
   mode?: string
   runtime_ready?: boolean
   session_id?: number | null
   can_submit?: boolean
   block_reason?: string
+  award_can_submit?: boolean
+  award_block_reason?: string
   limits?: {
     stages?: string[]
     times_max?: number
@@ -94,6 +98,39 @@ type ControlView = {
     queue_max_pending?: number
     intent_ttl_s?: number
   }
+  award_limits?: {
+    options?: string[]
+    default_options?: string[]
+    intent_ttl_s?: number
+  }
+}
+
+type AwardJobView = {
+  job_id?: string
+  options?: string[]
+  state?: string
+  origin?: string
+  run_id?: string
+  error_code?: string
+  cancel_reason?: string
+  started_at?: number
+  finished_at?: number
+}
+
+type AwardView = {
+  job?: AwardJobView | null
+  recent?: AwardJobView[]
+  pending_intent?: {
+    intent_id?: string
+    options?: string[]
+    expires_in_s?: number
+  } | null
+  recent_intents?: Array<{
+    options?: string[]
+    state?: string
+    resolved_reason?: string
+    job_id?: string
+  }>
 }
 
 type FightJobView = {
@@ -129,6 +166,7 @@ type FightView = {
   }
   task?: {
     active?: boolean
+    task_type?: string
     stage?: string
     elapsed_s?: number
     stop_pending?: boolean
@@ -158,6 +196,7 @@ type CompanionDashboardState = {
   memory?: MemoryView
   control?: ControlView
   fight?: FightView
+  award?: AwardView
 }
 
 type ArknightsConfigSection = {
@@ -243,7 +282,8 @@ function FightControlCard(props: PluginSurfaceProps<CompanionDashboardState>) {
   const blockMsg = blocked[control.block_reason || ""] || t("fight.blocked.control")
 
   const runningJob = queue.running || null
-  const activeFight = task?.fight || null
+  const isFightTask = task?.task_type === "Fight"
+  const activeFight = isFightTask ? (task?.fight || null) : null
   const battlesDone = activeFight?.battles_done ?? runningJob?.battles_done ?? 0
   const timesTarget = Math.max(1, activeFight?.times_requested ?? runningJob?.times ?? 1)
   const medUsed = activeFight?.medicine_used ?? runningJob?.medicine_used ?? 0
@@ -360,7 +400,7 @@ function FightControlCard(props: PluginSurfaceProps<CompanionDashboardState>) {
 
         <Divider />
         <Text>{t("fight.progress.title")}</Text>
-        {runningJob || task?.active ? (
+        {runningJob || (isFightTask && task?.active) ? (
           <Stack gap={8}>
             <Progress label={runningJob?.stage || task?.stage || "-"} value={progressPct} />
             {task?.stop_pending ? (
@@ -466,6 +506,244 @@ function FightControlCard(props: PluginSurfaceProps<CompanionDashboardState>) {
   )
 }
 
+function AwardControlCard(props: PluginSurfaceProps<CompanionDashboardState>) {
+  const { t, state, actions, api } = props
+  const safeState = state || {}
+  const control = safeState.control || {}
+  const award = safeState.award || {}
+  const task = safeState.fight?.task || null
+  const limits = control.award_limits || {}
+  const allowOptions = Array.isArray(limits.options) && limits.options.length > 0
+    ? limits.options
+    : ["award", "mail", "orundum", "mining", "specialaccess"]
+
+  const [optAward, setOptAward] = useLocalState<boolean>("award.opt.award", true)
+  const [optMail, setOptMail] = useLocalState<boolean>("award.opt.mail", false)
+  const [optOrundum, setOptOrundum] = useLocalState<boolean>("award.opt.orundum", false)
+  const [optMining, setOptMining] = useLocalState<boolean>("award.opt.mining", false)
+  const [optSpecial, setOptSpecial] = useLocalState<boolean>("award.opt.specialaccess", false)
+  const [actionError, setActionError] = useLocalState<string>("award.actionError", "")
+
+  const runningJob = award.job || null
+  const recentList = Array.isArray(award.recent) ? award.recent : []
+  const pendingIntent = award.pending_intent || null
+  const isAwardTask = task?.task_type === "Award"
+  const isBusy = Boolean(runningJob || (isAwardTask && task?.active) || pendingIntent)
+
+  useEffect(() => {
+    if (!isBusy || typeof setInterval !== "function") return
+    const timer = setInterval(() => {
+      try {
+        void api?.refresh?.()
+      } catch {
+        // ignore polling error
+      }
+    }, 3000)
+    return () => {
+      if (typeof clearInterval === "function") clearInterval(timer)
+    }
+  }, [isBusy])
+
+  const submitAction: HostedAction | undefined = actions?.arknights_award_ui_submit
+  const confirmAction: HostedAction | undefined = actions?.arknights_award_confirm
+  const stopAction: HostedAction | undefined = actions?.arknights_award_ui_stop
+
+  const blocked: Record<string, string> = {
+    control_disabled: t("award.view.blocked.control"),
+    award_disabled: t("award.view.blocked.award"),
+    win32_unsupported: t("award.view.blocked.win32"),
+    not_ready: t("award.view.blocked.notReady"),
+    link_reconnecting: t("award.view.blocked.reconnecting"),
+    fight_busy: t("award.view.blocked.fightBusy"),
+    award_busy: t("award.view.blocked.awardBusy"),
+  }
+  const stateLabel: Record<string, string> = {
+    running: t("fight.state.running"),
+    succeeded: t("fight.state.succeeded"),
+    stopped: t("fight.state.stopped"),
+    failed: t("fight.state.failed"),
+    cancelled: t("fight.state.cancelled"),
+  }
+  const optionLabel = (k: string): string => t(`award.option.${k}`)
+
+  if (!submitAction && !stopAction && !confirmAction) {
+    return (
+      <Card title={t("award.view.cardTitle")}>
+        <Alert tone="warning" message={t("award.noActions")} />
+      </Card>
+    )
+  }
+
+  const canSubmit = control.award_can_submit === true
+  const blockMsg = blocked[control.award_block_reason || ""] || t("award.view.blocked.control")
+
+  const optState: Record<string, [boolean, (v: boolean) => void]> = {
+    award: [optAward, setOptAward],
+    mail: [optMail, setOptMail],
+    orundum: [optOrundum, setOptOrundum],
+    mining: [optMining, setOptMining],
+    specialaccess: [optSpecial, setOptSpecial],
+  }
+  const anySelected = allowOptions.some((k) => Boolean(optState[k]?.[0]))
+  const submitValues: Record<string, unknown> = {
+    award: allowOptions.includes("award") ? optAward : false,
+    mail: allowOptions.includes("mail") ? optMail : false,
+    orundum: allowOptions.includes("orundum") ? optOrundum : false,
+    mining: allowOptions.includes("mining") ? optMining : false,
+    specialaccess: allowOptions.includes("specialaccess") ? optSpecial : false,
+    session_id: control.session_id ?? null,
+  }
+
+  const allJobs: AwardJobView[] = [
+    ...(runningJob ? [runningJob] : []),
+    ...recentList,
+  ]
+
+  return (
+    <Card title={t("award.view.cardTitle")}>
+      <Stack gap={12}>
+        {!canSubmit ? <Alert tone="info" message={blockMsg} /> : null}
+        {actionError ? <Alert tone="warning" message={actionError} /> : null}
+
+        <Text>{t("award.form.title")}</Text>
+        <Grid cols={3} gap={8}>
+          {allowOptions.map((key) => {
+            const pair = optState[key]
+            if (!pair) return null
+            return (
+              <Checkbox
+                key={key}
+                label={optionLabel(key)}
+                checked={pair[0]}
+                onChange={(checked: boolean) => pair[1](checked)}
+              />
+            )
+          })}
+        </Grid>
+
+        {!anySelected ? <Tip text={t("award.form.pickOption")} /> : null}
+
+        <Toolbar>
+          <ToolbarGroup>
+            {submitAction ? (
+              <ActionButton
+                action={submitAction}
+                label={t("award.form.submit")}
+                tone="primary"
+                disabled={!canSubmit || !anySelected}
+                confirm={t("award.confirmSubmit")}
+                values={submitValues}
+                onError={(err: unknown) => setActionError(String(err || ""))}
+                onSuccess={() => setActionError("")}
+              />
+            ) : null}
+            {stopAction ? (
+              <ActionButton
+                action={stopAction}
+                label={t("award.stop.label")}
+                tone="danger"
+                disabled={!runningJob && !(isAwardTask && task?.active)}
+                confirm={t("award.stop.confirm")}
+                onError={(err: unknown) => setActionError(String(err || ""))}
+                onSuccess={() => setActionError("")}
+              />
+            ) : null}
+          </ToolbarGroup>
+        </Toolbar>
+
+        {pendingIntent && pendingIntent.intent_id && confirmAction ? (
+          <Stack gap={8}>
+            <Divider />
+            <Text>{t("award.pending.title")}</Text>
+            <KeyValue
+              items={[
+                {
+                  key: "options",
+                  label: t("award.view.optionList"),
+                  value: (pendingIntent.options || []).map(optionLabel).join(" / ") || "-",
+                },
+                {
+                  key: "expires",
+                  label: t("award.pending.expires"),
+                  value: `${pendingIntent.expires_in_s ?? 0}s`,
+                },
+              ]}
+            />
+            <Toolbar>
+              <ToolbarGroup>
+                <ActionButton
+                  action={confirmAction}
+                  label={t("award.pending.approve")}
+                  tone="primary"
+                  values={{ intent_id: pendingIntent.intent_id, decision: "approve" }}
+                  onError={(err: unknown) => setActionError(String(err || ""))}
+                  onSuccess={() => setActionError("")}
+                />
+                <ActionButton
+                  action={confirmAction}
+                  label={t("award.pending.reject")}
+                  tone="default"
+                  values={{ intent_id: pendingIntent.intent_id, decision: "reject" }}
+                  onError={(err: unknown) => setActionError(String(err || ""))}
+                  onSuccess={() => setActionError("")}
+                />
+              </ToolbarGroup>
+            </Toolbar>
+          </Stack>
+        ) : null}
+
+        <Divider />
+        {runningJob || (isAwardTask && task?.active) ? (
+          <Stack gap={8}>
+            {task?.stop_pending ? (
+              <StatusBadge tone="warning" label={t("fight.progress.stopping")} />
+            ) : null}
+            <KeyValue
+              items={[
+                {
+                  key: "options",
+                  label: t("award.view.optionList"),
+                  value: (runningJob?.options || []).map(optionLabel).join(" / ") || "-",
+                },
+                {
+                  key: "elapsed",
+                  label: t("fight.progress.elapsed"),
+                  value:
+                    typeof task?.elapsed_s === "number"
+                      ? `${Math.round(task.elapsed_s)}s`
+                      : "-",
+                },
+              ]}
+            />
+          </Stack>
+        ) : (
+          <Text>{t("award.view.idle")}</Text>
+        )}
+
+        <Divider />
+        <Text>{t("award.view.recent")}</Text>
+        {allJobs.length > 0 ? (
+          <DataTable
+            columns={[
+              { key: "options", label: t("award.view.optionList") },
+              { key: "state", label: t("fight.queue.colState") },
+              { key: "origin", label: t("fight.queue.colOrigin") },
+            ]}
+            rows={allJobs.map((j, idx) => ({
+              key: j.job_id || `award-${idx}`,
+              options: (j.options || []).map(optionLabel).join(" / ") || "-",
+              state: stateLabel[j.state || ""] || j.state || "-",
+              origin: j.origin || "panel",
+            }))}
+          />
+        ) : (
+          <Text>{t("award.view.idle")}</Text>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
 export default function CompanionPanel(props: PluginSurfaceProps<CompanionDashboardState>) {
   const { t, state, config } = props
   const safeState = state || {}
@@ -558,6 +836,7 @@ export default function CompanionPanel(props: PluginSurfaceProps<CompanionDashbo
         </Card>
 
         <FightControlCard {...props} />
+        <AwardControlCard {...props} />
 
         <Card title={t("screenshot.cardTitle")}>
           {screenshot ? (

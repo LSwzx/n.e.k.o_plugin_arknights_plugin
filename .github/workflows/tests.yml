@@ -4,7 +4,11 @@
 # 在 CI 里没有别人守。独立成文件是为了不被市场工具重新生成时覆盖。
 name: Tests
 
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read

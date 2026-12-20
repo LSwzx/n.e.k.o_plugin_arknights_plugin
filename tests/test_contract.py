@@ -7407,7 +7407,7 @@ def test_s28_unavailable_data_and_tool_descriptions_forbid_guessing():
         )
 
     for method, _entry_id, _timeout, must_be_tool, _must_be_hidden in _ENTRY_TABLE:
-        if not must_be_tool or method == "arknights_request_fight":
+        if not must_be_tool or method in ("arknights_request_fight", "arknights_request_award"):
             continue
         tool = _marks(getattr(cls, method)).get("llm_tool") or {}
         description = str(tool.get("description") or "")
@@ -7548,6 +7548,45 @@ class _TraceService:
 
     async def handle_fight_stop(self, *, scope: str = "all", **extra: Any) -> _TraceOutcome:
         return self._outcome("handle_fight_stop", scope=scope, **extra)
+
+    async def handle_award_request(
+        self,
+        *,
+        options: Any = None,
+        **extra: Any,
+    ) -> _TraceOutcome:
+        return self._outcome("handle_award_request", options=options, **extra)
+
+    async def handle_award_confirm(
+        self,
+        *,
+        intent_id: str = "",
+        decision: str = "",
+        **extra: Any,
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_award_confirm",
+            intent_id=intent_id,
+            decision=decision,
+            **extra,
+        )
+
+    async def handle_award_submit(
+        self,
+        *,
+        options: Any = None,
+        expected_session_id: int | None = None,
+        **extra: Any,
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_award_submit",
+            options=options,
+            expected_session_id=expected_session_id,
+            **extra,
+        )
+
+    async def handle_award_stop(self, **extra: Any) -> _TraceOutcome:
+        return self._outcome("handle_award_stop", **extra)
 
     async def handle_kb_status(self, **extra: Any) -> _TraceOutcome:
         return self._outcome("handle_kb_status", **extra)
@@ -8060,6 +8099,10 @@ _ENTRY_TABLE: tuple[tuple[str, str, int | None, bool, bool], ...] = (
     ("arknights_fight_confirm", "arknights_fight_confirm", 30, False, True),
     ("arknights_fight_ui_submit", "arknights_fight_ui_submit", 30, False, True),
     ("arknights_fight_ui_stop", "arknights_fight_ui_stop", 30, False, True),
+    ("arknights_request_award", "arknights_request_award", 30, True, True),
+    ("arknights_award_confirm", "arknights_award_confirm", 30, False, True),
+    ("arknights_award_ui_submit", "arknights_award_ui_submit", 30, False, True),
+    ("arknights_award_ui_stop", "arknights_award_ui_stop", 30, False, True),
     ("arknights_kb_status", "arknights_kb_status", 10, True, False),
     ("arknights_find_operator", "arknights_find_operator", 15, True, False),
     ("arknights_get_operator", "arknights_get_operator", 15, True, False),
@@ -8612,6 +8655,25 @@ _X07_CALLS: tuple[tuple[str, dict[str, Any], str, dict[str, Any]], ...] = (
         "handle_fight_stop",
         {"scope": "current"},
     ),
+    (
+        "arknights_request_award",
+        {"award": True, "mail": True},
+        "handle_award_request",
+        {"options": {"award": True, "mail": True}},
+    ),
+    (
+        "arknights_award_confirm",
+        {"intent_id": "award-intent-1", "decision": "approve"},
+        "handle_award_confirm",
+        {"intent_id": "award-intent-1", "decision": "approve"},
+    ),
+    (
+        "arknights_award_ui_submit",
+        {"award": True, "mail": False, "session_id": "9"},
+        "handle_award_submit",
+        {"options": {"award": True, "mail": False}, "expected_session_id": 9},
+    ),
+    ("arknights_award_ui_stop", {}, "handle_award_stop", {}),
     ("arknights_kb_status", {}, "handle_kb_status", {}),
     (
         "arknights_find_operator",
