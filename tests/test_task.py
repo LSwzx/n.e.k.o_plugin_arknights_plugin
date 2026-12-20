@@ -2636,6 +2636,9 @@ def test_tk40_frontend_static_contracts_and_action_ids():
         "arknights_award_ui_submit",
         "arknights_award_confirm",
         "arknights_award_ui_stop",
+        "arknights_roguelike_ui_submit",
+        "arknights_roguelike_confirm",
+        "arknights_roguelike_ui_stop",
     }
 
     plugin_mod = _load_plugin_module("tk40")
@@ -2674,10 +2677,11 @@ async def test_tk41_source_scan_no_bypass_and_pure_imports():
         "handle_task_probe",
         "_run_fight_job",
         "_run_award_job",
+        "_run_roguelike_job",
     }, f"意外 run_task 调用点：{run_task_callers}"
     assert submit_callers == {"_enqueue_fight"}, f"意外 _fight_queue.submit 调用点：{submit_callers}"
 
-    for rel in ("companion/fight_intent.py", "companion/cards.py", "maa/award.py"):
+    for rel in ("companion/fight_intent.py", "companion/cards.py", "maa/award.py", "maa/roguelike.py"):
         mod_tree = ast.parse((PLUGIN_ROOT / rel).read_text(encoding="utf-8"))
         for node in ast.walk(mod_tree):
             if isinstance(node, ast.Import):
@@ -3446,6 +3450,16 @@ async def test_tk55_dashboard_award_block_reasons_and_intent_isolation():
         assert ctx2["control"]["award_block_reason"] == "award_disabled"
         assert ctx2["award"]["pending_intent"] is None
 
+        # 肉鸽运行中时 award_block_reason 应为 roguelike_busy
+        RM = importlib.import_module("arknights_plugin.maa.roguelike")
+        cfg["award_enabled"] = True
+        rj = RM.RoguelikeJob(job_id="rg-tk55", request=RM.RoguelikeRequest.parse({"theme": "Phantom"}))
+        svc._roguelike_tracker.start(rj)
+        ctx3 = await svc.build_dashboard_context()
+        assert ctx3["control"]["award_block_reason"] == "roguelike_busy"
+        assert ctx3["control"]["award_can_submit"] is False
+        svc._roguelike_tracker.finish(rj, RM.RoguelikeJobState.SUCCEEDED)
+
 
 @case("TK56", "award", "entry_contracts")
 async def test_tk56_award_entry_decorators_schema_and_extra_kwargs_dropped():
@@ -3493,7 +3507,7 @@ def test_tk57_award_config_consistency_and_tracker_single_writer():
     manifest = tomllib.loads((PLUGIN_ROOT / "plugin.toml").read_text(encoding="utf-8"))["arknights"]
     example = tomllib.loads((PLUGIN_ROOT / "config.example.toml").read_text(encoding="utf-8"))["arknights"]
 
-    assert len(code_keys) == 18
+    assert len(code_keys) == 19
     assert code_keys == set(schema_props) == set(manifest) == set(example)
     assert schema_props["award_enabled"]["default"] is False
     assert manifest["award_enabled"] is False
@@ -3582,6 +3596,932 @@ async def test_tk58_award_cancel_create_card_running_job_and_shutdown():
             except asyncio.CancelledError:
                 pass
         assert svc2._award_tracker.running is None
+
+
+# ---------------------------------------------------------------------------
+# 操控第五步：Roguelike 自动投资测试（TK59–TK72）
+# ---------------------------------------------------------------------------
+def _make_roguelike_rt(*, ready: bool = True, run_fn: Any = None, stop_result: bool = True) -> Any:
+    class _RT:
+        session_id = 1
+        _connect_inflight = False
+        stop_calls: list[str]
+        run_calls: list[tuple[tuple[Any, ...], dict[str, Any]]]
+
+        def __init__(self) -> None:
+            self.stop_calls = []
+            self.run_calls = []
+
+        class _St:
+            value = "ready" if ready else "loaded"
+
+        state = _St()
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": self.state.value, "device": {"connected": self.state.value == "ready"}}
+
+        async def run_task(self, *args: Any, **kwargs: Any) -> Any:
+            self.run_calls.append((args, dict(kwargs)))
+            if run_fn is not None:
+                return await run_fn(*args, **kwargs)
+            raise AssertionError("unexpected run_task call")
+
+        async def stop_task(self, reason: str = "user") -> bool:
+            self.stop_calls.append(reason)
+            return stop_result
+
+    return _RT()
+
+
+@case("TK59", "roguelike", "request_and_params")
+def test_tk59_roguelike_request_parse_and_build_params():
+    """TK59 · RoguelikeRequest 五主题/必填/边界/未知键拒绝；build_roguelike_params 精确 15 键；to_options 往返。"""
+    E, _, _, _, _, _ = _mods()
+    RM = importlib.import_module("arknights_plugin.maa.roguelike")
+
+    # 5 个白名单主题全部通过，默认值正确
+    for theme in ("Phantom", "Mizuki", "Sami", "Sarkaz", "JieGarden"):
+        req = RM.RoguelikeRequest.parse({"theme": theme})
+        assert req.theme == theme
+        assert req.investments_count == RM.ROGUELIKE_INVEST_DEFAULT
+        assert req.stop_when_investment_full is True
+        assert req.investment_with_more_score is False
+        assert RM.ROGUELIKE_STARTS_CAP == 5
+        assert req.deadline_s() == 3300.0
+        # to_options 往返
+        rt = RM.RoguelikeRequest.parse(req.to_options())
+        assert rt == req
+
+    # 精确 15 键、mode=1、starts_count=5、无 client_type
+    r1 = RM.RoguelikeRequest.parse(
+        {
+            "theme": "Sami",
+            "investments_count": 35,
+            "stop_when_investment_full": False,
+            "investment_with_more_score": True,
+        }
+    )
+    params = RM.build_roguelike_params(r1)
+    assert params == {
+        "enable": True,
+        "theme": "Sami",
+        "mode": 1,
+        "squad": "指挥分队",
+        "roles": "取长补短",
+        "core_char": "",
+        "use_support": False,
+        "use_nonfriend_support": False,
+        "starts_count": 5,
+        "difficulty": 0,
+        "investment_enabled": True,
+        "investments_count": 35,
+        "stop_when_investment_full": False,
+        "investment_with_more_score": True,
+        "start_with_seed": False,
+    }
+    assert len(params) == 15 and "client_type" not in params
+
+    # 各类非法输入均被拒
+    bad_cases = [
+        (None, "roguelike_theme_required"),
+        ({}, "roguelike_theme_required"),
+        ({"theme": ""}, "roguelike_theme_required"),
+        ({"theme": "phantom"}, "roguelike_theme_not_allowed"),
+        ({"theme": "UnknownTheme"}, "roguelike_theme_not_allowed"),
+        ({"theme": 123}, "roguelike_theme_not_allowed"),
+        ({"theme": "Phantom", "investments_count": 0}, "roguelike_count_invalid"),
+        ({"theme": "Phantom", "investments_count": 101}, "roguelike_count_invalid"),
+        ({"theme": "Phantom", "investments_count": True}, "roguelike_count_invalid"),
+        ({"theme": "Phantom", "investments_count": 1.5}, "roguelike_count_invalid"),
+        ({"theme": "Phantom", "investments_count": "abc"}, "roguelike_count_invalid"),
+        ({"theme": "Phantom", "stop_when_investment_full": "true"}, "roguelike_option_not_bool"),
+        ({"theme": "Phantom", "investment_with_more_score": 1}, "roguelike_option_not_bool"),
+    ]
+    for extra_key in (
+        "mode",
+        "squad",
+        "roles",
+        "core_char",
+        "starts_count",
+        "difficulty",
+        "use_support",
+        "start_with_seed",
+        "investment_enabled",
+    ):
+        bad_cases.append(({"theme": "Phantom", extra_key: 1}, "roguelike_option_not_allowed"))
+
+    for bad_opts, expected_reason in bad_cases:
+        try:
+            RM.RoguelikeRequest.parse(bad_opts)
+            raise AssertionError(f"should reject {bad_opts}")
+        except E.TaskParamsInvalid as exc:
+            assert exc.reason == expected_reason, f"{bad_opts} -> {exc.reason}"
+
+
+@case("TK60", "roguelike", "adapter_preflight")
+async def test_tk60_roguelike_adapter_preflight_zero_c_calls():
+    """TK60 · adapter 预检：缺 roguelike、缺 confirm、win32、跨任务错传均 0 C 调用；READONLY_TASK_TYPES 不变。"""
+    E, _, A, _, _, _ = _mods()
+    RM = importlib.import_module("arknights_plugin.maa.roguelike")
+    AM = importlib.import_module("arknights_plugin.maa.award")
+    FM = importlib.import_module("arknights_plugin.maa.fight")
+
+    assert "Roguelike" not in A.READONLY_TASK_TYPES
+    assert "Roguelike" in A.CONTROL_TASK_SPECS
+    spec = A.CONTROL_TASK_SPECS["Roguelike"]
+    assert spec.params_kind == "roguelike" and spec.needs_confirm is True
+
+    fake = F.FakeMaaCore()
+    _, adapter = _make_adapter(fake)
+    fake.call_log.clear()
+    req_r = RM.RoguelikeRequest.parse({"theme": "Phantom"})
+    req_a = AM.AwardRequest.parse({"award": True})
+    req_f = FM.FightRequest.parse("1-7", 1, 0)
+
+    cases = [
+        ("Roguelike", dict(confirm=True), "roguelike_params_required"),
+        ("Roguelike", dict(confirm=False, roguelike=req_r), "confirm_required"),
+        ("Roguelike", dict(confirm=True, mode="win32", roguelike=req_r), "mode_unsupported"),
+        ("StartUp", dict(confirm=True, roguelike=req_r), "unexpected_roguelike_params"),
+        ("Roguelike", dict(confirm=True, roguelike=req_r, fight=req_f), "unexpected_fight_params"),
+        ("Roguelike", dict(confirm=True, roguelike=req_r, award=req_a), "unexpected_award_params"),
+    ]
+    for task_type, kw, expected_reason in cases:
+        try:
+            await adapter.run_task(task_type, **kw)
+            raise AssertionError(f"should reject {task_type} {kw}")
+        except E.TaskParamsInvalid as exc:
+            assert exc.reason == expected_reason, f"{task_type} {kw} -> {exc.reason}"
+    assert fake.call_log == [], f"预检失败不应触发任何 C 调用：{fake.call_log}"
+
+
+@case("TK61", "roguelike", "adapter_happy")
+async def test_tk61_roguelike_adapter_happy_path():
+    """TK61 · adapter 正常路径：AsstAppendTask('Roguelike', exact_json)，eff_deadline 取 deadline_s，res.fight=None。"""
+    _, W, _, _, _, _ = _mods()
+    M = W.AsstMsg
+    RM = importlib.import_module("arknights_plugin.maa.roguelike")
+
+    fake = F.FakeMaaCore()
+    _, adapter = _make_adapter(fake)
+    req = RM.RoguelikeRequest.parse({"theme": "Mizuki", "investments_count": 12})
+
+    async def _driver() -> None:
+        await asyncio.sleep(0.02)
+        _emit_real(adapter, M.TASK_CHAIN_START, {"taskid": 1, "taskchain": "Roguelike", "uuid": "u"})
+        _emit_real(adapter, M.SUB_TASK_START, {"taskid": 1, "taskchain": "Roguelike", "subtask": "Invest"})
+        _emit_real(adapter, M.TASK_CHAIN_COMPLETED, {"taskid": 1, "taskchain": "Roguelike", "uuid": "u"})
+        _emit_real(adapter, M.ALL_TASKS_COMPLETED, {"taskid": 1, "taskchain": "Roguelike", "uuid": "u"})
+
+    t = asyncio.create_task(_driver())
+    res = await adapter.run_task("Roguelike", confirm=True, roguelike=req)
+    await t
+
+    assert res.status == "succeeded" and res.fight is None
+    assert fake.appended_tasks == ["Roguelike"]
+    sent_params = json.loads(fake.appended_params[0])
+    assert sent_params == RM.build_roguelike_params(req)
+
+
+@case("TK62", "roguelike", "adapter_failures")
+async def test_tk62_roguelike_adapter_error_stop_and_timeouts():
+    """TK62 · adapter 失败路径：TaskChainFailed、主动 stop -> stopped、stall/deadline 超时。"""
+    E, W, _, _, _, _ = _mods()
+    M = W.AsstMsg
+    RM = importlib.import_module("arknights_plugin.maa.roguelike")
+    req = RM.RoguelikeRequest.parse({"theme": "Sarkaz"})
+
+    # 1) TaskChainError -> TaskChainFailed
+    fake1 = F.FakeMaaCore()
+    _, adapter1 = _make_adapter(fake1)
+
+    async def _fail_drv() -> None:
+        await asyncio.sleep(0.02)
+        _emit_real(adapter1, M.TASK_CHAIN_ERROR, {"taskid": 1, "taskchain": "Roguelike", "uuid": "u"})
+        _emit_real(adapter1, M.ALL_TASKS_COMPLETED, {"taskid": 1, "taskchain": "Roguelike", "uuid": "u"})
+
+    t1 = asyncio.create_task(_fail_drv())
+    try:
+        await adapter1.run_task("Roguelike", confirm=True, roguelike=req, deadline_s=2.0)
+        raise AssertionError("expected TaskChainFailed")
+    except E.TaskChainFailed:
+        pass
+    await t1
+
+    # 2) 主动 stop -> stopped
+    fake2 = F.FakeMaaCore()
+    _, adapter2 = _make_adapter(fake2)
+
+    async def _stop_drv() -> None:
+        await asyncio.sleep(0.02)
+        _emit_real(adapter2, M.TASK_CHAIN_START, {"taskid": 1, "taskchain": "Roguelike", "uuid": "u"})
+        await asyncio.sleep(0.01)
+        stop_t = asyncio.create_task(adapter2.stop_task("user"))
+        await asyncio.sleep(0.01)
+        _emit_real(adapter2, M.TASK_CHAIN_STOPPED, {"taskid": 1, "taskchain": "Roguelike", "uuid": "u"})
+        _emit_real(adapter2, M.ALL_TASKS_COMPLETED, {"taskid": 1, "taskchain": "Roguelike", "uuid": "u"})
+        await stop_t
+
+    t2 = asyncio.create_task(_stop_drv())
+    res2 = await adapter2.run_task("Roguelike", confirm=True, roguelike=req, deadline_s=2.0)
+    await t2
+    assert res2.status == "stopped"
+
+    # 3) deadline 超时
+    fake3 = F.FakeMaaCore()
+    _, adapter3 = _make_adapter(fake3)
+    try:
+        await adapter3.run_task("Roguelike", confirm=True, roguelike=req, deadline_s=0.05)
+        raise AssertionError("expected TaskTimeout")
+    except E.TaskTimeout as exc:
+        assert exc.kind == "deadline"
+
+    # 4) stall 超时（通过临时缩短 CONTROL_TASK_SPECS["Roguelike"].stall_s）
+    import dataclasses
+
+    _, _, A, _, _, _ = _mods()
+    orig_spec = A.CONTROL_TASK_SPECS["Roguelike"]
+    fake4 = F.FakeMaaCore()
+    _, adapter4 = _make_adapter(fake4)
+    A.CONTROL_TASK_SPECS["Roguelike"] = dataclasses.replace(orig_spec, stall_s=0.05)  # type: ignore[index]
+    try:
+        try:
+            await adapter4.run_task("Roguelike", confirm=True, roguelike=req, deadline_s=2.0)
+            raise AssertionError("expected TaskTimeout(stall)")
+        except E.TaskTimeout as exc:
+            assert exc.kind == "stall"
+    finally:
+        A.CONTROL_TASK_SPECS["Roguelike"] = orig_spec  # type: ignore[index]
+
+
+@case("TK63", "roguelike", "request_rejections")
+async def test_tk63_handle_roguelike_request_rejection_paths():
+    """TK63 · handle_roguelike_request 全部拒绝路径：0 run_task / 0 create_card / 0 推送 / 意图槽为空。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    RM = importlib.import_module("arknights_plugin.maa.roguelike")
+    AM = importlib.import_module("arknights_plugin.maa.award")
+    FM = importlib.import_module("arknights_plugin.maa.fight")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    pushed: list[dict[str, Any]] = []
+    card_calls = 0
+
+    async def _create_card(**kw: Any) -> Any:
+        nonlocal card_calls
+        card_calls += 1
+        return None
+
+    rt = _make_roguelike_rt(ready=True)
+    cfg: dict[str, Any] = {"control_enabled": False, "roguelike_enabled": False, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk63-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: (pushed.append(dict(kw)) or {"submitted": True}),
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            create_card=_create_card,
+            config_get=lambda: dict(cfg),
+        )
+        assert (await svc.handle_roguelike_request(options={"theme": "Phantom"})).reason == "control_disabled"
+        cfg["control_enabled"] = True
+        assert (await svc.handle_roguelike_request(options={"theme": "Phantom"})).reason == "roguelike_disabled"
+        cfg["roguelike_enabled"] = True
+        cfg["connect_mode"] = "win32"
+        assert (await svc.handle_roguelike_request(options={"theme": "Phantom"})).reason == "task.params_invalid"
+        cfg["connect_mode"] = "adb"
+
+        rt.state.value = "loaded"
+        assert (await svc.handle_roguelike_request(options={"theme": "Phantom"})).reason == "guard.engine_not_ready"
+        rt.state.value = "ready"
+
+        rt._connect_inflight = True
+        assert (await svc.handle_roguelike_request(options={"theme": "Phantom"})).reason == "task.busy"
+        rt._connect_inflight = False
+
+        # 非法选项
+        assert (await svc.handle_roguelike_request(options={"theme": "BadTheme"})).reason == "task.params_invalid"
+        assert (await svc.handle_roguelike_request(options={})).reason == "task.params_invalid"
+
+        # Fight 忙
+        svc._fight_queue.submit(FM.FightRequest.parse("1-7", 1, 0), session_id=1)
+        assert (await svc.handle_roguelike_request(options={"theme": "Phantom"})).reason == "task.busy"
+        svc._fight_queue.cancel(None, reason="test")
+
+        # Award 忙
+        aj = AM.AwardJob(job_id="a1", request=AM.AwardRequest.parse(None))
+        svc._award_tracker.start(aj)
+        assert (await svc.handle_roguelike_request(options={"theme": "Phantom"})).reason == "task.busy"
+        svc._award_tracker.finish(aj, AM.AwardJobState.SUCCEEDED)
+
+        # Roguelike 已在跑
+        rj = RM.RoguelikeJob(job_id="rg1", request=RM.RoguelikeRequest.parse({"theme": "Phantom"}))
+        svc._roguelike_tracker.start(rj)
+        assert (await svc.handle_roguelike_request(options={"theme": "Phantom"})).reason == "task.busy"
+        svc._roguelike_tracker.finish(rj, RM.RoguelikeJobState.SUCCEEDED)
+
+        assert card_calls == 0 and pushed == [] and rt.run_calls == []
+        assert svc._roguelike_intents.pending_view() is None
+
+
+@case("TK64", "roguelike", "request_card_and_fallback")
+async def test_tk64_roguelike_request_card_html_fallback_and_independent():
+    """TK64 · 发卡 HTML 含中文主题/刷源石锭/次数/TTL/无脚本；无 create_card 降级不含 intent_id；独立于 fight/award 开关。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    cards: list[dict[str, Any]] = []
+
+    async def _create_card(**kw: Any) -> Any:
+        cards.append(dict(kw))
+        return {"card_id": "card-rg-1"}
+
+    rt = _make_roguelike_rt(ready=True)
+    cfg = {
+        "control_enabled": True,
+        "fight_enabled": False,
+        "award_enabled": False,
+        "roguelike_enabled": True,
+        "connect_mode": "adb",
+    }
+    with tempfile.TemporaryDirectory(prefix="neko-tk64-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c1",
+            data_dir=root / "d1",
+            create_card=_create_card,
+            config_get=lambda: dict(cfg),
+        )
+        out = await svc.handle_roguelike_request(options={"theme": "Sami", "investments_count": 25})
+        assert out.ok is True and out.card_shown is True
+        assert len(cards) == 1
+        html_body = str(cards[0].get("html") or "")
+        assert "探索者的银凇止境" in html_body
+        assert "刷源石锭" in html_body
+        assert "25" in html_body
+        assert "120" in html_body
+        assert "<script" not in html_body.lower() and "onclick" not in html_body.lower()
+        assert "data-neko-action" in html_body
+
+        # 单槽重复发卡被拒
+        dup = await svc.handle_roguelike_request(options={"theme": "Sami"})
+        assert dup.ok is False and dup.reason == "task.confirm_pending"
+
+        # 无 create_card 时文字降级不含 intent_id
+        svc2 = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c2",
+            data_dir=root / "d2",
+            config_get=lambda: dict(cfg),
+        )
+        out2 = await svc2.handle_roguelike_request(options={"theme": "Phantom"})
+        assert out2.ok is True and out2.card_shown is False
+        pv = svc2._roguelike_intents.pending_view()
+        assert pv is not None
+        iid = str(pv["intent_id"])
+        assert iid not in out2.user_text
+        assert iid not in json.dumps(out2.to_entry_dict(), ensure_ascii=False)
+
+
+@case("TK65", "roguelike", "confirm_flow")
+async def test_tk65_roguelike_confirm_approve_reject_double_ttl_session_gate():
+    """TK65 · 确认流：approve 调 run_task 一次、reject 归档、双击、TTL 过期、非法 decision、切会话、关开关。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    A = importlib.import_module("arknights_plugin.maa.adapter")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    run_done = asyncio.Event()
+
+    async def _ok_run(*args: Any, **kwargs: Any) -> Any:
+        run_done.set()
+        return A.TaskResult(
+            run_id=1,
+            task_type="Roguelike",
+            task_id=1,
+            status="completed",
+            stage="done",
+            elapsed_s=0.1,
+            events=1,
+            all_completed_seen=True,
+            stop_confirmed=False,
+        )
+
+    cfg = {"control_enabled": True, "roguelike_enabled": True, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk65-") as td:
+        root = Path(td)
+        rt = _make_roguelike_rt(ready=True, run_fn=_ok_run)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            config_get=lambda: dict(cfg),
+        )
+        # 1) approve 正常入队并只调一次 run_task
+        await svc.handle_roguelike_request(options={"theme": "Phantom", "investments_count": 10})
+        iid = str(svc._roguelike_intents.pending_view()["intent_id"])
+        res_ok = await svc.handle_roguelike_confirm(intent_id=iid, decision="approve")
+        assert res_ok.ok is True
+        await asyncio.wait_for(run_done.wait(), timeout=2.0)
+        if svc._roguelike_task is not None:
+            await svc._roguelike_task
+        assert len(rt.run_calls) == 1
+        assert rt.run_calls[0][0] == ("Roguelike",)
+        assert rt.run_calls[0][1]["roguelike"].theme == "Phantom"
+
+        # 2) 双击同一 intent_id -> confirm_expired
+        res_dup = await svc.handle_roguelike_confirm(intent_id=iid, decision="approve")
+        assert res_dup.ok is False and res_dup.diagnostics.get("error_code") == "task.confirm_expired"
+
+        # 3) reject 归档且不调 run_task
+        await svc.handle_roguelike_request(options={"theme": "Sami"})
+        iid2 = str(svc._roguelike_intents.pending_view()["intent_id"])
+        res_rej = await svc.handle_roguelike_confirm(intent_id=iid2, decision="reject")
+        assert res_rej.ok is True and svc._roguelike_intents.pending_view() is None
+        assert len(rt.run_calls) == 1
+
+        # 4) 非法 decision
+        await svc.handle_roguelike_request(options={"theme": "Mizuki"})
+        iid3 = str(svc._roguelike_intents.pending_view()["intent_id"])
+        res_bad = await svc.handle_roguelike_confirm(intent_id=iid3, decision="maybe")
+        assert res_bad.ok is False and res_bad.diagnostics.get("error_code") == "task.params_invalid"
+
+        # 5) session 变化 -> session_changed
+        rt.session_id = 2
+        res_sess = await svc.handle_roguelike_confirm(intent_id=iid3, decision="approve")
+        assert res_sess.ok is False and res_sess.diagnostics.get("error_code") == "task.confirm_expired"
+        assert "重连" in res_sess.user_text or "会话" in res_sess.user_text
+
+        # 6) TTL 过期
+        await svc.handle_roguelike_request(options={"theme": "Sarkaz"})
+        iid4 = str(svc._roguelike_intents.pending_view()["intent_id"])
+        svc._roguelike_intents._slot.expires_at = 0.0
+        res_exp = await svc.handle_roguelike_confirm(intent_id=iid4, decision="approve")
+        assert res_exp.ok is False and res_exp.diagnostics.get("error_code") == "task.confirm_expired"
+
+        # 7) 门禁复查：批准前关闭开关
+        await svc.handle_roguelike_request(options={"theme": "JieGarden"})
+        iid5 = str(svc._roguelike_intents.pending_view()["intent_id"])
+        cfg["roguelike_enabled"] = False
+        res_gate = await svc.handle_roguelike_confirm(intent_id=iid5, decision="approve")
+        assert res_gate.ok is False and res_gate.diagnostics.get("reason") == "roguelike_disabled"
+        assert len(rt.run_calls) == 1
+
+
+@case("TK66", "roguelike", "panel_submit_and_stop")
+async def test_tk66_roguelike_panel_submit_and_stop():
+    """TK66 · 面板提交校验 session_id；handle_roguelike_stop 空闲与运行中分别处理且不碰刷关队列。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    FM = importlib.import_module("arknights_plugin.maa.fight")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def _blocking_run(*args: Any, **kwargs: Any) -> Any:
+        started.set()
+        await gate.wait()
+
+    cfg = {"control_enabled": True, "roguelike_enabled": True, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk66-") as td:
+        root = Path(td)
+        rt = _make_roguelike_rt(ready=True, run_fn=_blocking_run)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            config_get=lambda: dict(cfg),
+        )
+        # 缺/错 session_id 被拒
+        r_miss = await svc.handle_roguelike_submit(options={"theme": "Phantom"}, expected_session_id=None)
+        assert r_miss.ok is False and r_miss.diagnostics.get("error_code") == "task.confirm_expired"
+        r_wrong = await svc.handle_roguelike_submit(options={"theme": "Phantom"}, expected_session_id=99)
+        assert r_wrong.ok is False and r_wrong.diagnostics.get("error_code") == "task.confirm_expired"
+
+        # 空闲 stop
+        r_idle = await svc.handle_roguelike_stop()
+        assert r_idle.ok is True and rt.stop_calls == []
+
+        # 正常提交 + 运行中 stop
+        r_sub = await svc.handle_roguelike_submit(options={"theme": "Phantom"}, expected_session_id=1)
+        assert r_sub.ok is True
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+
+        # 塞一个排队中的 Fight（验证 stop 不碰 Fight 队列）
+        svc._fight_queue.submit(FM.FightRequest.parse("1-7", 1, 0), session_id=1)
+        r_stop = await svc.handle_roguelike_stop()
+        assert r_stop.ok is True and len(rt.stop_calls) == 1
+        assert len(svc._fight_queue.snapshot()["pending"]) == 1
+
+        # 清理
+        svc.cancel_roguelike_nowait()
+        if svc._roguelike_task is not None:
+            try:
+                await svc._roguelike_task
+            except asyncio.CancelledError:
+                pass
+
+
+@case("TK67", "roguelike", "three_way_mutex")
+async def test_tk67_three_way_mutual_exclusion_matrix():
+    """TK67 · Fight / Award / Roguelike / task_probe 三向互斥；probe 传 Roguelike 导流；三路 stop 互不干扰。"""
+    E, _, _, _, svc_mod, _ = _mods()
+    RM = importlib.import_module("arknights_plugin.maa.roguelike")
+    AM = importlib.import_module("arknights_plugin.maa.award")
+    FM = importlib.import_module("arknights_plugin.maa.fight")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    cfg = {
+        "control_enabled": True,
+        "fight_enabled": True,
+        "award_enabled": True,
+        "roguelike_enabled": True,
+        "connect_mode": "adb",
+    }
+    with tempfile.TemporaryDirectory(prefix="neko-tk67-") as td:
+        root = Path(td)
+        rt = _make_roguelike_rt(ready=True)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            config_get=lambda: dict(cfg),
+        )
+        # probe 传 Roguelike -> use_roguelike_entry
+        redir = await svc.handle_task_probe(task="Roguelike", confirm=True)
+        assert redir.ok is False and redir.diagnostics.get("reason") == "use_roguelike_entry"
+
+        # Roguelike 运行中 -> 挡 Fight / Award / task_probe
+        rj = RM.RoguelikeJob(job_id="rg-m1", request=RM.RoguelikeRequest.parse({"theme": "Phantom"}))
+        svc._roguelike_tracker.start(rj)
+
+        try:
+            svc._fight_preflight("1-7", 1, 0)
+            raise AssertionError("expected TaskBusy for fight")
+        except E.TaskBusy as exc:
+            assert exc.reason == "roguelike_running"
+
+        f_sub = await svc.handle_fight(action="submit", stage="1-7", times=1, medicine=0, confirm=True)
+        assert f_sub.ok is False and f_sub.diagnostics.get("error_code") == "task.busy"
+        assert "停止肉鸽" in f_sub.user_text
+
+        try:
+            svc._award_preflight({"award": True})
+            raise AssertionError("expected TaskBusy for award")
+        except E.TaskBusy as exc:
+            assert exc.reason == "roguelike_running"
+
+        p_res = await svc.handle_task_probe(task="StartUp", confirm=True)
+        assert p_res.ok is False and p_res.diagnostics.get("reason") == "roguelike_running"
+
+        # Award stop 与 Fight stop 不停 Roguelike
+        await svc.handle_award_stop()
+        await svc.handle_fight_stop(scope="all")
+        assert rt.stop_calls == []
+
+        svc._roguelike_tracker.finish(rj, RM.RoguelikeJobState.SUCCEEDED)
+
+        # Fight 忙 -> 挡 Roguelike
+        svc._fight_queue.submit(FM.FightRequest.parse("1-7", 1, 0), session_id=1)
+        try:
+            svc._roguelike_preflight({"theme": "Phantom"})
+            raise AssertionError("expected TaskBusy when fight busy")
+        except E.TaskBusy as exc:
+            assert exc.reason == "fight_queue_busy"
+        svc._fight_queue.cancel(None, reason="test")
+
+        # Award 忙 -> 挡 Roguelike
+        aj = AM.AwardJob(job_id="aw-m1", request=AM.AwardRequest.parse(None))
+        svc._award_tracker.start(aj)
+        try:
+            svc._roguelike_preflight({"theme": "Phantom"})
+            raise AssertionError("expected TaskBusy when award busy")
+        except E.TaskBusy as exc:
+            assert exc.reason == "award_running"
+        svc._award_tracker.finish(aj, AM.AwardJobState.SUCCEEDED)
+
+
+@case("TK68", "roguelike", "dashboard_context")
+async def test_tk68_dashboard_roguelike_block_reasons_and_intent_isolation():
+    """TK68 · 看板 roguelike_block_reason 全部 8 级优先级、Fight 原字段不变、门禁关隐藏 pending_intent、intent_id 不泄漏。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    RM = importlib.import_module("arknights_plugin.maa.roguelike")
+    AM = importlib.import_module("arknights_plugin.maa.award")
+    FM = importlib.import_module("arknights_plugin.maa.fight")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    rt = _make_roguelike_rt(ready=True)
+    cfg = {
+        "control_enabled": False,
+        "fight_enabled": False,
+        "award_enabled": False,
+        "roguelike_enabled": False,
+        "connect_mode": "adb",
+    }
+    with tempfile.TemporaryDirectory(prefix="neko-tk68-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=rt,
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            config_get=lambda: dict(cfg),
+        )
+        # 1) control_disabled
+        c = await svc.build_dashboard_context()
+        assert c["control"]["roguelike_block_reason"] == "control_disabled"
+        assert c["control"]["block_reason"] == "control_disabled"
+
+        # 2) roguelike_disabled
+        cfg["control_enabled"] = True
+        c = await svc.build_dashboard_context()
+        assert c["control"]["roguelike_block_reason"] == "roguelike_disabled"
+        assert c["control"]["block_reason"] == "fight_disabled"
+
+        # 3) win32_unsupported
+        cfg["roguelike_enabled"] = True
+        cfg["connect_mode"] = "win32"
+        c = await svc.build_dashboard_context()
+        assert c["control"]["roguelike_block_reason"] == "win32_unsupported"
+        cfg["connect_mode"] = "adb"
+
+        # 4) not_ready
+        rt.state.value = "loaded"
+        c = await svc.build_dashboard_context()
+        assert c["control"]["roguelike_block_reason"] == "not_ready"
+        rt.state.value = "ready"
+
+        # 5) link_reconnecting
+        rt._connect_inflight = True
+        c = await svc.build_dashboard_context()
+        assert c["control"]["roguelike_block_reason"] == "link_reconnecting"
+        rt._connect_inflight = False
+
+        # 6) fight_busy
+        svc._fight_queue.submit(FM.FightRequest.parse("1-7", 1, 0), session_id=1)
+        c = await svc.build_dashboard_context()
+        assert c["control"]["roguelike_block_reason"] == "fight_busy"
+        svc._fight_queue.cancel(None, reason="test")
+
+        # 7) award_busy
+        aj = AM.AwardJob(job_id="aw68", request=AM.AwardRequest.parse(None))
+        svc._award_tracker.start(aj)
+        c = await svc.build_dashboard_context()
+        assert c["control"]["roguelike_block_reason"] == "award_busy"
+        svc._award_tracker.finish(aj, AM.AwardJobState.SUCCEEDED)
+
+        # 8) roguelike_busy
+        rj = RM.RoguelikeJob(job_id="rg68", request=RM.RoguelikeRequest.parse({"theme": "Phantom"}))
+        svc._roguelike_tracker.start(rj)
+        c = await svc.build_dashboard_context()
+        assert c["control"]["roguelike_block_reason"] == "roguelike_busy"
+        assert c["control"]["roguelike_can_submit"] is False
+        svc._roguelike_tracker.finish(rj, RM.RoguelikeJobState.SUCCEEDED)
+
+        # 空闲可提交 + pending_intent + intent_id 不进快照
+        await svc.handle_roguelike_request(options={"theme": "Phantom"})
+        c = await svc.build_dashboard_context()
+        assert c["control"]["roguelike_can_submit"] is True
+        assert c["control"]["roguelike_block_reason"] == ""
+        assert c["roguelike_run"]["pending_intent"] is not None
+        iid = str(c["roguelike_run"]["pending_intent"]["intent_id"])
+        assert iid not in json.dumps(svc._snapshot(), ensure_ascii=False)
+
+        # 关闭开关隐藏 pending_intent
+        cfg["roguelike_enabled"] = False
+        c2 = await svc.build_dashboard_context()
+        assert c2["roguelike_run"]["pending_intent"] is None
+
+
+@case("TK69", "roguelike", "entry_contracts")
+async def test_tk69_roguelike_entry_decorators_schema_and_extra_kwargs_dropped():
+    """TK69 · request_roguelike schema 含 5 主题枚举与 required=['theme']，无 mode/squad/starts_count/confirm；4 入口全 agent_hidden。"""
+    plugin_mod = _load_plugin_module("tk69")
+    cls = plugin_mod.ArknightsNekoCompanion
+
+    req_fn = cls.arknights_request_roguelike
+    schema = req_fn.__neko_decorators__["llm_tool"]["parameters"]
+    assert set(schema["properties"].keys()) == {
+        "theme",
+        "investments_count",
+        "stop_when_investment_full",
+        "investment_with_more_score",
+    }
+    assert schema["required"] == ["theme"]
+    assert schema["properties"]["theme"]["enum"] == ["Phantom", "Mizuki", "Sami", "Sarkaz", "JieGarden"]
+    for forbidden in ("mode", "squad", "roles", "core_char", "starts_count", "confirm"):
+        assert forbidden not in schema["properties"]
+    assert req_fn.__neko_decorators__["plugin_entry"]["metadata"]["agent_hidden"] is True
+
+    for aid in ("arknights_roguelike_confirm", "arknights_roguelike_ui_submit", "arknights_roguelike_ui_stop"):
+        fn = getattr(cls, aid)
+        assert fn.__neko_ui_action__["id"] == fn.__neko_decorators__["plugin_entry"]["id"] == aid
+        assert "llm_tool" not in fn.__neko_decorators__
+        assert fn.__neko_decorators__["plugin_entry"]["metadata"]["agent_hidden"] is True
+
+    # 额外 kwargs（mode=4, starts_count=99, confirm=True）被丢弃
+    captured: list[Any] = []
+
+    class _FakeSvc:
+        async def handle_roguelike_request(self, *, options: Any = None) -> Any:
+            captured.append(options)
+            return type("O", (), {"ok": False, "user_text": "stop"})()
+
+    inst = object.__new__(cls)
+    inst._config = {}
+    inst._service = _FakeSvc()
+    inst._ready_service = lambda: asyncio.sleep(0, result=inst._service)
+    inst._reply = lambda o, **kw: o
+    await inst.arknights_request_roguelike(theme="Phantom", mode=4, starts_count=99, confirm=True)
+    assert captured == [{"theme": "Phantom"}]
+
+
+@case("TK70", "roguelike", "copy_coverage")
+def test_tk70_roguelike_copy_table_and_s01_unchanged():
+    """TK70 · 肉鸽相关文案表驱动覆盖；含「肉鸽」且不含 arknights_fight_probe；roguelike_running 提示「停止肉鸽」；ErrorCode 集合不变。"""
+    E, _, _, _, _, copy_mod = _mods()
+    assert set(copy_mod._COPY) == set(E.ErrorCode)
+
+    rogue_errors = [
+        E.TaskBusy(task_type="Roguelike", reason="roguelike_running"),
+        E.TaskBusy(task_type="Roguelike", reason="fight_queue_busy"),
+        E.TaskBusy(task_type="Roguelike", reason="award_running"),
+        E.TaskParamsInvalid(task_type="Roguelike", reason="roguelike_theme_required"),
+        E.TaskParamsInvalid(task_type="Roguelike", reason="roguelike_theme_not_allowed"),
+        E.TaskParamsInvalid(task_type="Roguelike", reason="roguelike_count_invalid"),
+        E.TaskParamsInvalid(task_type="Roguelike", reason="roguelike_option_not_bool"),
+        E.TaskParamsInvalid(task_type="Roguelike", reason="roguelike_option_not_allowed"),
+        E.TaskParamsInvalid(task_type="Roguelike", reason="mode_unsupported"),
+        E.TaskParamsInvalid(task_type="Roguelike", reason="use_roguelike_entry"),
+        E.TaskConfirmPending(task_type="Roguelike", expires_in_s=90),
+        E.TaskConfirmExpired(task_type="Roguelike", reason="expired", ttl_s=120),
+        E.TaskConfirmExpired(task_type="Roguelike", reason="session_changed", ttl_s=120),
+        E.TaskTimeout(task_type="Roguelike", run_id="r1", task_id=1, kind="stall", timeout_s=600.0),
+        E.TaskTimeout(task_type="Roguelike", run_id="r1", task_id=1, kind="deadline", timeout_s=3300.0),
+        E.TaskChainFailed(task_type="Roguelike", run_id="r1", task_id=1, stage="Invest"),
+        E.TaskLinkLost(task_type="Roguelike", run_id="r1"),
+        E.TaskInterrupted(task_type="Roguelike", run_id="r1", task_id=1),
+        E.TaskEngineError(task_type="Roguelike", run_id="r1", msg=0, why="boom"),
+    ]
+    for err in rogue_errors:
+        txt = "\n".join(p["text"] for p in copy_mod.render_error(err))
+        assert "肉鸽" in txt, f"缺少「肉鸽」：{err!r} -> {txt!r}"
+        assert "arknights_fight_probe" not in txt, f"误混入 fight_probe：{err!r} -> {txt!r}"
+
+    for other_task in ("Fight", "Award", "StartUp"):
+        txt = "\n".join(
+            p["text"] for p in copy_mod.render_error(E.TaskBusy(task_type=other_task, reason="roguelike_running"))
+        )
+        assert "停止肉鸽" in txt, f"{other_task} roguelike_running 缺少「停止肉鸽」：{txt!r}"
+
+
+@case("TK71", "roguelike", "cancel_and_shutdown")
+async def test_tk71_roguelike_cancel_shutdown_idempotent_and_calibration():
+    """TK71 · create_card CancelledError 归档；运行取消释放槽位；finish 幂等；校准字段记录。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    A = importlib.import_module("arknights_plugin.maa.adapter")
+    RM = importlib.import_module("arknights_plugin.maa.roguelike")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    async def _cancel_card(**kw: Any) -> Any:
+        raise asyncio.CancelledError
+
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def _blocking_run(*args: Any, **kw: Any) -> Any:
+        started.set()
+        await gate.wait()
+
+    cfg = {"control_enabled": True, "roguelike_enabled": True, "connect_mode": "adb"}
+    with tempfile.TemporaryDirectory(prefix="neko-tk71-") as td:
+        root = Path(td)
+        # 1) create_card CancelledError -> 归档并释放槽位
+        svc1 = svc_mod.CompanionService(
+            runtime=_make_roguelike_rt(ready=True),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c1",
+            data_dir=root / "d1",
+            create_card=_cancel_card,
+            config_get=lambda: dict(cfg),
+        )
+        try:
+            await svc1.handle_roguelike_request(options={"theme": "Phantom"})
+            raise AssertionError("expected CancelledError")
+        except asyncio.CancelledError:
+            pass
+        assert svc1._roguelike_intents.pending_view() is None
+
+        # 2) 运行中 cancel_roguelike_nowait 释放槽位 + 幂等 finish
+        svc2 = svc_mod.CompanionService(
+            runtime=_make_roguelike_rt(ready=True, run_fn=_blocking_run),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c2",
+            data_dir=root / "d2",
+            config_get=lambda: dict(cfg),
+        )
+        req = RM.RoguelikeRequest.parse({"theme": "Phantom"})
+        job = svc2._enqueue_roguelike(req, 1, origin="panel")
+        await asyncio.wait_for(started.wait(), timeout=2.0)
+        assert svc2._roguelike_tracker.running is not None
+
+        # 模拟事件更新校准字段
+        svc2._on_roguelike_event(
+            job,
+            A.TaskEvent(
+                run_id=1,
+                task_type="Roguelike",
+                task_id=1,
+                phase=A.TaskPhase.SUBTASK,
+                stage="Trader",
+                elapsed_s=1.0,
+                msg=10005,
+                detail="Trader",
+            ),
+        )
+        assert job.events >= 1 and job.last_stage == "Trader"
+
+        svc2.cancel_roguelike_nowait()
+        if svc2._roguelike_task is not None:
+            try:
+                await svc2._roguelike_task
+            except asyncio.CancelledError:
+                pass
+        assert svc2._roguelike_tracker.running is None
+
+        # finish 幂等
+        prev_state = job.state
+        svc2._roguelike_tracker.finish(job, RM.RoguelikeJobState.FAILED, error_code="late")
+        assert job.state == prev_state
+
+
+@case("TK72", "roguelike", "config_and_source_invariants")
+def test_tk72_roguelike_config_i18n_single_writer_and_standalone_check():
+    """TK72 · 四处配置 19 键一致且 roguelike_enabled=false；zh/en i18n 对齐；仅 _enqueue_roguelike 调 start；build_standalone --check 通过。"""
+    import tomllib
+
+    plugin_mod = _load_plugin_module("tk72")
+    code_keys = set(plugin_mod._CONFIG_KEYS)
+    schema = json.loads((PLUGIN_ROOT / "config.schema.json").read_text(encoding="utf-8"))
+    schema_props = schema["properties"]["arknights"]["properties"]
+    manifest = tomllib.loads((PLUGIN_ROOT / "plugin.toml").read_text(encoding="utf-8"))["arknights"]
+    example = tomllib.loads((PLUGIN_ROOT / "config.example.toml").read_text(encoding="utf-8"))["arknights"]
+
+    assert len(code_keys) == 19
+    assert code_keys == set(schema_props) == set(manifest) == set(example)
+    assert schema_props["roguelike_enabled"]["default"] is False
+    assert manifest["roguelike_enabled"] is False
+    assert example["roguelike_enabled"] is False
+
+    zh = json.loads((PLUGIN_ROOT / "i18n" / "zh-CN.json").read_text(encoding="utf-8"))
+    en = json.loads((PLUGIN_ROOT / "i18n" / "en.json").read_text(encoding="utf-8"))
+    assert set(zh.keys()) == set(en.keys())
+
+    tsx = (PLUGIN_ROOT / "ui" / "panel.tsx").read_text(encoding="utf-8")
+    assert 'task?.task_type === "Fight"' in tsx
+    assert 'task?.task_type === "Award"' in tsx
+    assert 'task?.task_type === "Roguelike"' in tsx
+
+    svc_src = (PLUGIN_ROOT / "companion" / "service.py").read_text(encoding="utf-8")
+    tree = ast.parse(svc_src)
+    start_callers: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for sub in ast.walk(node):
+                if (
+                    isinstance(sub, ast.Call)
+                    and isinstance(sub.func, ast.Attribute)
+                    and sub.func.attr == "start"
+                    and isinstance(sub.func.value, ast.Attribute)
+                    and sub.func.value.attr == "_roguelike_tracker"
+                ):
+                    start_callers.add(node.name)
+    assert start_callers == {"_enqueue_roguelike"}, f"意外 _roguelike_tracker.start 调用点：{start_callers}"
+
+    # on_shutdown 调 cancel_roguelike_nowait
+    init_src = (PLUGIN_ROOT / "__init__.py").read_text(encoding="utf-8")
+    assert "cancel_roguelike_nowait" in init_src
+
+    # standalone --check
+    spec = importlib.util.spec_from_file_location("build_standalone_tk72", PLUGIN_ROOT / "scripts" / "build_standalone.py")
+    assert spec is not None and spec.loader is not None
+    bs_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(bs_mod)
+    assert bs_mod.main(["--check"]) == 0
 
 
 if __name__ == "__main__":

@@ -56,6 +56,7 @@ from .companion.service import (
 from .maa.errors import EngineError
 from .maa.fight import FIGHT_STAGE_ALLOWLIST
 from .maa.provision import KNOWN_RELEASES, platform_key
+from .maa.roguelike import ROGUELIKE_THEME_ORDER
 from .maa.runtime import MaaRuntime
 
 logger = logging.getLogger(__name__)
@@ -93,6 +94,9 @@ TIMEOUT_FIGHT_UI: Final = 30
 TIMEOUT_AWARD_REQUEST: Final = 30
 TIMEOUT_AWARD_CONFIRM: Final = 30
 TIMEOUT_AWARD_UI: Final = 30
+TIMEOUT_ROGUELIKE_REQUEST: Final = 30
+TIMEOUT_ROGUELIKE_CONFIRM: Final = 30
+TIMEOUT_ROGUELIKE_UI: Final = 30
 
 _FIGHT_REQUEST_SCHEMA: Final = {
     "type": "object",
@@ -140,16 +144,42 @@ _AWARD_REQUEST_SCHEMA: Final = {
     },
 }
 
+_ROGUELIKE_REQUEST_SCHEMA: Final = {
+    "type": "object",
+    "properties": {
+        "theme": {
+            "type": "string",
+            "enum": list(ROGUELIKE_THEME_ORDER),
+            "description": "要刷源石锭的肉鸽主题（必填，区分大小写）。",
+        },
+        "investments_count": {
+            "type": "integer",
+            "description": "单次任务投资次数上限，1–100，默认 20（未实机验证的估计初值）。",
+        },
+        "stop_when_investment_full": {
+            "type": "boolean",
+            "description": "投满后是否停止继续开局（默认 true）。",
+        },
+        "investment_with_more_score": {
+            "type": "boolean",
+            "description": "投资后是否在局内商店顺带购物（默认 false）。",
+        },
+    },
+    "required": ["theme"],
+}
+
 # 入口 metadata：把有副作用的入口从 Agent（喵能力）的按需派发里排除。
 # 依据官方文档 `zh-CN/plugins/entries`「Agent 能看到哪些入口」：入口在 metadata 里
 # 设 `agent_hidden=true` 时该入口不参与 Agent 派发；原文同时明确「这些开关只影响 Agent。
 # 入口仍然可以从插件管理器和其他插件调用」。`@plugin_entry` 的 `metadata` 参数见
-# 官方文档 `zh-CN/plugins/decorators`「@plugin_entry」参数表。这里用于有副作用的 14 条入口 ——
+# 官方文档 `zh-CN/plugins/decorators`「@plugin_entry」参数表。这里用于有副作用的 18 条入口 ——
 # reconnect / engine_repair / task_probe / fight_probe / request_fight / fight_confirm /
 # fight_ui_submit / fight_ui_stop / request_award / award_confirm / award_ui_submit /
-# award_ui_stop / kb_sync / prts_sync：它们同时**故意不注册** `@llm_tool`
-# （`arknights_request_fight` / `arknights_request_award` 除外，它们的 `@llm_tool` 只弹确认卡、
-# 不直接执行，供主对话模型用；`agent_hidden` 只把它从 Agent 筛选里拿掉，`@llm_tool` 注册不受影响）。
+# award_ui_stop / request_roguelike / roguelike_confirm / roguelike_ui_submit /
+# roguelike_ui_stop / kb_sync / prts_sync：它们同时**故意不注册** `@llm_tool`
+# （`arknights_request_fight` / `arknights_request_award` / `arknights_request_roguelike` 除外，
+# 它们的 `@llm_tool` 只弹确认卡、不直接执行，供主对话模型用；`agent_hidden` 只把它从 Agent 筛选里
+# 拿掉，`@llm_tool` 注册不受影响）。
 _AGENT_HIDDEN_ENTRY: Final[dict[str, bool]] = {"agent_hidden": True}
 
 # --- 引擎自身的两个超时（秒）---
@@ -199,6 +229,7 @@ _CONFIG_KEYS: Final = (
     "control_enabled",
     "fight_enabled",
     "award_enabled",
+    "roguelike_enabled",
     "adb_address",
     "adb_path",
     "adb_connect_config",
@@ -398,8 +429,12 @@ class ArknightsNekoCompanion(NekoPluginBase):
         杀掉整个进程，比我们自己"放弃等待 + 记一条 warning"要糟得多。
         """
         if self._service is not None:
-            self._service.cancel_fight_worker_nowait()
-            self._service.cancel_award_nowait()
+            try:
+                self._service.cancel_fight_worker_nowait()
+                self._service.cancel_award_nowait()
+                self._service.cancel_roguelike_nowait()
+            except Exception:  # noqa: BLE001
+                logger.exception("on_shutdown failed while cancelling control workers")
         try:
             await asyncio.wait_for(self._shutdown_inner(), timeout=SHUTDOWN_BUDGET)
         except (asyncio.TimeoutError, TimeoutError):
@@ -740,7 +775,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
         description="（实验性）下发一个不耗理智的试金石任务并回报状态：StartUp=回到主界面；"
         "CloseDown=关闭游戏客户端，必须 confirm=true 且仅 ADB 模式。需要配置 control_enabled=true。"
         "Fight 刷关请用 arknights_request_fight / 面板 / arknights_fight_probe；"
-        "Award 领奖请用 arknights_request_award / 面板 / arknights_award_ui_submit。"
+        "Award 领奖请用 arknights_request_award / 面板 / arknights_award_ui_submit；"
+        "Roguelike 自动投资请用 arknights_request_roguelike / 面板 / arknights_roguelike_ui_submit。"
         "未注册为 llm_tool（对话主模型不可见；已设 agent_hidden）。",
         metadata=_AGENT_HIDDEN_ENTRY,
     )
@@ -1120,6 +1156,165 @@ class ArknightsNekoCompanion(NekoPluginBase):
         return self._trace_call("arknights_award_ui_stop", args, outcome)
 
     # ------------------------------------------------------------------
+    # 入口 18：对话发起肉鸽自动投资申请（llm_tool，只发确认卡、不直接执行）
+    # ------------------------------------------------------------------
+    @plugin_entry(
+        id="arknights_request_roguelike",
+        timeout=TIMEOUT_ROGUELIKE_REQUEST,
+        name="申请肉鸽自动投资",
+        description="（实验性，长任务）向玩家发出肉鸽自动投资（刷源石锭，仅 mode=1）确认卡片；"
+        "玩家点确认前不会执行。需要 control_enabled 与 roguelike_enabled 都为 true。",
+        metadata=_AGENT_HIDDEN_ENTRY,
+    )
+    @llm_tool(
+        name="arknights_request_roguelike",
+        timeout=TIMEOUT_ROGUELIKE_REQUEST,
+        parameters=_ROGUELIKE_REQUEST_SCHEMA,
+        description="只在玩家明确要求自动去刷源石锭/肉鸽投资时调用；不是询问肉鸽攻略"
+        "（攻略或选人建议请用 arknights_roguelike_advice）。"
+        "这一步**只是发起申请**：会向玩家弹出确认卡片，玩家点「确认」之前不会执行。"
+        "调用后只能说「我发了肉鸽投资确认卡，等你点」，不得说成已经开始或保证赚多少源石锭；"
+        "仅支持 mode=1（每局第一层投资完即退出，最多 5 局），同一时间只有一张确认卡，不要重复调用，也不要替玩家确认。",
+    )
+    async def arknights_request_roguelike(
+        self,
+        theme: Any = None,
+        investments_count: Any = None,
+        stop_when_investment_full: Any = None,
+        investment_with_more_score: Any = None,
+        **_: Any,
+    ) -> Any:
+        raw_opts = {
+            k: v
+            for k, v in (
+                ("theme", theme),
+                ("investments_count", investments_count),
+                ("stop_when_investment_full", stop_when_investment_full),
+                ("investment_with_more_score", investment_with_more_score),
+            )
+            if v is not None
+        }
+        args = {"options": raw_opts}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_request_roguelike", args=args)
+        outcome = await service.handle_roguelike_request(options=raw_opts)
+        return self._trace_call("arknights_request_roguelike", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 19：确认或取消肉鸽自动投资申请（仅给卡片与面板按钮，非 llm_tool）
+    # ------------------------------------------------------------------
+    @ui.action(
+        id="arknights_roguelike_confirm",
+        label="确认或取消肉鸽投资申请",
+        tone="primary",
+        refresh_context=True,
+    )
+    @plugin_entry(
+        id="arknights_roguelike_confirm",
+        timeout=TIMEOUT_ROGUELIKE_CONFIRM,
+        name="肉鸽投资确认",
+        description="（实验性）确认或取消一张待确认的肉鸽自动投资申请，只给确认卡片和面板按钮调用。"
+        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用（已设 agent_hidden）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
+    )
+    async def arknights_roguelike_confirm(
+        self,
+        intent_id: str = "",
+        decision: str = "",
+        **_: Any,
+    ) -> Any:
+        args = {
+            "decision": str(decision or "")[:16],
+            "intent_len": len(str(intent_id or "")),
+        }
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_roguelike_confirm", args=args)
+        outcome = await service.handle_roguelike_confirm(
+            intent_id=str(intent_id or ""),
+            decision=decision,
+        )
+        return self._trace_call("arknights_roguelike_confirm", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 20：面板表单提交肉鸽自动投资（非 llm_tool，面板弹窗即玩家确认）
+    # ------------------------------------------------------------------
+    @ui.action(
+        id="arknights_roguelike_ui_submit",
+        label="提交肉鸽投资",
+        tone="primary",
+        refresh_context=True,
+    )
+    @plugin_entry(
+        id="arknights_roguelike_ui_submit",
+        timeout=TIMEOUT_ROGUELIKE_UI,
+        name="面板提交肉鸽投资",
+        description="（实验性）由 Hosted UI 面板提交白名单肉鸽自动投资任务（面板弹窗即玩家确认），"
+        "必须附带当前会话 session_id 以防过期会话误提交。"
+        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用（已设 agent_hidden）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
+    )
+    async def arknights_roguelike_ui_submit(
+        self,
+        theme: Any = None,
+        investments_count: Any = None,
+        stop_when_investment_full: Any = None,
+        investment_with_more_score: Any = None,
+        session_id: Any = None,
+        **_: Any,
+    ) -> Any:
+        expected_sid: int | None = None
+        if isinstance(session_id, int) and not isinstance(session_id, bool):
+            expected_sid = session_id
+        elif isinstance(session_id, str) and session_id.strip().isdigit():
+            expected_sid = int(session_id.strip())
+        raw_opts = {
+            k: v
+            for k, v in (
+                ("theme", theme),
+                ("investments_count", investments_count),
+                ("stop_when_investment_full", stop_when_investment_full),
+                ("investment_with_more_score", investment_with_more_score),
+            )
+            if v is not None
+        }
+        args = {"options": raw_opts, "session_id": expected_sid}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_roguelike_ui_submit", args=args)
+        outcome = await service.handle_roguelike_submit(
+            options=raw_opts,
+            expected_session_id=expected_sid,
+        )
+        return self._trace_call("arknights_roguelike_ui_submit", args, outcome)
+
+    # ------------------------------------------------------------------
+    # 入口 21：面板停止肉鸽自动投资（非 llm_tool，不受开关限制）
+    # ------------------------------------------------------------------
+    @ui.action(
+        id="arknights_roguelike_ui_stop",
+        label="停止肉鸽投资",
+        tone="danger",
+        refresh_context=True,
+    )
+    @plugin_entry(
+        id="arknights_roguelike_ui_stop",
+        timeout=TIMEOUT_ROGUELIKE_UI,
+        name="面板停止肉鸽投资",
+        description="（实验性）由 Hosted UI 面板停止当前肉鸽自动投资任务（不受肉鸽开关限制，不碰刷关队列）。"
+        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用（已设 agent_hidden）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
+    )
+    async def arknights_roguelike_ui_stop(self, **_: Any) -> Any:
+        args: dict[str, Any] = {}
+        service = await self._ready_service()
+        if service is None:
+            return self._no_service(tool_name="arknights_roguelike_ui_stop", args=args)
+        outcome = await service.handle_roguelike_stop()
+        return self._trace_call("arknights_roguelike_ui_stop", args, outcome)
+
+    # ------------------------------------------------------------------
     # Hosted UI 只读面板上下文（与 plugin.toml [[plugin.ui.panel]] context="dashboard" 对应）
     # ------------------------------------------------------------------
     @ui.context(id="dashboard", title="yui 陪玩")
@@ -1155,13 +1350,17 @@ class ArknightsNekoCompanion(NekoPluginBase):
                 "control_enabled": False,
                 "fight_enabled": False,
                 "award_enabled": False,
+                "roguelike_enabled": False,
                 "session_id": None,
                 "can_submit": False,
                 "block_reason": "control_disabled",
                 "award_can_submit": False,
                 "award_block_reason": "control_disabled",
+                "roguelike_can_submit": False,
+                "roguelike_block_reason": "control_disabled",
                 "limits": {},
                 "award_limits": {},
+                "roguelike_limits": {},
             },
             "fight": {
                 "queue": {},
@@ -1171,6 +1370,12 @@ class ArknightsNekoCompanion(NekoPluginBase):
                 "events": [],
             },
             "award": {
+                "job": None,
+                "recent": [],
+                "pending_intent": None,
+                "recent_intents": [],
+            },
+            "roguelike_run": {
                 "job": None,
                 "recent": [],
                 "pending_intent": None,

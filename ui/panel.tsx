@@ -84,6 +84,7 @@ type ControlView = {
   control_enabled?: boolean
   fight_enabled?: boolean
   award_enabled?: boolean
+  roguelike_enabled?: boolean
   mode?: string
   runtime_ready?: boolean
   session_id?: number | null
@@ -91,6 +92,8 @@ type ControlView = {
   block_reason?: string
   award_can_submit?: boolean
   award_block_reason?: string
+  roguelike_can_submit?: boolean
+  roguelike_block_reason?: string
   limits?: {
     stages?: string[]
     times_max?: number
@@ -103,6 +106,55 @@ type ControlView = {
     default_options?: string[]
     intent_ttl_s?: number
   }
+  roguelike_limits?: {
+    themes?: string[]
+    default_theme?: string
+    investments_default?: number
+    investments_min?: number
+    investments_max?: number
+    starts_cap?: number
+    intent_ttl_s?: number
+  }
+}
+
+type RoguelikeJobView = {
+  job_id?: string
+  theme?: string
+  mode?: number
+  investments_count?: number
+  stop_when_investment_full?: boolean
+  investment_with_more_score?: boolean
+  state?: string
+  origin?: string
+  run_id?: string
+  error_code?: string
+  cancel_reason?: string
+  started_at?: number
+  finished_at?: number
+  last_stage?: string
+  events?: number
+  max_gap_s?: number
+}
+
+type RoguelikeRunView = {
+  job?: RoguelikeJobView | null
+  recent?: RoguelikeJobView[]
+  pending_intent?: {
+    intent_id?: string
+    theme?: string
+    mode?: number
+    investments_count?: number
+    stop_when_investment_full?: boolean
+    investment_with_more_score?: boolean
+    expires_in_s?: number
+  } | null
+  recent_intents?: Array<{
+    theme?: string
+    investments_count?: number
+    state?: string
+    resolved_reason?: string
+    job_id?: string
+  }>
 }
 
 type AwardJobView = {
@@ -197,6 +249,7 @@ type CompanionDashboardState = {
   control?: ControlView
   fight?: FightView
   award?: AwardView
+  roguelike_run?: RoguelikeRunView
 }
 
 type ArknightsConfigSection = {
@@ -556,6 +609,7 @@ function AwardControlCard(props: PluginSurfaceProps<CompanionDashboardState>) {
     link_reconnecting: t("award.view.blocked.reconnecting"),
     fight_busy: t("award.view.blocked.fightBusy"),
     award_busy: t("award.view.blocked.awardBusy"),
+    roguelike_busy: t("award.view.blocked.roguelikeBusy"),
   }
   const stateLabel: Record<string, string> = {
     running: t("fight.state.running"),
@@ -744,6 +798,268 @@ function AwardControlCard(props: PluginSurfaceProps<CompanionDashboardState>) {
   )
 }
 
+function RoguelikeControlCard(props: PluginSurfaceProps<CompanionDashboardState>) {
+  const { t, state, actions, api } = props
+  const safeState = state || {}
+  const control = safeState.control || {}
+  const rogue = safeState.roguelike_run || {}
+  const task = safeState.fight?.task || null
+  const limits = control.roguelike_limits || {}
+  const themes = Array.isArray(limits.themes) && limits.themes.length > 0
+    ? limits.themes
+    : ["Phantom", "Mizuki", "Sami", "Sarkaz", "JieGarden"]
+  const invMin = typeof limits.investments_min === "number" ? limits.investments_min : 1
+  const invMax = typeof limits.investments_max === "number" ? limits.investments_max : 100
+  const invDef = typeof limits.investments_default === "number" ? limits.investments_default : 20
+
+  const [theme, setTheme] = useLocalState<string>("rogue.theme", limits.default_theme || "Phantom")
+  const [investments, setInvestments] = useLocalState<number>("rogue.investments", invDef)
+  const [stopWhenFull, setStopWhenFull] = useLocalState<boolean>("rogue.stopWhenFull", true)
+  const [moreScore, setMoreScore] = useLocalState<boolean>("rogue.moreScore", false)
+  const [actionError, setActionError] = useLocalState<string>("rogue.actionError", "")
+
+  const runningJob = rogue.job || null
+  const recentList = Array.isArray(rogue.recent) ? rogue.recent : []
+  const pendingIntent = rogue.pending_intent || null
+  const isRogueTask = task?.task_type === "Roguelike"
+  const isBusy = Boolean(runningJob || (isRogueTask && task?.active) || pendingIntent)
+
+  useEffect(() => {
+    if (!isBusy || typeof setInterval !== "function") return
+    const timer = setInterval(() => {
+      try {
+        void api?.refresh?.()
+      } catch {
+        // ignore polling error
+      }
+    }, 5000)
+    return () => {
+      if (typeof clearInterval === "function") clearInterval(timer)
+    }
+  }, [isBusy])
+
+  const submitAction: HostedAction | undefined = actions?.arknights_roguelike_ui_submit
+  const confirmAction: HostedAction | undefined = actions?.arknights_roguelike_confirm
+  const stopAction: HostedAction | undefined = actions?.arknights_roguelike_ui_stop
+
+  const blocked: Record<string, string> = {
+    control_disabled: t("rogue.view.blocked.control"),
+    roguelike_disabled: t("rogue.view.blocked.roguelike"),
+    win32_unsupported: t("rogue.view.blocked.win32"),
+    not_ready: t("rogue.view.blocked.notReady"),
+    link_reconnecting: t("rogue.view.blocked.reconnecting"),
+    fight_busy: t("rogue.view.blocked.fightBusy"),
+    award_busy: t("rogue.view.blocked.awardBusy"),
+    roguelike_busy: t("rogue.view.blocked.roguelikeBusy"),
+  }
+  const stateLabel: Record<string, string> = {
+    running: t("fight.state.running"),
+    succeeded: t("fight.state.succeeded"),
+    stopped: t("fight.state.stopped"),
+    failed: t("fight.state.failed"),
+    cancelled: t("fight.state.cancelled"),
+  }
+  const themeLabel = (k: string): string => t(`rogue.view.theme.${k}`)
+
+  if (!submitAction && !stopAction && !confirmAction) {
+    return (
+      <Card title={t("rogue.view.cardTitle")}>
+        <Alert tone="warning" message={t("rogue.noActions")} />
+      </Card>
+    )
+  }
+
+  const canSubmit = control.roguelike_can_submit === true
+  const blockMsg = blocked[control.roguelike_block_reason || ""] || t("rogue.view.blocked.control")
+  const validTheme = Boolean(theme && themes.includes(theme))
+  const submitValues: Record<string, unknown> = {
+    theme,
+    investments_count: investments,
+    stop_when_investment_full: stopWhenFull,
+    investment_with_more_score: moreScore,
+    session_id: control.session_id ?? null,
+  }
+
+  const allJobs: RoguelikeJobView[] = [
+    ...(runningJob ? [runningJob] : []),
+    ...recentList,
+  ]
+
+  return (
+    <Card title={t("rogue.view.cardTitle")}>
+      <Stack gap={12}>
+        <Alert tone="warning" message={t("rogue.warn.inProgressRun")} />
+        {!canSubmit ? <Alert tone="info" message={blockMsg} /> : null}
+        {actionError ? <Alert tone="warning" message={actionError} /> : null}
+
+        <Text>{t("rogue.form.title")}</Text>
+        <Grid cols={2} gap={12}>
+          <Field label={t("rogue.form.theme")}>
+            <Select
+              value={theme}
+              options={themes.map((th) => ({ value: th, label: `${themeLabel(th)} (${th})` }))}
+              onChange={(val: string) => setTheme(val)}
+            />
+          </Field>
+          <Field label={t("rogue.form.investments")}>
+            <NumberInput
+              value={investments}
+              min={invMin}
+              max={invMax}
+              onChange={(val: number) => setInvestments(val)}
+            />
+          </Field>
+        </Grid>
+
+        <Grid cols={2} gap={8}>
+          <Checkbox
+            label={t("rogue.form.stopWhenFull")}
+            checked={stopWhenFull}
+            onChange={(checked: boolean) => setStopWhenFull(checked)}
+          />
+          <Checkbox
+            label={t("rogue.form.moreScore")}
+            checked={moreScore}
+            onChange={(checked: boolean) => setMoreScore(checked)}
+          />
+        </Grid>
+
+        <Tip text={t("rogue.view.estimateNote")} />
+        {!validTheme ? <Tip text={t("rogue.form.pickTheme")} /> : null}
+
+        <Toolbar>
+          <ToolbarGroup>
+            {submitAction ? (
+              <ActionButton
+                action={submitAction}
+                label={t("rogue.form.submit")}
+                tone="primary"
+                disabled={!canSubmit || !validTheme}
+                confirm={t("rogue.confirmSubmit")}
+                values={submitValues}
+                onError={(err: unknown) => setActionError(String(err || ""))}
+                onSuccess={() => setActionError("")}
+              />
+            ) : null}
+            {stopAction ? (
+              <ActionButton
+                action={stopAction}
+                label={t("rogue.stop.label")}
+                tone="danger"
+                disabled={!runningJob && !(isRogueTask && task?.active)}
+                confirm={t("rogue.stop.confirm")}
+                onError={(err: unknown) => setActionError(String(err || ""))}
+                onSuccess={() => setActionError("")}
+              />
+            ) : null}
+          </ToolbarGroup>
+        </Toolbar>
+
+        {pendingIntent && pendingIntent.intent_id && confirmAction ? (
+          <Stack gap={8}>
+            <Divider />
+            <Text>{t("rogue.pending.title")}</Text>
+            <KeyValue
+              items={[
+                {
+                  key: "theme",
+                  label: t("rogue.form.theme"),
+                  value: pendingIntent.theme ? themeLabel(pendingIntent.theme) : "-",
+                },
+                {
+                  key: "investments",
+                  label: t("rogue.view.limits"),
+                  value: String(pendingIntent.investments_count ?? invDef),
+                },
+                {
+                  key: "expires",
+                  label: t("rogue.pending.expires"),
+                  value: `${pendingIntent.expires_in_s ?? 0}s`,
+                },
+              ]}
+            />
+            <Toolbar>
+              <ToolbarGroup>
+                <ActionButton
+                  action={confirmAction}
+                  label={t("rogue.pending.approve")}
+                  tone="primary"
+                  values={{ intent_id: pendingIntent.intent_id, decision: "approve" }}
+                  onError={(err: unknown) => setActionError(String(err || ""))}
+                  onSuccess={() => setActionError("")}
+                />
+                <ActionButton
+                  action={confirmAction}
+                  label={t("rogue.pending.reject")}
+                  tone="default"
+                  values={{ intent_id: pendingIntent.intent_id, decision: "reject" }}
+                  onError={(err: unknown) => setActionError(String(err || ""))}
+                  onSuccess={() => setActionError("")}
+                />
+              </ToolbarGroup>
+            </Toolbar>
+          </Stack>
+        ) : null}
+
+        <Divider />
+        {runningJob || (isRogueTask && task?.active) ? (
+          <Stack gap={8}>
+            {task?.stop_pending ? (
+              <StatusBadge tone="warning" label={t("fight.progress.stopping")} />
+            ) : null}
+            <KeyValue
+              items={[
+                {
+                  key: "theme",
+                  label: t("rogue.form.theme"),
+                  value: runningJob?.theme ? themeLabel(runningJob.theme) : "-",
+                },
+                {
+                  key: "stage",
+                  label: t("rogue.view.running"),
+                  value: runningJob?.last_stage || task?.stage || "-",
+                },
+                {
+                  key: "elapsed",
+                  label: t("rogue.view.elapsed"),
+                  value:
+                    typeof task?.elapsed_s === "number"
+                      ? `${Math.round(task.elapsed_s)}s`
+                      : "-",
+                },
+              ]}
+            />
+          </Stack>
+        ) : (
+          <Text>{t("rogue.view.idle")}</Text>
+        )}
+
+        <Divider />
+        <Text>{t("rogue.view.recent")}</Text>
+        {allJobs.length > 0 ? (
+          <DataTable
+            columns={[
+              { key: "theme", label: t("rogue.form.theme") },
+              { key: "investments", label: t("rogue.view.limits") },
+              { key: "state", label: t("fight.queue.colState") },
+              { key: "origin", label: t("fight.queue.colOrigin") },
+            ]}
+            rows={allJobs.map((j, idx) => ({
+              key: j.job_id || `rogue-${idx}`,
+              theme: j.theme ? themeLabel(j.theme) : "-",
+              investments: String(j.investments_count ?? "-"),
+              state: stateLabel[j.state || ""] || j.state || "-",
+              origin: j.origin || "panel",
+            }))}
+          />
+        ) : (
+          <Text>{t("rogue.view.idle")}</Text>
+        )}
+      </Stack>
+    </Card>
+  )
+}
+
 export default function CompanionPanel(props: PluginSurfaceProps<CompanionDashboardState>) {
   const { t, state, config } = props
   const safeState = state || {}
@@ -837,6 +1153,7 @@ export default function CompanionPanel(props: PluginSurfaceProps<CompanionDashbo
 
         <FightControlCard {...props} />
         <AwardControlCard {...props} />
+        <RoguelikeControlCard {...props} />
 
         <Card title={t("screenshot.cardTitle")}>
           {screenshot ? (

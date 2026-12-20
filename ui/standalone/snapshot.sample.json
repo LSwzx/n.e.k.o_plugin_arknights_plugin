@@ -57,6 +57,7 @@
     "control_enabled": true,
     "fight_enabled": true,
     "award_enabled": true,
+    "roguelike_enabled": true,
     "mode": "adb",
     "runtime_ready": true,
     "session_id": 1,
@@ -64,6 +65,8 @@
     "block_reason": "",
     "award_can_submit": false,
     "award_block_reason": "fight_busy",
+    "roguelike_can_submit": false,
+    "roguelike_block_reason": "fight_busy",
     "limits": {
       "stages": ["1-7", "AP-5", "CA-5", "CE-5", "LS-5", "SK-5"],
       "times_max": 10,
@@ -74,6 +77,15 @@
     "award_limits": {
       "options": ["award", "mail", "orundum", "mining", "specialaccess"],
       "default_options": ["award"],
+      "intent_ttl_s": 120
+    },
+    "roguelike_limits": {
+      "themes": ["Phantom", "Mizuki", "Sami", "Sarkaz", "JieGarden"],
+      "default_theme": "Phantom",
+      "investments_default": 20,
+      "investments_min": 1,
+      "investments_max": 100,
+      "starts_cap": 5,
       "intent_ttl_s": 120
     }
   },
@@ -225,6 +237,30 @@
         "cancel_reason": "",
         "started_at": 1797675500,
         "finished_at": 1797675542
+      }
+    ],
+    "recent_intents": []
+  },
+  "roguelike_run": {
+    "job": null,
+    "recent": [
+      {
+        "job_id": "rgl00001",
+        "theme": "Phantom",
+        "mode": 1,
+        "investments_count": 20,
+        "stop_when_investment_full": true,
+        "investment_with_more_score": false,
+        "state": "succeeded",
+        "origin": "panel",
+        "run_id": "runrgl01",
+        "error_code": "",
+        "cancel_reason": "",
+        "started_at": 1797674000,
+        "finished_at": 1797674420,
+        "last_stage": "StageTraderInvestConfirm",
+        "events": 14,
+        "max_gap_s": 18.5
       }
     ],
     "recent_intents": []

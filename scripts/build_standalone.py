@@ -42,6 +42,7 @@ I18N_PREFIXES = (
     "fight.progress.",
     "fight.events.",
     "award.view.",
+    "rogue.view.",
     "footer.",
 )
 I18N_EXACT = frozenset({"fight.form.stoneNever"})
@@ -104,6 +105,9 @@ def _sanitize_snapshot(data: dict[str, Any]) -> dict[str, Any]:
     award = cleaned.get("award")
     if isinstance(award, dict):
         award.pop("pending_intent", None)
+    rogue = cleaned.get("roguelike_run")
+    if isinstance(rogue, dict):
+        rogue.pop("pending_intent", None)
     shot = cleaned.get("last_screenshot")
     if isinstance(shot, dict) and "url" in shot:
         shot["url"] = None

@@ -6,7 +6,7 @@
 * 所有超时、取消、迟到事件的处置都在本类，外部看不到线程；
 * **不推进 EngineState，不出文案，不碰 ctypes**（C 调用全部经由 ``wrapper``）；
 * 只读白名单的第一层守卫在本类（runtime 再防一层）；第二档「操控任务」
-  （``CONTROL_TASK_SPECS``，含 ``StartUp`` / ``CloseDown`` / ``Fight``）独立成表，与只读白名单完全隔离。
+  （``CONTROL_TASK_SPECS``，含 ``StartUp`` / ``CloseDown`` / ``Fight`` / ``Award`` / ``Roguelike``）独立成表，与只读白名单完全隔离。
 
 三条结构性事实（决定了本文件的形状）
 ------------------------------------
@@ -88,6 +88,12 @@ from .fight import (
     FightSummary,
     build_fight_params,
 )
+from .roguelike import (
+    ROGUELIKE_DEADLINE_S,
+    ROGUELIKE_STALL_S,
+    RoguelikeRequest,
+    build_roguelike_params,
+)
 from .wrapper import (
     PNG_SIGNATURE,
     AsstHandle,
@@ -116,6 +122,7 @@ __all__ = [
     "FightRequest",
     "FightSummary",
     "AwardRequest",
+    "RoguelikeRequest",
     "ResolutionStatus",
     "LinkState",
     "Resolution",
@@ -153,13 +160,13 @@ class ControlTaskSpec:
     """操控任务规格：参数与超时硬编码，调用方不得覆盖。"""
 
     task_type: str
-    risk: str                              # "low" | "disruptive" | "consumes_sanity" | "claims_rewards"
+    risk: str                              # "low" | "disruptive" | "consumes_sanity" | "claims_rewards" | "long_running"
     deadline_s: float                      # 整轮硬上限
     stall_s: float                         # 连续无任务事件多久算卡死
     fixed_params: Mapping[str, Any]        # 写死的参数，调用方不能覆盖
     adb_only: bool = False
     needs_confirm: bool = False
-    params_kind: str = ""                  # "" | "fight" | "award"
+    params_kind: str = ""                  # "" | "fight" | "award" | "roguelike"
     forward_client_type: bool = True
 
 
@@ -200,6 +207,17 @@ CONTROL_TASK_SPECS: Final[Mapping[str, ControlTaskSpec]] = {
         adb_only=True,
         needs_confirm=True,
         params_kind="award",
+        forward_client_type=False,
+    ),
+    "Roguelike": ControlTaskSpec(
+        "Roguelike",
+        "long_running",
+        ROGUELIKE_DEADLINE_S,
+        ROGUELIKE_STALL_S,
+        {},
+        adb_only=True,
+        needs_confirm=True,
+        params_kind="roguelike",
         forward_client_type=False,
     ),
 }
@@ -1019,6 +1037,7 @@ class MaaAdapter:
         *,
         fight: FightRequest | None = None,
         award: AwardRequest | None = None,
+        roguelike: RoguelikeRequest | None = None,
     ) -> ControlTaskSpec:
         """P3 白名单与参数预检（0 次 C 调用）。"""
         spec = CONTROL_TASK_SPECS.get(task_type)
@@ -1071,6 +1090,22 @@ class MaaAdapter:
         elif award is not None:
             raise self._fault(
                 TaskParamsInvalid(task_type=task_type, reason="unexpected_award_params")
+            )
+        if spec.params_kind == "roguelike":
+            if not isinstance(roguelike, RoguelikeRequest):
+                raise self._fault(
+                    TaskParamsInvalid(task_type=task_type, reason="roguelike_params_required")
+                )
+            try:
+                RoguelikeRequest.parse(
+                    roguelike.to_options(),
+                    task_type=task_type,
+                )
+            except EngineError as exc:
+                raise self._fault(exc) from None
+        elif roguelike is not None:
+            raise self._fault(
+                TaskParamsInvalid(task_type=task_type, reason="unexpected_roguelike_params")
             )
         return spec
 
@@ -1134,6 +1169,7 @@ class MaaAdapter:
         mode: str = "adb",
         fight: FightRequest | None = None,
         award: AwardRequest | None = None,
+        roguelike: RoguelikeRequest | None = None,
         on_status: Callable[[TaskEvent], None] | None = None,
         deadline_s: float | None = None,
     ) -> TaskResult:
@@ -1146,6 +1182,7 @@ class MaaAdapter:
             mode,
             fight=fight,
             award=award,
+            roguelike=roguelike,
         )
         self._preflight_run(task_type)
         if not self._run_gate.acquire(blocking=False):
@@ -1177,6 +1214,9 @@ class MaaAdapter:
         elif spec.params_kind == "award":
             assert award is not None
             params_dict = build_award_params(award)
+        elif spec.params_kind == "roguelike":
+            assert roguelike is not None
+            params_dict = build_roguelike_params(roguelike)
         else:
             params_dict = dict(spec.fixed_params)
             if spec.forward_client_type:
@@ -1189,7 +1229,11 @@ class MaaAdapter:
         eff_deadline = (
             deadline_s
             if deadline_s is not None
-            else (fight.deadline_s() if fight is not None else None)
+            else (
+                fight.deadline_s()
+                if fight is not None
+                else (roguelike.deadline_s() if roguelike is not None else None)
+            )
         )
         try:
             task_id = self._wrapper.append_task(self._handle, task_type, params)

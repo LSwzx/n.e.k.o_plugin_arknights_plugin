@@ -33,14 +33,14 @@
         "control_enabled": {
           "type": "boolean",
           "title": "启用实验性操控总开关",
-          "description": "默认关闭（纯只读）。开启后才允许手动触发 arknights_task_probe（StartUp 与需确认的 CloseDown），也是 fight_enabled 与 award_enabled 的前置总开关。",
+          "description": "默认关闭（纯只读）。开启后才允许手动触发 arknights_task_probe（StartUp 与需确认的 CloseDown），也是 fight_enabled、award_enabled 与 roguelike_enabled 的前置总开关。",
           "x-title-i18n": {
             "zh-CN": "启用实验性操控总开关",
             "en": "Enable Experimental Control Gate"
           },
           "x-description-i18n": {
-            "zh-CN": "默认关闭（纯只读）。开启后才允许手动触发 arknights_task_probe（StartUp 与需确认的 CloseDown），也是 fight_enabled 与 award_enabled 的前置总开关。",
-            "en": "Disabled by default (read-only). When enabled, allows manual arknights_task_probe calls (StartUp / confirmed CloseDown) and acts as the master gate for fight_enabled and award_enabled."
+            "zh-CN": "默认关闭（纯只读）。开启后才允许手动触发 arknights_task_probe（StartUp 与需确认的 CloseDown），也是 fight_enabled、award_enabled 与 roguelike_enabled 的前置总开关。",
+            "en": "Disabled by default (read-only). When enabled, allows manual arknights_task_probe calls (StartUp / confirmed CloseDown) and acts as the master gate for fight_enabled, award_enabled, and roguelike_enabled."
           },
           "default": false
         },
@@ -69,6 +69,20 @@
           "x-description-i18n": {
             "zh-CN": "默认关闭。需同时开启 control_enabled 后，才允许启用自动领奖链路：对话确认卡（arknights_request_award）与 Hosted UI 领奖面板（仅 ADB、需确认、不含限定池免费单抽 recruit）。",
             "en": "Disabled by default. Requires control_enabled=true to enable allowlisted Award claiming via chat confirmation cards (arknights_request_award) and the Hosted UI Award panel (ADB-only, confirmation required, excludes limited-banner free recruit)."
+          },
+          "default": false
+        },
+        "roguelike_enabled": {
+          "type": "boolean",
+          "title": "启用实验性肉鸽自动投资",
+          "description": "默认关闭。需同时开启 control_enabled 后，才允许启用肉鸽自动投资刷源石锭链路（仅 mode=1、仅 ADB、需确认、最多 5 局、耗时较长）。",
+          "x-title-i18n": {
+            "zh-CN": "启用实验性肉鸽自动投资",
+            "en": "Enable Experimental Roguelike Auto-Investment"
+          },
+          "x-description-i18n": {
+            "zh-CN": "默认关闭。需同时开启 control_enabled 后，才允许启用肉鸽自动投资刷源石锭链路（仅 mode=1、仅 ADB、需确认、最多 5 局、耗时较长）。",
+            "en": "Disabled by default. Requires control_enabled=true to enable allowlisted Roguelike auto-investment (mode=1 Originium Ingot farming only, ADB-only, confirmation required, capped at 5 runs, long-running)."
           },
           "default": false
         },

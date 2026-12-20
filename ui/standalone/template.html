@@ -245,7 +245,7 @@
         "standalone.tab.config": "配置预览",
         "standalone.tab.snapshot": "静态状态快照（非实时）",
         "standalone.help.whatTitle": "插件简介与安全边界",
-        "standalone.help.whatBody": "内置 MAA (MaaAssistantArknights) 引擎的 N.E.K.O 明日方舟陪玩插件，提供画面截图、引擎状态、关卡分析、肉鸽建议与国服知识库。默认只读；实验性白名单刷关与自动领奖受双开关及硬护栏保护，须经确认卡或 Hosted UI 面板确认才执行，源石永不使用且领奖不含限定池免费单抽。",
+        "standalone.help.whatBody": "内置 MAA (MaaAssistantArknights) 引擎的 N.E.K.O 明日方舟陪玩插件，提供画面截图、引擎状态、关卡分析、肉鸽建议与国服知识库。默认只读；实验性白名单刷关、自动领奖与肉鸽自动投资（仅 mode 1 刷源石锭）均受双开关及硬护栏保护，须经确认卡或 Hosted UI 面板确认才执行，源石永不使用且领奖不含限定池免费单抽。",
         "standalone.help.bootTitle": "首次安装与启动说明",
         "standalone.help.bootItems": [
           "首次启动会从 MAA 官方 Release 下载引擎（约 295 MB），下载在后台进行，不阻塞宿主启动。",
@@ -289,7 +289,7 @@
         "standalone.tab.config": "Config Preview",
         "standalone.tab.snapshot": "Static Snapshot (Non-realtime)",
         "standalone.help.whatTitle": "About & Safety Boundaries",
-        "standalone.help.whatBody": "An Arknights companion plugin for N.E.K.O powered by MaaCore, offering screen capture, engine health, stage analysis, roguelike heuristics, and CN GameData KB. Read-only by default; experimental allowlisted Fight and Award claiming require dual gates, execute only after confirmation via a confirmation card or the Hosted UI panel, lock Originite Prime to 0, and exclude limited-banner free recruit.",
+        "standalone.help.whatBody": "An Arknights companion plugin for N.E.K.O powered by MaaCore, offering screen capture, engine health, stage analysis, roguelike heuristics, and CN GameData KB. Read-only by default; experimental allowlisted Fight, Award claiming, and Roguelike auto-investment (Mode 1 only) require dual gates, execute only after confirmation via a confirmation card or the Hosted UI panel, lock Originite Prime to 0, and exclude limited-banner free recruit.",
         "standalone.help.bootTitle": "First Install & Startup",
         "standalone.help.bootItems": [
           "On first start, the plugin downloads the official MAA Release (~295 MB) in the background without blocking startup.",
@@ -458,7 +458,7 @@
       for (var i = 0; i < keys.length; i++) {
         var k = keys[i];
         var p = props[k] || {};
-        var isGate = (k === "control_enabled" || k === "fight_enabled" || k === "award_enabled");
+        var isGate = (k === "control_enabled" || k === "fight_enabled" || k === "award_enabled" || k === "roguelike_enabled");
         var title = (p["x-title-i18n"] && p["x-title-i18n"][locale]) || p.title || k;
         var desc = (p["x-description-i18n"] && p["x-description-i18n"][locale]) || p.description || "";
         var defVal = p.default !== undefined ? JSON.stringify(p.default) : "-";
@@ -623,7 +623,8 @@
         not_ready: t("award.view.blocked.notReady"),
         link_reconnecting: t("award.view.blocked.reconnecting"),
         fight_busy: t("award.view.blocked.fightBusy"),
-        award_busy: t("award.view.blocked.awardBusy")
+        award_busy: t("award.view.blocked.awardBusy"),
+        roguelike_busy: t("award.view.blocked.roguelikeBusy")
       };
       html += '<div class="card"><h2>' + esc(t("award.view.cardTitle")) + "</h2>";
       if (ctl.award_block_reason && awardBlockedMap[ctl.award_block_reason]) {
@@ -650,6 +651,60 @@
         html += "</tbody></table></div>";
       } else {
         html += '<div class="muted">' + esc(t("award.view.idle")) + "</div>";
+      }
+      html += "</div>";
+
+      // Roguelike auto-investment read-only card
+      var rogue = snap.roguelike_run || {};
+      var rogueLimits = ctl.roguelike_limits || {};
+      var rogueJob = rogue.job || null;
+      var rogueRecent = Array.isArray(rogue.recent) ? rogue.recent : [];
+      var rogueBlockedMap = {
+        control_disabled: t("rogue.view.blocked.control"),
+        roguelike_disabled: t("rogue.view.blocked.roguelike"),
+        win32_unsupported: t("rogue.view.blocked.win32"),
+        not_ready: t("rogue.view.blocked.notReady"),
+        link_reconnecting: t("rogue.view.blocked.reconnecting"),
+        fight_busy: t("rogue.view.blocked.fightBusy"),
+        award_busy: t("rogue.view.blocked.awardBusy"),
+        roguelike_busy: t("rogue.view.blocked.roguelikeBusy")
+      };
+      var rogueThemeMap = {
+        Phantom: t("rogue.view.theme.Phantom"),
+        Mizuki: t("rogue.view.theme.Mizuki"),
+        Sami: t("rogue.view.theme.Sami"),
+        Sarkaz: t("rogue.view.theme.Sarkaz"),
+        JieGarden: t("rogue.view.theme.JieGarden")
+      };
+      html += '<div class="card"><h2>' + esc(t("rogue.view.cardTitle")) + "</h2>";
+      if (ctl.roguelike_block_reason) {
+        html += '<div class="banner">' + esc(rogueBlockedMap[ctl.roguelike_block_reason] || t("rogue.view.blocked.control")) + "</div>";
+      }
+      html += '<div class="muted">' + esc(t("rogue.view.mode")) + " · " + esc(t("rogue.view.estimateNote")) + "</div>";
+      html += kvHtml([
+        [t("rogue.view.limits"), fmtNum(rogueLimits.investments_min) + "–" + fmtNum(rogueLimits.investments_max) + " (" + fmtNum(rogueLimits.investments_default) + ")"],
+        [t("standalone.snapshot.intentTtl"), fmtNum(rogueLimits.intent_ttl_s, "s")]
+      ]);
+      var rogueAllJobs = (rogueJob ? [rogueJob] : []).concat(rogueRecent);
+      html += "<h3>" + esc(t("rogue.view.recent")) + "</h3>";
+      if (rogueAllJobs.length > 0) {
+        html += '<div class="table-wrap"><table><thead><tr>' +
+          "<th>" + esc(t("rogue.view.running")) + "</th>" +
+          "<th>" + esc(t("rogue.view.limits")) + "</th>" +
+          "<th>" + esc(t("fight.queue.colState")) + "</th>" +
+          "<th>" + esc(t("fight.queue.colOrigin")) + "</th>" +
+          "</tr></thead><tbody>";
+        for (var rg = 0; rg < rogueAllJobs.length; rg++) {
+          var rj = rogueAllJobs[rg];
+          var thLabel = rogueThemeMap[rj.theme] || rj.theme || "-";
+          html += "<tr><td>" + esc(thLabel) + (rj.last_stage ? " · " + esc(rj.last_stage) : "") +
+            "</td><td>" + esc(rj.investments_count) +
+            "</td><td>" + esc(stateMap[rj.state] || rj.state || "-") +
+            "</td><td>" + esc(rj.origin || "panel") + "</td></tr>";
+        }
+        html += "</tbody></table></div>";
+      } else {
+        html += '<div class="muted">' + esc(t("rogue.view.idle")) + "</div>";
       }
       html += "</div>";
 

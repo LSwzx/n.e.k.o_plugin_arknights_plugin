@@ -2499,7 +2499,7 @@ PROVISION_CODES: Final[frozenset[ErrorCode]] = frozenset({
 ## 9. 本轮**不做**的事（防止范围蔓延）
 
 - 不实现 `execute_automation` 的**执行**（`logic.py` 只做白名单拒绝 + `not_implemented` 结果；不接 `append_readonly_task`。后续增量新增的实验性操控路径 `arknights_task_probe` / `arknights_fight_probe` / `arknights_fight_ui_submit` / `arknights_fight_ui_stop` / `arknights_fight_confirm` 均走 `CONTROL_TASK_SPECS` + `adapter.run_task`，默认关闭且不暴露为 `llm_tool`；对话模型仅可通过 `arknights_request_fight` 发起待玩家点击确认的卡片申请，不直接入队）。
-- 不实现 MAA 的 `Infrast` / `Recruit` / `Mall` / `Roguelike` / `Copilot` 等任务链；只读白名单由 `TaskNotAllowed` 双层守住；`Fight` 与 `Award` 仅经独立操控通路放行（`Fight` 受关卡白名单、理智药上限、硬锁 `stone=0`、会话代际绑定与运行期熔断约束；`Award` 受 `control_enabled + award_enabled` 双门禁、选项白名单且不含 `recruit`、单槽追踪与双向互斥约束）。
+- 不实现 MAA 的 `Infrast` / `Recruit` / `Mall` / `Copilot` 等任务链；只读白名单由 `TaskNotAllowed` 双层守住；`Fight`、`Award` 与 `Roguelike` 仅经独立操控通路放行（`Fight` 受关卡白名单、理智药上限、硬锁 `stone=0`、会话代际绑定与运行期熔断约束；`Award` 受 `control_enabled + award_enabled` 双门禁、选项白名单且不含 `recruit`、单槽追踪与三向互斥约束；`Roguelike` 受 `control_enabled + roguelike_enabled` 双门禁、仅放行 `mode=1` 自动投资刷源石锭、5 主题白名单、硬锁 `starts_count=5`、单槽追踪与三向互斥约束，只读建议入口 `arknights_roguelike_advice` 保持纯静态零 I/O 不变）。
 - 不写 `tests/`（归 `neko-tdd`），本文只提供可断言对象（§2 的码表、§3 的签名、§3.4.2 的迁移表、§3.5.1 的映射表）。
 - 不写 `plugin.toml`（字段依赖 G2 实测结论）。
 - 不引入任何第三方依赖（下载器用标准库 `urllib.request`，见 `provision.atomic_download`；**不引入 `httpx`/`requests`**——本插件唯一的联网行为是发版固定的一次性下载，用标准库更少攻击面）。

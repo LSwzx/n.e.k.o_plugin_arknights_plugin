@@ -1430,3 +1430,17 @@ S13 会立刻红。这条比给静态表写 20 条断言有用。
 | TK56 | `test_tk56_award_entry_decorators_schema_and_extra_kwargs_dropped` | test_task.py |
 | TK57 | `test_tk57_award_config_consistency_and_tracker_single_writer` | test_task.py |
 | TK58 | `test_tk58_award_cancel_create_card_running_job_and_shutdown` | test_task.py |
+| TK59 | `test_tk59_roguelike_request_parse_and_build_params` | test_task.py |
+| TK60 | `test_tk60_roguelike_adapter_preflight_zero_c_calls` | test_task.py |
+| TK61 | `test_tk61_roguelike_adapter_happy_path` | test_task.py |
+| TK62 | `test_tk62_roguelike_adapter_error_stop_and_timeouts` | test_task.py |
+| TK63 | `test_tk63_handle_roguelike_request_rejection_paths` | test_task.py |
+| TK64 | `test_tk64_roguelike_request_card_html_fallback_and_independent` | test_task.py |
+| TK65 | `test_tk65_roguelike_confirm_approve_reject_double_ttl_session_gate` | test_task.py |
+| TK66 | `test_tk66_roguelike_panel_submit_and_stop` | test_task.py |
+| TK67 | `test_tk67_three_way_mutual_exclusion_matrix` | test_task.py |
+| TK68 | `test_tk68_dashboard_roguelike_block_reasons_and_intent_isolation` | test_task.py |
+| TK69 | `test_tk69_roguelike_entry_decorators_schema_and_extra_kwargs_dropped` | test_task.py |
+| TK70 | `test_tk70_roguelike_copy_table_and_s01_unchanged` | test_task.py |
+| TK71 | `test_tk71_roguelike_cancel_shutdown_idempotent_and_calibration` | test_task.py |
+| TK72 | `test_tk72_roguelike_config_i18n_single_writer_and_standalone_check` | test_task.py |
