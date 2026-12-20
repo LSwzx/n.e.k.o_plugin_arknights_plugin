@@ -66,8 +66,8 @@ AWARD_OPTION_LABELS: Final[Mapping[str, str]] = {
     "mining": "采矿",
     "specialaccess": "特殊通行证/签到奖励",
 }
-AWARD_DEADLINE_S: Final[float] = 180.0
-AWARD_STALL_S: Final[float] = 90.0
+AWARD_DEADLINE_S: Final[float] = 180.0  # 经验初值，待实机验证后调整
+AWARD_STALL_S: Final[float] = 90.0  # 经验初值，待实机验证后调整
 AWARD_RECENT: Final[int] = 5
 
 

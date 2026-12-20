@@ -2172,12 +2172,30 @@ sequenceDiagram
 | entry id | 双注册 `llm_tool` | 入参 | 出参（`Ok` 的 data） | `timeout` | `ctx.images.upload()` | 失败形状 |
 |---|---|---|---|---|---|---|
 | `arknights_capture` | ✅ `arknights_capture` | `save: bool = False` | `{width, height, format, path?, too_large_for_inline?, pushed}`；`path` **只在 `save=true` 时出现** | 30 | **✅ 会**（超过内联预算时走 upload；失败降级为落盘，**文案只说"存到缓存目录"，不给路径**） | `Err(SdkError(user_text))` |
-| `arknights_status` | ✅ `arknights_status`（**只读**：查进度/查卡点；`reconnect`/`repair` 故意不注册） | — | `{state, connected, version, resolution:{status,width,height,reason}, download_progress, progress_phase, image_size, error_code, diagnostics}`（`verbose_diagnostics=true` 时另加 `instance_option_keys`：只有选项名）。**不含 `engine_root`**（A1898 ②/⑧：绝对路径不进 `data`） | 30 | ❌ 不会（纯文本） | 恒 `Ok`（不可用也是 `Ok` + `state`，因为"查状态"本身成功了） |
+| `arknights_status` | ✅ `arknights_status`（**只读**：查进度/查卡点；有副作用的入口故意不注册 `llm_tool`，且均设 `agent_hidden`，见下表） | — | `{state, connected, version, resolution:{status,width,height,reason}, download_progress, progress_phase, image_size, error_code, diagnostics}`（`verbose_diagnostics=true` 时另加 `instance_option_keys`：只有选项名）。**不含 `engine_root`**（A1898 ②/⑧：绝对路径不进 `data`） | 30 | ❌ 不会（纯文本） | 恒 `Ok`（不可用也是 `Ok` + `state`，因为"查状态"本身成功了） |
 | `arknights_analyze_stage` | ✅ `arknights_analyze_stage` | `stage: str = ""`, `concern: str = ""` | `{stage, tips, ocr_ok, ocr_error_code, pushed}` | 60 | ❌ 不会（**完全不碰设备**：OCR 未接线，不给 `stage` 时**不截图**，直接 `ocr.not_wired`） | `Err(user_text)`；显式给了 `stage` 时成功与否与设备无关 |
 | `arknights_roguelike_advice` | ✅ `arknights_roguelike_advice` | `theme: str = ""`, `current_operators: list[str] \| str = []`, `hope: int \| None`, `layer: int \| None` | `{theme, advice: [str]}`（≤3 条） | 30 | ❌ 不会（纯静态知识，无 I/O） | 恒 `Ok` |
 | `arknights_memory` | ❌ | — | `{operators_cache, depot_cache, last_stage, state}`（**只有 `last_stage` 有写入方**；另两个恒 `None`） | 不声明（同上） | ❌ 不会 | 恒 `Ok`（读失败回落 `None`） |
-| `arknights_reconnect` | ❌ | — | `{state, connected, device, resolution}` | 45 | ❌ 不会 | `Err(user_text)` |
-| `arknights_engine_repair` | ❌ | `clean: bool = False` | `{state, steps: [...], error_code, progress}`（**不含 `engine_root`**，同 A1898 ②/⑧） | 280 | ❌ 不会 | `Err(user_text)`；语义已由主理人裁决为**"重试 / 强制重下 / 卡住时恢复"**（首启自动下载由 `on_startup` 的后台任务负责，不靠这个入口）。**不接受 URL / 路径参数**（C8）。进度由**后台任务**上报，本 entry 只负责 kick 与回报快照 |
+| `arknights_reconnect` | ❌（`agent_hidden`） | — | `{state, connected, device, resolution}` | 45 | ❌ 不会 | `Err(user_text)` |
+| `arknights_engine_repair` | ❌（`agent_hidden`） | `clean: bool = False` | `{state, steps: [...], error_code, progress}`（**不含 `engine_root`**，同 A1898 ②/⑧） | 280 | ❌ 不会 | `Err(user_text)`；语义已由主理人裁决为**"重试 / 强制重下 / 卡住时恢复"**（首启自动下载由 `on_startup` 的后台任务负责，不靠这个入口）。**不接受 URL / 路径参数**（C8）。进度由**后台任务**上报，本 entry 只负责 kick 与回报快照 |
+| `arknights_task_probe` | ❌（`agent_hidden`） | `task: str = "StartUp"`, `confirm: bool = False` | 试金石任务结果与前缀/快照（受 `control_enabled` 门禁保护） | 120 | ❌ 不会 | `Err(user_text)` |
+| `arknights_fight_probe` | ❌（`agent_hidden`） | `action: str = "submit"`, `stage: str = ""`, `times: Any = 1`, `medicine: Any = 0`, `confirm: bool = False`, `job_id: str = ""` | 刷关队列快照 / 入队结果（受 `control_enabled` + `fight_enabled` 双门禁；白名单关卡、理智药上限 3、`stone=0`） | 30 | ❌ 不会 | `Err(user_text)` |
+| `arknights_request_fight` | ✅ `arknights_request_fight`（入口另设 `agent_hidden`；`@llm_tool` 只发确认卡、不直接入队） | `stage: str = ""`, `times: Any = 1`, `medicine: Any = 0` | 确认卡结果 / 待确认意图元数据（120 秒内由玩家确认） | 30 | ❌ 不会 | `Err(user_text)` |
+| `arknights_fight_confirm` | ❌（`agent_hidden`） | `intent_id: str = ""`, `decision: str = ""` | 确认/取消后的入队结果（`approve` / `reject`） | 30 | ❌ 不会 | `Err(user_text)` |
+| `arknights_fight_ui_submit` | ❌（`agent_hidden`） | `stage: str = ""`, `times: Any = 1`, `medicine: Any = 0`, `session_id: Any = None` | 面板提交的入队结果（绑当前 `session_id`，防过期会话误提交） | 30 | ❌ 不会 | `Err(user_text)` |
+| `arknights_fight_ui_stop` | ❌（`agent_hidden`） | `scope: str = "all"` | 停止后的队列 / 任务快照（`current` / `all`） | 30 | ❌ 不会 | `Err(user_text)` |
+| `arknights_kb_status` | ✅ `arknights_kb_status` | — | `KBOutcome.data`（是否就绪、数据版本、是否过期、是否正在同步） | 10 | ❌ 不会 | `Err(user_text)` |
+| `arknights_find_operator` | ✅ `arknights_find_operator` | `name: str = ""` | `{query, matches, data_version, stale_notice, attribution}` | 15 | ❌ 不会 | `Err(user_text)` |
+| `arknights_get_operator` | ✅ `arknights_get_operator` | `operator: str = ""`, `elite: int \| str \| None = None`, `level: int \| str \| None = None`, `detail: str = "brief"` | 干员精确面板 / 天赋 / 技能 / 模组与养成材料（`detail=full` 附加完整技能与卡片） | 15 | ❌ 不会 | `Err(user_text)` |
+| `arknights_stage_enemies` | ✅ `arknights_stage_enemies` | `stage: str = ""` | 关卡消耗 / 掉落 + 敌人列表与战斗数值 | 30 | ❌ 不会 | `Err(user_text)` |
+| `arknights_material_stages` | ✅ `arknights_material_stages` | `material: str = ""` | 可掉落该材料的关卡与理智消耗 | 15 | ❌ 不会 | `Err(user_text)` |
+| `arknights_kb_sync` | ❌（`agent_hidden`） | `force: bool = False` | `syncer.sync()` 结果（`ok` / `updated` / `source` / `data_version` / `counts` / `stale_notice` 等） | 280 | ❌ 不会 | `Err(user_text)` |
+| `arknights_search_lore` | ✅ `arknights_search_lore` | `query: str = ""`, `limit: int = 5` | `{results, untrusted_content: true, ...}`（PRTS 设定 / 档案分块检索，带来源与 CC BY-NC-SA 4.0 署名） | 15 | ❌ 不会 | `Err(user_text)` |
+| `arknights_stage_copilots` | ✅ `arknights_stage_copilots` | `stage: str = ""`, `limit: int = 3` | `{copilots, stage_id, stage_code, untrusted_content: true, ...}`（MAA 作业站社区作业参考） | 20 | ❌ 不会 | `Err(user_text)` |
+| `arknights_prts_sync` | ❌（`agent_hidden`） | `titles: list[str] \| str \| None = None`, `category: str = "Category:干员"`, `limit: int = 10`, `offset: int = 0`, `mode: str \| None = None`, `force: bool = False` | PRTS 抓取结果与本地 RAG 缓存统计 | 280 | ❌ 不会 | `Err(user_text)` |
+
+> **Agent 可见性（`@plugin_entry.metadata`）**：按官方文档 `zh-CN/plugins/entries`「Agent 能看到哪些入口」，`arknights_reconnect` / `arknights_engine_repair` / `arknights_task_probe` / `arknights_fight_probe` / `arknights_request_fight` / `arknights_fight_confirm` / `arknights_fight_ui_submit` / `arknights_fight_ui_stop` / `arknights_kb_sync` / `arknights_prts_sync` 这 10 个有副作用的入口均设 `metadata={"agent_hidden": True}`：不参与 Agent（喵能力）的按需派发，但仍可从插件管理器「入口点」手动触发、被其他插件调用，或被 Hosted UI 面板 / 确认卡片回调调用。`arknights_request_fight` 的 `@llm_tool` 注册不受影响（只发确认卡、不直接入队）。
+>
 
 > `timeout` 取值口径：`[FACT]` `[plugin_runtime].timeout` 有硬约束 `0 < timeout <= 300`（plugin-toml 文档）；**entry 级 `@plugin_entry(timeout=...)` 的硬上限文档未说明**，故 280 是"贴着 300 留余量"的经验值而非引用值。不显式声明时会落到宿主默认值（旧实现注释记录为 10s，本轮未在文档中核实 → 见 §7 G8）。
 >

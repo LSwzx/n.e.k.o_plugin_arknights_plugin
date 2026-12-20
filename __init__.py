@@ -119,7 +119,7 @@ _AWARD_REQUEST_SCHEMA: Final = {
     "properties": {
         "award": {
             "type": "boolean",
-            "description": "是否领取日常/周常任务奖励（默认 true）。",
+            "description": "是否领取日常/周常任务奖励（只传想领的项目；全部不传时默认仅 award）。",
         },
         "mail": {
             "type": "boolean",
@@ -139,6 +139,18 @@ _AWARD_REQUEST_SCHEMA: Final = {
         },
     },
 }
+
+# 入口 metadata：把有副作用的入口从 Agent（喵能力）的按需派发里排除。
+# 依据官方文档 `zh-CN/plugins/entries`「Agent 能看到哪些入口」：入口在 metadata 里
+# 设 `agent_hidden=true` 时该入口不参与 Agent 派发；原文同时明确「这些开关只影响 Agent。
+# 入口仍然可以从插件管理器和其他插件调用」。`@plugin_entry` 的 `metadata` 参数见
+# 官方文档 `zh-CN/plugins/decorators`「@plugin_entry」参数表。这里用于有副作用的 14 条入口 ——
+# reconnect / engine_repair / task_probe / fight_probe / request_fight / fight_confirm /
+# fight_ui_submit / fight_ui_stop / request_award / award_confirm / award_ui_submit /
+# award_ui_stop / kb_sync / prts_sync：它们同时**故意不注册** `@llm_tool`
+# （`arknights_request_fight` / `arknights_request_award` 除外，它们的 `@llm_tool` 只弹确认卡、
+# 不直接执行，供主对话模型用；`agent_hidden` 只把它从 Agent 筛选里拿掉，`@llm_tool` 注册不受影响）。
+_AGENT_HIDDEN_ENTRY: Final[dict[str, bool]] = {"agent_hidden": True}
 
 # --- 引擎自身的两个超时（秒）---
 # 这两个数不属于"入口预算"，它们是 `MaaRuntime` 的**内部**超时，但决定用户体感：
@@ -527,11 +539,16 @@ class ArknightsNekoCompanion(NekoPluginBase):
         状态快照（`state` / `last_error`）并附上 `boot_error` —— 构造失败与"还没开始"
         在 data 里必须可区分。
 
-        **[A1865 ②] 它同时是 `@llm_tool`**：模型侧只认 `@llm_tool`（宿主文档
-        `docs/zh-CN/plugins/tool-calling.md:5-11` 明确两套 API 不合并），而"查进度/查卡点"
+        **[A1865 ②] 它同时是 `@llm_tool`**：模型侧只认 `@llm_tool`（官方文档
+        `zh-CN/plugins/tool-calling` 明确两套 API 不合并），而"查进度/查卡点"
         恰恰是模型最需要自己做的一件事 —— 首次下载那几分钟里，不注册它，模型只能靠
-        "截一张图然后失败"间接拿到进度。`reconnect` / `engine_repair` **故意不注册**：
-        那两条会给模型"强制断链"和"重下 295 MB"的权限，与只读陪玩的边界冲突。
+        "截一张图然后失败"间接拿到进度。有副作用的入口（`reconnect` / `engine_repair` /
+        `kb_sync` / `prts_sync` 与实验性操控/刷关入口）**故意不注册** `@llm_tool`：
+        它们会给模型"强制断链"、"重下 295 MB"或"改写本地知识库/直接刷关"的权限，
+        与只读陪玩的边界冲突；同时它们的 `@plugin_entry` 都设了
+        `metadata=_AGENT_HIDDEN_ENTRY`（`agent_hidden=True`），连 Agent（喵能力）的
+        按需派发也看不到它们。按官方文档 `zh-CN/plugins/entries`「Agent 能看到哪些入口」，
+        该开关只影响 Agent，插件详情「入口点」手动触发与其他插件调用不受影响。
         """
         args: dict[str, Any] = {}
         service = await self._ready_service()
@@ -683,6 +700,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="重新连接",
         description="按配置重连设备（ADB 模式按 adb_address，PC 端 Win32 模式按 win32_window_title 附着窗口）。"
         "ADB 地址为空会明确说「没去连」，绝不回落 5555。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_reconnect(self, **_: Any) -> Any:
         args: dict[str, Any] = {}
@@ -701,6 +719,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="修复引擎",
         description="重试 / 强制重下 / 卡住时恢复引擎。**不接受 URL、不接受路径**（安全边界）。"
         "只 kick 一次并回报快照，进度由后台任务上报。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_engine_repair(self, clean: bool = False, **_: Any) -> Any:
         clean_flag = _as_bool(clean, False)
@@ -722,7 +741,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
         "CloseDown=关闭游戏客户端，必须 confirm=true 且仅 ADB 模式。需要配置 control_enabled=true。"
         "Fight 刷关请用 arknights_request_fight / 面板 / arknights_fight_probe；"
         "Award 领奖请用 arknights_request_award / 面板 / arknights_award_ui_submit。"
-        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用。",
+        "未注册为 llm_tool（对话主模型不可见；已设 agent_hidden）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_task_probe(
         self,
@@ -749,6 +769,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         "submit 必须 confirm=true、仅 ADB 模式、固定 stone=0 且受白名单关卡与理智药上限约束，"
         "入队即返回，进度与终态通过消息推送。需要同时打开 control_enabled=true 与 fight_enabled=true。"
         "未注册为 llm_tool（对话主模型不可见；仅限宿主/显式入口调用）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_fight_probe(
         self,
@@ -791,6 +812,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="申请代打刷关",
         description="（实验性，消耗理智）向玩家发出刷关确认卡片；玩家点确认前不会执行。"
         "需要 control_enabled 与 fight_enabled 都为 true。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     @llm_tool(
         name="arknights_request_fight",
@@ -834,6 +856,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="刷关确认",
         description="（实验性）确认或取消一张待确认的刷关申请，只给确认卡片和面板按钮调用。"
         "未注册为 llm_tool（对话主模型不可见；仅限卡片/面板回调调用）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_fight_confirm(
         self,
@@ -870,6 +893,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         description="（实验性）由 Hosted UI 面板提交白名单刷关任务（面板弹窗即玩家确认），"
         "必须附带当前会话 session_id 以防过期会话误提交。"
         "未注册为 llm_tool（对话主模型不可见；仅限面板调用）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_fight_ui_submit(
         self,
@@ -919,6 +943,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="面板停止刷关",
         description="（实验性）由 Hosted UI 面板停止当前刷关任务或清空队列（不受刷关开关限制）。"
         "未注册为 llm_tool（对话主模型不可见；仅限面板调用）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_fight_ui_stop(
         self,
@@ -941,6 +966,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="申请领奖",
         description="（实验性）向玩家发出领奖确认卡片；玩家点确认前不会执行。"
         "需要 control_enabled 与 award_enabled 都为 true；不含限定池免费单抽（recruit）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     @llm_tool(
         name="arknights_request_award",
@@ -992,7 +1018,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
         timeout=TIMEOUT_AWARD_CONFIRM,
         name="领奖确认",
         description="（实验性）确认或取消一张待确认的领奖申请，只给领奖确认卡片和面板按钮调用。"
-        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用。",
+        "未注册为 llm_tool（对话主模型不可见；已设 agent_hidden）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_award_confirm(
         self,
@@ -1028,7 +1055,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="面板提交领奖",
         description="（实验性）由 Hosted UI 面板提交白名单领奖任务（面板弹窗即玩家确认），"
         "必须附带当前会话 session_id 以防过期会话误提交。"
-        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用。",
+        "未注册为 llm_tool（对话主模型不可见；已设 agent_hidden）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_award_ui_submit(
         self,
@@ -1080,7 +1108,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
         timeout=TIMEOUT_AWARD_UI,
         name="面板停止领奖",
         description="（实验性）由 Hosted UI 面板停止当前领奖任务（不受领奖开关限制，不碰刷关队列）。"
-        "未注册为 llm_tool，对话主模型不可见；宿主 Agent 与其他插件仍可能调用。",
+        "未注册为 llm_tool（对话主模型不可见；已设 agent_hidden）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_award_ui_stop(self, **_: Any) -> Any:
         args: dict[str, Any] = {}
@@ -1298,6 +1327,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         timeout=TIMEOUT_REPAIR,
         name="同步明日方舟知识库",
         description="检查官方版本并从 GameData 主源/热备源增量拉取数据，重建本地 SQLite 知识库。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_kb_sync(self, force: bool = False, **_: Any) -> Any:
         force_flag = _as_bool(force, False)
@@ -1371,6 +1401,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         timeout=TIMEOUT_REPAIR,
         name="同步 PRTS 设定缓存",
         description="礼貌串行拉取 PRTS 干员档案/语音或指定词条到本地 RAG 缓存（≥1.5s 限速、maxlag=5、遇 403 即停）。",
+        metadata=_AGENT_HIDDEN_ENTRY,
     )
     async def arknights_prts_sync(
         self,

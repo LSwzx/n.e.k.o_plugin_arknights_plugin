@@ -1,6 +1,6 @@
 # 进度快照 · 2026-12-20（操控第四步 Award 里程碑）
 
-> **当前基线（2026-12-20 实测）**：26 个 `@plugin_entry`、18 个 `[arknights]` 配置键、**7 套测试共 268 条全绿**（`contract 135` + `service 29` + `lifecycle 24` + `task 58 (TK01–TK58)` + `kb 15` + `win32 6` + `smoke 1`），`ui/standalone/index.html` 已同步并含 Award 只读视图、通过 `--check`。
+> **当前基线（2026-12-20 实测）**：26 个 `@plugin_entry`（其中 14 个有副作用入口设 `agent_hidden`）、18 个 `[arknights]` 配置键、**7 套测试共 269 条全绿**（`contract 136` + `service 29` + `lifecycle 24` + `task 58 (TK01–TK58)` + `kb 15` + `win32 6` + `smoke 1`），`ui/standalone/index.html` 已同步并含 Award 只读视图、通过 `--check`。
 >
 > **历史留档说明**：下方「一～七」保留为 **2026-12-06（A2418 里程碑，184 条测试）** 的历史基线快照，供回溯对照；最新架构与入口清单以 `README.md` 为准。
 

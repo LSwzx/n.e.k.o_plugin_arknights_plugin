@@ -3338,6 +3338,28 @@ async def test_tk53_award_panel_session_required_and_idle_stop():
         assert r_stop.ok is True and r_stop.diagnostics["stop_sent"] is False
         assert "没有" in r_stop.user_text
 
+        # B10：运行中分支（stop_task -> True 与 False）
+        AM = importlib.import_module("arknights_plugin.maa.award")
+        j_run = AM.AwardJob(job_id="awstop1", request=AM.AwardRequest.parse(None))
+        svc._award_tracker.start(j_run)
+        r_stop_ok = await svc.handle_award_stop()
+        assert r_stop_ok.ok is True and r_stop_ok.diagnostics["stop_sent"] is True
+        assert "已叫停" in r_stop_ok.user_text
+
+        rt_false = _make_award_rt(ready=True, stop_result=False)
+        svc._runtime = rt_false
+        r_stop_false = await svc.handle_award_stop()
+        assert r_stop_false.ok is True and r_stop_false.diagnostics["stop_sent"] is False
+        assert "正在启动或停止未确认" in r_stop_false.user_text
+        svc._award_tracker.finish(j_run, AM.AwardJobState.STOPPED)
+
+        # B1：Award TASK_BUSY / TASK_PARAMS_INVALID 专属文案，不误指刷关
+        E, _, _, _, _, copy_mod = _mods()
+        busy_txt = "\n".join(p["text"] for p in copy_mod.render_error(E.TaskBusy(task_type="Fight", reason="award_running")))
+        assert "停止领奖" in busy_txt and "arknights_fight_probe" not in busy_txt
+        bad_opt_txt = "\n".join(p["text"] for p in copy_mod.render_error(E.TaskParamsInvalid(task_type="Award", reason="award_option_not_allowed")))
+        assert "recruit" in bad_opt_txt and "理智药" not in bad_opt_txt
+
 
 @case("TK54", "award", "mutual_exclusion")
 async def test_tk54_award_fight_and_task_probe_mutual_exclusion():
