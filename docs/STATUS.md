@@ -1,4 +1,12 @@
-# 进度快照 · 2026-12-06
+# 进度快照 · 2026-12-20（PR #4 操控三步里程碑收口）
+
+> **当前基线（2026-12-20 实测）**：22 个 `@plugin_entry`、17 个 `[arknights]` 配置键、**7 套测试共 255 条全绿**（`contract 135` + `service 29` + `lifecycle 24` + `task 45 (TK01–TK45)` + `kb 15` + `win32 6` + `smoke 1`），`ui/standalone/index.html` 已与 `main` 同步并通过 `--check`。
+>
+> **历史留档说明**：下方「一～七」保留为 **2026-12-06（A2418 里程碑，184 条测试）** 的历史基线快照，供回溯对照；最新架构与入口清单以 `README.md` 为准。
+
+---
+
+## 历史基线快照 · 2026-12-06
 
 > 状态：**A2418 修复与架构整理完成 —— 三套测试全绿（184 条）、CI 同参 ruff（0.12.4，双 cwd）清零。**
 > 仓库：`D:\Copilot_work\n.e.k.o_plugin_arknights_plugin`（源码目录加载时需命名为 `arknights_plugin`），分支 `main`，远程 `LSwzx/n.e.k.o_plugin_arknights_plugin`。

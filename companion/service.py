@@ -49,6 +49,7 @@ push_message（v2）的三条硬规则
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -649,7 +650,11 @@ class StatusOutcome:
         data = dict(self.snapshot)
         if self.steps:
             data["steps"] = list(self.steps)
-        data["pushed"] = bool(self.parts)
+        data["pushed"] = (
+            bool(self.diagnostics["pushed"])
+            if "pushed" in self.diagnostics
+            else bool(self.parts)
+        )
         data["source"] = "maa_runtime.status_snapshot"
         data["data_freshness"] = "live_snapshot_at_call"
         return data
@@ -1568,8 +1573,8 @@ class CompanionService:
         if task_name == "Fight":
             diagnostics["reason"] = "use_fight_entry"
             text = (
-                "刷关请走 arknights_fight_probe 入口喵"
-                "（那里有关卡白名单、理智药上限和排队取消）。"
+                "刷关请走 arknights_request_fight（对话发确认卡）、Hosted UI 刷关面板或 "
+                "arknights_fight_probe 入口喵（那里有关卡白名单、理智药上限和排队取消）。"
             )
             parts = [_text(text)]
             return StatusOutcome(
@@ -1579,6 +1584,32 @@ class CompanionService:
                 user_text=text,
                 diagnostics=diagnostics,
                 steps=tuple(steps),
+            )
+
+        if self._fight_queue.running is not None or self._fight_queue.pending_count > 0:
+            exc = TaskBusy(task_type=task_name, reason="fight_queue_busy")
+            parts = self._render_error(exc)
+            visibility, ai_behavior, priority = push_meta(exc)
+            pushed, reason = await self._push(
+                parts,
+                source="arknights_task_probe",
+                visibility=visibility,
+                ai_behavior=ai_behavior,
+                priority=priority,
+            )
+            diagnostics.update({
+                "pushed": pushed,
+                "reason": "fight_queue_busy",
+                "push_reason": reason,
+                "error_code": exc.code.value,
+            })
+            return StatusOutcome(
+                ok=False,
+                snapshot=self._snapshot(),
+                parts=tuple(parts),
+                user_text=self._join_text(parts),
+                diagnostics=diagnostics,
+                steps=("rejected",),
             )
 
         run_task = getattr(self._runtime, "run_task", None)
@@ -2044,6 +2075,15 @@ class CompanionService:
                 )
             elif stop_sent and running_job is not None:
                 text = f"已叫停正在刷的「{running_job.request.stage}」喵，等引擎收尾。"
+            elif running_job is not None and cancelled:
+                text = (
+                    f"已取消 {len(cancelled)} 个排队的刷关任务喵；"
+                    f"正在刷的「{running_job.request.stage}」正在启动或停止未确认，请稍后再点。"
+                )
+            elif running_job is not None:
+                text = (
+                    f"正在刷的「{running_job.request.stage}」正在启动或停止未确认，请稍后再点喵。"
+                )
             elif cancelled:
                 text = f"已取消 {len(cancelled)} 个排队的刷关任务喵。"
             else:
@@ -2126,7 +2166,7 @@ class CompanionService:
             ):
                 raise TaskConfirmExpired(
                     task_type="Fight",
-                    reason="session_changed",
+                    reason="panel_session_changed" if origin == "panel" else "session_changed",
                     ttl_s=int(FIGHT_INTENT_TTL_S),
                 )
             job, pos = self._enqueue_fight(req, session_id, origin=origin)
@@ -2187,6 +2227,9 @@ class CompanionService:
                     summary=summary,
                     actions=actions,
                 )
+            except asyncio.CancelledError:
+                self._fight_intents.archive(intent, IntentState.CANCELLED, "cancelled")
+                raise
             except Exception:  # noqa: BLE001 - 卡片降级为文字提示，不抛错
                 logger.debug("create_card failed; falling back to text push", exc_info=True)
                 card = None
@@ -2196,6 +2239,7 @@ class CompanionService:
 
         ttl_int = int(FIGHT_INTENT_TTL_S)
         req = intent.request
+        intent_tag = hashlib.sha256(intent.intent_id.encode("utf-8")).hexdigest()[:8]
         self._push_sync(
             [_text(
                 f"我想帮你刷「{req.stage}」×{req.times}（理智药上限 {req.medicine}，源石 0，仅 ADB），"
@@ -2205,9 +2249,16 @@ class CompanionService:
             visibility=("chat",),
             ai_behavior="read",
             priority=3,
-            dedupe_key=f"fight:intent:{intent.intent_id[:8]}",
+            dedupe_key=f"fight:intent:{intent_tag}",
         )
         return False
+
+    async def _expire_due_intents(self) -> FightIntent | None:
+        """清理到期意图并同步更新对应确认卡片，避免过期卡片按钮仍可点。"""
+        expired = self._fight_intents.expire_due()
+        if expired is not None:
+            await self._update_intent_card(expired, "已过期")
+        return expired
 
     async def _update_intent_card(self, intent: FightIntent, headline: str) -> None:
         card = intent.card
@@ -2238,7 +2289,7 @@ class CompanionService:
                 reason="task_not_supported",
             )
 
-        self._fight_intents.expire_due()
+        await self._expire_due_intents()
         try:
             req, session_id = self._fight_preflight(stage, times, medicine)
             intent = self._fight_intents.create(req, session_id=session_id)
@@ -2295,7 +2346,7 @@ class CompanionService:
                 steps=("rejected",),
             )
 
-        self._fight_intents.expire_due()
+        await self._expire_due_intents()
         try:
             intent = self._fight_intents.take(str(intent_id or ""))
         except TaskConfirmExpired as exc:
@@ -2328,13 +2379,14 @@ class CompanionService:
             await self._update_intent_card(intent, "已取消")
             text = f"好的喵，已经取消了「{intent.request.stage}」×{intent.request.times} 的刷关申请。"
             parts = [_text(text)]
+            intent_tag = hashlib.sha256(intent.intent_id.encode("utf-8")).hexdigest()[:8]
             pushed, reason = await self._push(
                 parts,
                 source="arknights_fight_confirm",
                 visibility=("chat",),
                 ai_behavior="read",
                 priority=2,
-                dedupe_key=f"fight:intent:{intent.intent_id[:8]}:rejected",
+                dedupe_key=f"fight:intent:{intent_tag}:rejected",
             )
             diagnostics.update({"pushed": pushed, "reason": reason})
             return StatusOutcome(
@@ -2391,7 +2443,8 @@ class CompanionService:
         if fail_exc is not None:
             parts = self._render_error(fail_exc)
             user_text = self._join_text(parts)
-            await self._update_intent_card(intent, f"没能开始：{fail_reason}")
+            short_reason = self._join_text(parts[:1]) or "请稍后重试"
+            await self._update_intent_card(intent, f"没能开始：{short_reason}")
             visibility, ai_behavior, priority = push_meta(fail_exc)
             pushed, reason = await self._push(
                 parts,
@@ -2415,7 +2468,7 @@ class CompanionService:
             )
 
         if fail_reason:
-            await self._update_intent_card(intent, f"没能开始：{fail_reason}")
+            await self._update_intent_card(intent, f"没能开始：{fail_text}")
             diagnostics["reason"] = fail_reason
             return StatusOutcome(
                 ok=False,
@@ -2705,7 +2758,7 @@ class CompanionService:
             else None
         )
 
-        self._fight_intents.expire_due()
+        await self._expire_due_intents()
         cfg = self._config()
         ctl_on = as_bool(cfg.get("control_enabled"), False)
         fight_on = as_bool(cfg.get("fight_enabled"), False)

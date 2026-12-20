@@ -2706,6 +2706,219 @@ def test_tk42_confirm_error_codes_copy_and_closed_reasons():
     assert "C:\\Users" not in t1 and "C:\\Users" not in t2
 
 
+@case("TK43", "fight", "intent_cleanup")
+async def test_tk43_intent_cancel_expire_card_and_dedupe_isolation():
+    """TK43 · create_card 被 CancelledError 取消时清理槽位；过期卡自动刷新；dedupe_key 不含 intent_id 前缀。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    class _FakeCard:
+        def __init__(self) -> None:
+            self.updates: list[dict[str, Any]] = []
+
+        async def update(self, **kwargs: Any) -> None:
+            self.updates.append(kwargs)
+
+    class _RT:
+        session_id = 1
+        _connect_inflight = False
+
+        class _St:
+            value = "ready"
+
+        state = _St()
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "device": {"connected": True}}
+
+        async def run_task(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("should not run")
+
+    with tempfile.TemporaryDirectory(prefix="neko-tk43-") as td:
+        root = Path(td)
+        cfg = {"control_enabled": True, "fight_enabled": True, "connect_mode": "adb"}
+
+        # 1) create_card 被 CancelledError 打断时，必须归档并释放槽位
+        async def _cancel_create_card(**kwargs: Any) -> Any:
+            raise asyncio.CancelledError
+
+        svc1 = svc_mod.CompanionService(
+            runtime=_RT(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c1",
+            data_dir=root / "d1",
+            create_card=_cancel_create_card,
+            config_get=lambda: dict(cfg),
+        )
+        try:
+            await svc1.handle_fight_request(stage="1-7", times=1, medicine=0)
+            raise AssertionError("expected CancelledError")
+        except asyncio.CancelledError:
+            pass
+        assert svc1._fight_intents.pending_view() is None
+
+        # 2) 过期意图在下次请求/确认/刷新面板时自动更新旧卡为「已过期」
+        now = [1000.0]
+        card = _FakeCard()
+        pushed_keys: list[str] = []
+
+        def _capture_push(**kw: Any) -> dict[str, Any]:
+            if kw.get("dedupe_key"):
+                pushed_keys.append(str(kw["dedupe_key"]))
+            return {"submitted": True}
+
+        async def _ok_create_card(**kwargs: Any) -> Any:
+            return card
+
+        svc2 = svc_mod.CompanionService(
+            runtime=_RT(),
+            logic=logic_mod.CompanionLogic(),
+            push=_capture_push,
+            cache_dir=root / "c2",
+            data_dir=root / "d2",
+            create_card=_ok_create_card,
+            config_get=lambda: dict(cfg),
+        )
+        svc2._fight_intents._clock = lambda: now[0]
+        res = await svc2.handle_fight_request(stage="1-7", times=1, medicine=0)
+        assert res.ok is True and res.card_shown is True
+        pv1 = svc2._fight_intents.pending_view()
+        assert pv1 is not None
+        old_id = str(pv1["intent_id"])
+
+        now[0] += 130.0
+        await svc2.build_dashboard_context()
+        assert len(card.updates) == 1
+        assert "已过期" in str(card.updates[0].get("summary", ""))
+        assert card.updates[0].get("actions") == {}
+
+        # 3) reject 推送的 dedupe_key 不包含原始 intent_id 前缀
+        res2 = await svc2.handle_fight_request(stage="CE-5", times=1, medicine=0)
+        assert res2.ok is True
+        pv2 = svc2._fight_intents.pending_view()
+        assert pv2 is not None
+        rej_id = str(pv2["intent_id"])
+        await svc2.handle_fight_confirm(intent_id=rej_id, decision="reject")
+        last_key = str(getattr(svc2, "_last_push_key", "") or "")
+        assert last_key.startswith("fight:intent:") and last_key.endswith(":rejected")
+        assert rej_id[:8] not in last_key and old_id[:8] not in last_key
+
+
+@case("TK44", "fight", "probe_queue_guard")
+async def test_tk44_task_probe_rejects_when_fight_queue_active():
+    """TK44 · 刷关队列有运行或排队任务时，handle_task_probe 直接拒绝；Fight 重定向提示面板与 request_fight。"""
+    _, _, _, _, svc_mod, _ = _mods()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    class _RT:
+        session_id = 1
+        _connect_inflight = False
+
+        class _St:
+            value = "ready"
+
+        state = _St()
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "device": {"connected": True}}
+
+        async def run_task(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("should not run")
+
+    with tempfile.TemporaryDirectory(prefix="neko-tk44-") as td:
+        root = Path(td)
+        cfg = {"control_enabled": True, "fight_enabled": True, "connect_mode": "adb"}
+        svc = svc_mod.CompanionService(
+            runtime=_RT(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            config_get=lambda: dict(cfg),
+        )
+
+        # Fight 重定向文案覆盖 request_fight 与面板
+        redir = await svc.handle_task_probe(task="Fight")
+        assert redir.ok is False and redir.diagnostics["reason"] == "use_fight_entry"
+        assert "arknights_request_fight" in redir.user_text and "面板" in redir.user_text
+
+        # 队列存在排队任务时，handle_task_probe 应被拒绝，避免插队破坏刷关队列
+        req = svc._fight_preflight("1-7", 1, 0)[0]
+        svc._fight_queue.submit(req, session_id=1, origin="manual")
+        blocked = await svc.handle_task_probe(task="StartUp")
+        assert blocked.ok is False
+        assert blocked.diagnostics["reason"] == "fight_queue_busy"
+        assert blocked.diagnostics["error_code"] == "task.busy"
+
+
+@case("TK45", "fight", "copy_and_pushed")
+async def test_tk45_runtime_copy_panel_session_stop_false_and_pushed_flag():
+    """TK45 · 运行期报错文案不自相矛盾；面板会话切换文案不提确认卡；stop_task=False 提示明确；pushed 反映真实推送结果。"""
+    E, _, _, _, svc_mod, copy_mod = _mods()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    # 1) 运行期 stage_mismatch / medicine 超限使用运行期文案
+    e_stage = E.TaskStageNotAllowed(
+        task_type="Fight", stage="CE-5", reason="runtime_mismatch", allowlist=("CE-5", "1-7")
+    )
+    t_stage = "\n".join(p["text"] for p in copy_mod.render_error(e_stage))
+    assert "偏离" in t_stage and "不在我能刷的名单" not in t_stage
+
+    e_med = E.TaskMedicineOverCap(task_type="Fight", requested=1, cap=3, used=3, phase="runtime")
+    t_med = "\n".join(p["text"] for p in copy_mod.render_error(e_med))
+    assert "已达上限" in t_med and "已用 3 / 上限 3" in t_med
+
+    # 2) 面板会话切换不误报「确认卡」
+    e_panel = E.TaskConfirmExpired(task_type="Fight", reason="panel_session_changed", ttl_s=120)
+    t_panel = "\n".join(p["text"] for p in copy_mod.render_error(e_panel))
+    assert "面板" in t_panel and "确认卡" not in t_panel
+
+    # 3) StatusOutcome.to_entry_dict()["pushed"] 在推送失败时为 False
+    out = svc_mod.StatusOutcome(
+        ok=True,
+        snapshot={"state": "ready"},
+        parts=({"type": "text", "text": "ok"},),
+        user_text="ok",
+        diagnostics={"pushed": False, "reason": "backpressure"},
+    )
+    assert out.to_entry_dict()["pushed"] is False
+
+    # 4) 有 RUNNING 任务但 stop_task 返回 False 时，不提示「当前没有可取消」
+    class _RT:
+        session_id = 1
+        _connect_inflight = False
+
+        class _St:
+            value = "ready"
+
+        state = _St()
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "device": {"connected": True}}
+
+        async def stop_task(self, reason: str = "user") -> bool:
+            return False
+
+    with tempfile.TemporaryDirectory(prefix="neko-tk45-") as td:
+        root = Path(td)
+        cfg = {"control_enabled": True, "fight_enabled": True, "connect_mode": "adb"}
+        svc = svc_mod.CompanionService(
+            runtime=_RT(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "c",
+            data_dir=root / "d",
+            config_get=lambda: dict(cfg),
+        )
+        req = svc._fight_preflight("1-7", 1, 0)[0]
+        svc._fight_queue.submit(req, session_id=1, origin="manual")
+        svc._fight_queue.start_next()
+        res = await svc.handle_fight(action="cancel")
+        assert res.ok is True and "正在启动或停止未确认" in res.user_text
+        assert "没有可取消" not in res.user_text
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv[1:]:
         raise SystemExit(R.selftest())

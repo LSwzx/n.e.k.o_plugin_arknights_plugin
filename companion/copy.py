@@ -555,6 +555,11 @@ def render_error(
             if getattr(exc, "ttl_s", None) is None or getattr(exc, "ttl_s", None) == ""
             else str(getattr(exc, "ttl_s"))
         ),
+        used=(
+            "?"
+            if getattr(exc, "used", None) is None or getattr(exc, "used", None) == ""
+            else str(getattr(exc, "used"))
+        ),
     )
 
     parts: list[MessagePart] = []
@@ -600,6 +605,31 @@ def render_error(
                 )
             ))
         return parts
+
+    if exc.code is ErrorCode.TASK_STAGE_NOT_ALLOWED and getattr(exc, "reason", "") == "runtime_mismatch":
+        parts.append(_text(
+            "运行中识别到关卡偏离目标（「{stage}」），已立即急停喵".format_map(fields)
+        ))
+        parts.append(_text("请检查游戏画面是否进错了关卡，确认无误后再重新发起。"))
+        return parts
+
+    if exc.code is ErrorCode.TASK_MEDICINE_OVER_CAP and getattr(exc, "phase", "") == "runtime":
+        parts.append(_text(
+            "运行中理智药消耗已达上限（已用 {used} / 上限 {cap}），已立即急停喵".format_map(fields)
+        ))
+        parts.append(_text("确认当前理智与药量状态后再决定是否继续；源石我一律不碰。"))
+        return parts
+
+    if exc.code is ErrorCode.TASK_CONFIRM_EXPIRED:
+        expired_reason = str(getattr(exc, "reason", "") or "")
+        if expired_reason == "panel_session_changed":
+            parts.append(_text("设备会话已切换，本次面板提交被拦下了喵"))
+            parts.append(_text("请先刷新刷关面板确认当前设备，再重新提交。"))
+            return parts
+        if expired_reason == "session_changed":
+            parts.append(_text("设备会话已切换，这张刷关确认卡已经失效了喵"))
+            parts.append(_text("确认当前设备连接正常后，想刷的话请让我重新发起一张。"))
+            return parts
 
     copy = _copy_for(exc)
     main = copy.text.format_map(fields)

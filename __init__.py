@@ -689,7 +689,8 @@ class ArknightsNekoCompanion(NekoPluginBase):
         name="操控试金石",
         description="（实验性）下发一个不耗理智的试金石任务并回报状态：StartUp=回到主界面；"
         "CloseDown=关闭游戏客户端，必须 confirm=true 且仅 ADB 模式。需要配置 control_enabled=true。"
-        "Fight 刷关请用 arknights_fight_probe。不是 llm_tool：模型不可调用。",
+        "Fight 刷关请用 arknights_request_fight / 面板 / arknights_fight_probe。"
+        "未注册为 llm_tool（对话主模型不可见；仅限宿主/面板/显式入口调用）。",
     )
     async def arknights_task_probe(
         self,
@@ -715,7 +716,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         description="（实验性）白名单关卡串行刷关入口：action=submit/status/cancel；"
         "submit 必须 confirm=true、仅 ADB 模式、固定 stone=0 且受白名单关卡与理智药上限约束，"
         "入队即返回，进度与终态通过消息推送。需要同时打开 control_enabled=true 与 fight_enabled=true。"
-        "不是 llm_tool：模型不可调用。",
+        "未注册为 llm_tool（对话主模型不可见；仅限宿主/显式入口调用）。",
     )
     async def arknights_fight_probe(
         self,
@@ -800,7 +801,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         timeout=TIMEOUT_FIGHT_CONFIRM,
         name="刷关确认",
         description="（实验性）确认或取消一张待确认的刷关申请，只给确认卡片和面板按钮调用。"
-        "不是 llm_tool：模型不可调用。",
+        "未注册为 llm_tool（对话主模型不可见；仅限卡片/面板回调调用）。",
     )
     async def arknights_fight_confirm(
         self,
@@ -834,8 +835,9 @@ class ArknightsNekoCompanion(NekoPluginBase):
         id="arknights_fight_ui_submit",
         timeout=TIMEOUT_FIGHT_UI,
         name="面板提交刷关",
-        description="（实验性）由 Hosted UI 面板提交白名单刷关任务（面板弹窗即玩家确认）。"
-        "不是 llm_tool：模型不可调用。",
+        description="（实验性）由 Hosted UI 面板提交白名单刷关任务（面板弹窗即玩家确认），"
+        "必须附带当前会话 session_id 以防过期会话误提交。"
+        "未注册为 llm_tool（对话主模型不可见；仅限面板调用）。",
     )
     async def arknights_fight_ui_submit(
         self,
@@ -884,7 +886,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         timeout=TIMEOUT_FIGHT_UI,
         name="面板停止刷关",
         description="（实验性）由 Hosted UI 面板停止当前刷关任务或清空队列（不受刷关开关限制）。"
-        "不是 llm_tool：模型不可调用。",
+        "未注册为 llm_tool（对话主模型不可见；仅限面板调用）。",
     )
     async def arknights_fight_ui_stop(
         self,
@@ -1209,7 +1211,7 @@ class ArknightsNekoCompanion(NekoPluginBase):
         return self._config.get("debug_trace") is True
 
     def _trace_call(self, tool_name: str, args: Mapping[str, Any], outcome: Any) -> Any:
-        """七个入口共用的入参/出口打点；关闭时不做任何脱敏或字符串拼接。"""
+        """各入口共用的入参/出口打点；关闭时不做任何脱敏或字符串拼接。"""
         if self._trace_now():
             trace_logger.info(
                 "entry=%s args=%s", tool_name, trace_safe(args)

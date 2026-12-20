@@ -1241,6 +1241,7 @@ class TaskConfirmExpired(EngineError):
         "resolved",
         "expired",
         "session_changed",
+        "panel_session_changed",
     })
 
     def __init__(

@@ -1,14 +1,14 @@
-# 明日方舟陪玩插件（内置 MAA 引擎 · 不代打）
+# 明日方舟陪玩插件（内置 MAA 引擎 · 默认只读 / 实验性白名单刷关）
 
-为 [N.E.K.O](https://project-neko.cn/)（猫娘计划）开发的**只读**明日方舟陪玩插件。
+为 [N.E.K.O](https://project-neko.cn/)（猫娘计划）开发的**默认只读、按需开启实验性白名单刷关**的明日方舟陪玩插件。
 插件进程内通过 `ctypes` 加载 [MaaAssistantArknights (MAA)](https://github.com/MaaAssistantArknights/MaaAssistantArknights)
-的 `MaaCore` 动态库，提供当前画面截图、引擎状态、关卡分析、肉鸽建议与陪玩记忆。
+的 `MaaCore` 动态库，提供当前画面截图、引擎状态、关卡分析、肉鸽建议、陪玩记忆、国服双层知识库，以及受多重门禁保护的实验性白名单刷关能力。
 
 > ⚠️ **安全边界：默认只读，实验性操控受多道门禁保护。**
 > 不改客户端、不注入、不修改内存，**也不调用** `LinkStart` / `Infrast` /
 > `Recruit` / `Mall` / `Award` / `Copilot` 等未放行任务。
 > 只读白名单仍是四项：`Screencap` / `OperBox` / `Depot` / `Debug`（`Recruit` 仍被显式排除）；
-> 独立成档的操控入口默认关闭，且执行/确认类入口均**不是** `llm_tool`（模型不可直接执行）：
+> 独立成档的操控入口默认关闭，且执行/确认类入口均**未注册为** `llm_tool`（对话主模型不可见；但宿主中 `@plugin_entry` 仍可能被 Agent 插件选择或插件间调用，确认卡仅约束对话主模型，实际执行边界由 `control_enabled` + `fight_enabled` 双开关与 `session_id` 防过期会话守卫）：
 > 1. `arknights_task_probe`（受 `control_enabled = false` 门禁保护，非 `llm_tool`）：仅放行 `StartUp`（不启动游戏、不换账号，仅回到主界面）与 `CloseDown`（仅 ADB 模式且须 `confirm=true`）；
 > 2. `arknights_fight_probe` / `arknights_fight_ui_submit` / `arknights_fight_ui_stop` / `arknights_fight_confirm`（受 `control_enabled` 与 `fight_enabled` 双门禁保护，均非 `llm_tool`）：仅放行白名单关卡（`1-7` / `CE-5` / `LS-5` / `CA-5` / `SK-5` / `AP-5`）串行刷关，仅 ADB 模式、固定 `stone=0` / `expiring_medicine=0`、理智药上限 3、支持 `status` / `cancel` 与运行期熔断；
 > 3. `arknights_request_fight`（`@llm_tool`，受双门禁保护）：对话模型**只能发起确认申请并弹出确认卡片**，不直接入队也不消耗理智；只有玩家点击卡片或面板确认按钮调用 `arknights_fight_confirm` 后才会进入串行刷关队列。
@@ -47,7 +47,7 @@
 |---|---|---|---|---|
 | 1 | **引擎改为自动下载** | 引擎库放 `native/`、资源放 `resource/`，随仓库分发 | 两者都已删除；首次启动从官方 Release 下载并按 SHA256 校验 | 不用再手动准备 `native/`、`resource/`；网络受限请按 Q2 手动放置 |
 | 2 | **配置键变了** | `adb_path` / `adb_address` / `resource_dir` / `maa_log_dir` | `adb_address` / `adb_path` / `verbose_diagnostics` / `max_inline_image_mb` | 删掉旧配置里的 `resource_dir`、`maa_log_dir`（现在不生效）；引擎路径不再可配置 |
-| 3 | **入口 ID 全换，且没有 `sync_*` 了** | `arknights_engine_status` / `arknights_sync_operators` / `arknights_sync_depot` / … | `arknights_status` / `arknights_memory` / 知识库入口等共 16 个（见下文「入口一览」与「知识库」） | 引用旧入口 ID 的提示词、快捷指令、Agent 配置都要改；**干员/仓库同步这一轮没有实现**，别指望它们还能调 |
+| 3 | **入口 ID 全换，且没有 `sync_*` 了** | `arknights_engine_status` / `arknights_sync_operators` / `arknights_sync_depot` / … | `arknights_status` / `arknights_memory` / 知识库与操控入口等共 22 个（见下文「入口一览」与「知识库」） | 引用旧入口 ID 的提示词、快捷指令、Agent 配置都要改；**干员/仓库同步这一轮没有实现**，别指望它们还能调 |
 | 4 | **`auto_start` 必须为 `true`** | 旧清单是 `false`，需手动启动 | 新清单是 `true`，且这是**功能正确性要求** | 不要改回 `false`：宿主不会给"未启动"的插件跑命令循环，也就不会调 `_on_command_loop_start`、不会派发入口，改回 `false` 会让每个入口恒回"引擎还没准备好"。另外**首次安装**即使写了 `true` 也要在插件中心手动打开一次自动启动（宿主安装安全闸，见下文「首次安装请手动打开自动启动」） |
 | 5 | **目录结构回到扁平** | 插件目录 = 仓库根 | 插件**就在仓库根**（`plugin.toml`、`__init__.py`、`maa/`、`companion/` 全部在根，`docs/`、`tests/` 同层） | 「加载源码目录」要选**目录名等于 `arknights_plugin` 的目录**；默认 clone 出来的 `neko-plugin` 会被宿主拒绝（见下文「源码目录加载的两个限制」）。仓库里没有 `plugin/plugins/arknights_plugin/` 这一层了 |
 
@@ -63,24 +63,32 @@
 ```
 neko-plugin/                                  # ← 仓库根 = 插件内容（默认目录名 ≠ plugin_id）
 ├── plugin.toml                               # 插件清单
-├── config.example.toml                       # 配置模板（[arknights] 十六键，随插件一起分发）
-├── __init__.py                               # 宿主接线层：16 个入口纯路由 + 3 个 lifecycle 钩子 + UI context
+├── config.schema.json                        # 插件配置页 Schema（17 个配置键）
+├── config.example.toml                       # 配置模板（[arknights] 十七键，随插件一起分发）
+├── __init__.py                               # 宿主接线层：22 个入口纯路由 + 3 个 lifecycle 钩子 + UI context/actions
 ├── maa/                                      # 引擎侧（纯标准库，可脱离宿主单测）
 │   ├── errors.py                             # 稳定错误码 + 异常族 + 脱敏渲染
 │   ├── wrapper.py                            # 纯 ctypes 绑定（不含业务判断）
-│   ├── adapter.py                            # 只读任务白名单 + 队列/回调桥接
+│   ├── adapter.py                            # 只读与实验性任务白名单 + 队列/回调桥接
+│   ├── fight.py                              # 白名单刷关请求校验、运行期护栏与串行 FIFO 队列
 │   ├── provision.py                          # 下载 → 校验 → 解压 → 定位核心库
 │   ├── win32.py                              # Windows PC 端窗口探测、权限预检与 Win32 附着参数
-│   └── runtime.py                            # 七态状态机 + 引导/装载/连接（ADB & Win32）
+│   └── runtime.py                            # 七态状态机 + 引导/装载/连接（ADB & Win32）与任务互斥
 ├── companion/                                # 业务层
-│   ├── service.py                            # 业务编排与推送入口
+│   ├── service.py                            # 业务编排、刷关队列调度与推送入口
 │   ├── copy.py                               # 错误文案表、状态词表与异常渲染（纯函数）
 │   ├── sanitize.py                           # 文本消毒、路径折叠与 trace 脱敏折叠
+│   ├── cards.py                              # 刷关确认卡片 HTML/CSS 渲染与 action:call 回调生成
+│   ├── fight_intent.py                       # 单槽刷关确认意图存储（120s TTL、会话绑定）
 │   ├── logic.py                              # 自动化请求占位（只读三类，绝不执行写任务）
 │   ├── knowledge.py                          # 静态决策知识（关卡 / 肉鸽规则，零 I/O）
 │   └── kb/                                   # 国服双层知识库（GameData SQLite + PRTS 设定库 + MAA 作业站）
-├── tests/                                    # 零依赖测试（不需要 pytest）
-├── scripts/                                  # 运维脚本（prepare-plugin-dir.ps1：目录名预检 / 可选改名）
+├── ui/                                       # Hosted UI 面板与离线静态预览页
+│   ├── panel.tsx                             # Hosted UI 陪玩面板（含刷关表单、确认卡、进度与队列）
+│   └── standalone/                           # 脱离宿主的离线静态预览页（file:// 双击即开）
+├── i18n/                                     # 中英文界面文案（zh-CN.json / en.json）
+├── tests/                                    # 零依赖测试（test_contract / test_service / test_lifecycle / test_task / test_kb / test_win32 / test_smoke）
+├── scripts/                                  # 运维与构建脚本（prepare-plugin-dir.ps1、build_standalone.py）
 ├── docs/                                     # 设计定版、测试计划、供应链方案、进度快照
 ├── README.md
 ├── ruff.toml                                 # 仓库级 lint 配置（沿用 Market 模板生成）
@@ -224,7 +232,7 @@ neko-plugin/                                  # ← 仓库根 = 插件内容（�
 [arknights]
 connect_mode = "adb"          # "adb"（模拟器/手机）或 "win32"（Windows PC 端，实验性，切换后需重载）
 control_enabled = false       # 实验性操控总开关（默认 false=纯只读；开启后允许 arknights_task_probe，也是 fight_enabled 前置总开关）
-fight_enabled = false         # 实验性白名单刷关队列开关（默认 false；需同时开启 control_enabled，仅 ADB 模式、固定 stone=0）
+fight_enabled = false         # 实验性白名单刷关开关（默认 false；需同时开启 control_enabled，管对话确认卡 arknights_request_fight、Hosted UI 刷关面板与 arknights_fight_probe，仅 ADB 模式、固定 stone=0）
 adb_address = ""              # 模拟器地址，如 "127.0.0.1:5555"
 adb_path = ""                 # adb 可执行文件；留空用 MAA 内置的 adb
 adb_connect_config = "General"  # 连接配置名：General / MuMuEmulator12 / LDPlayer / …
@@ -305,7 +313,7 @@ kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，
 另外**读配置失败不再等于"配置全空"**：读不到时插件保留上一份值并记一条 warning，
 第一次入口调用还会再试一次 —— 用户不会因为一次 IPC 抖动就丢掉所有设置。
 
-## 入口一览（共 16 个）
+## 入口一览（共 22 个）
 
 核心陪玩与引擎控制入口（7 个）：
 
@@ -325,6 +333,30 @@ kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，
 `arknights_roguelike_advice` 同时注册了 `llm_tool`，可由模型直接调用。
 `arknights_reconnect` / `arknights_engine_repair` **故意不注册**：那两条会赋予模型
 "强制断链"和"重下 295 MB"的权限，与只读陪玩的边界冲突）。
+
+实验性操控与刷关入口（6 个，默认受 `control_enabled` / `fight_enabled` 门禁关闭）：
+
+| 入口 ID | 注册形态 | 超时预算 | 说明 |
+|---|---|---|---|
+| `arknights_task_probe` | `@plugin_entry` | 60 s | 下发 `StartUp`（回到主界面）或需 `confirm=true` 的 `CloseDown`（仅 ADB）；刷关队列有运行或排队任务时直接拒绝，防止插队破坏队列 |
+| `arknights_fight_probe` | `@plugin_entry` | 45 s | 白名单刷关队列手动入口（`action=submit/status/cancel`）；`submit` 需 `confirm=true`、仅 ADB、固定 `stone=0`、理智药上限 3 |
+| `arknights_request_fight` | `@plugin_entry` + `@llm_tool` | 30 s | 对话主模型唯一可见的刷关入口：**只发确认卡片，不入队、不耗理智**；120 秒内由玩家确认后才执行 |
+| `arknights_fight_confirm` | `@plugin_entry` + `@ui.action` | 30 s | 供确认卡片 `action:call` 与 Hosted UI 面板按钮回调使用（`decision=approve/reject`），校验 `intent_id`、会话与双门禁后原子入队 |
+| `arknights_fight_ui_submit` | `@plugin_entry` + `@ui.action` | 30 s | 供 Hosted UI 刷关面板表单提交（面板确认弹窗即玩家确认），必须附带当前 `session_id` 以防过期会话误提交 |
+| `arknights_fight_ui_stop` | `@plugin_entry` + `@ui.action` | 30 s | 供 Hosted UI 刷关面板停止当前任务（`scope=current`）或停止并清空队列（`scope=all`）；**不受刷关开关限制**，随时可急停 |
+
+### 刷关怎么用（实验性 · 确认卡 / Hosted UI 面板 / 护栏与限制）
+
+1. **开启前提**：在插件设置页依次打开 `control_enabled = true` 与 `fight_enabled = true`，并确保以 **ADB 模式**连接就绪（Win32 PC 端暂不支持刷关）。
+2. **两条玩家触发路径**：
+   - **对话确认卡路径**：在对话中告诉模型想刷哪一关 → 模型调用 `arknights_request_fight` 弹出确认卡片（卡片按钮绑定宿主 `action:call` 回调到 `arknights_fight_confirm`）→ 玩家在 120 秒内点击「确认开始刷关」才会进入串行队列；若卡片通道不可用则降级为不含 `intent_id` 的文字提示，可去 Hosted UI 面板确认。
+   - **Hosted UI 面板路径**：在插件面板的「刷关」区选择白名单关卡（`1-7` / `CE-5` / `LS-5` / `CA-5` / `SK-5` / `AP-5`）、次数（1–10）与理智药上限（0–3，源石恒为 0）→ 经弹窗确认后调用 `arknights_fight_ui_submit` 直接入队，实时查看进度、队列与事件流，并可随时点击停止。
+3. **必须知道的运行限制与安全边界**：
+   - **刷关期间拒绝截图**：运行期默认 `ALLOW_CAPTURE_DURING_TASK = False`，正在执行刷关或试金石任务时 `arknights_capture` 会被拒绝，避免与 MAA 任务争抢截图通道。
+   - **队列与确认意图仅驻留内存**：重启插件进程或重载插件后，排队中的任务和待确认卡片会直接清空，不会持久化自动续跑。
+   - **「只停当前任务」不阻断后续排队**：在面板点击「只停当前任务」（`scope=current`）只会叫停当前运行中的任务，队列里剩余排队任务会继续依次执行；要全部停掉请点「停止并清空队列」（`scope=all`）。
+   - **会话绑定边界**：`arknights_fight_ui_submit` 绑定的 `session_id` 是从 0 递增的小整数，仅用于防止重连/换设备后的过期面板误提交，不是密码学凭据。
+   - **`@plugin_entry` 与 `@llm_tool` 边界**：`arknights_fight_probe` / `arknights_fight_ui_submit` / `arknights_fight_confirm` 均未注册为 `llm_tool`（对话主模型不可见），但宿主中 `@plugin_entry` 仍可能被 Agent 的插件选择或其他插件直接调用；确认卡机制只约束对话主模型，实操边界由 `control_enabled` + `fight_enabled` 双开关与白名单/药量/源石硬护栏共同守住。
 
 ## 知识库（国服双层知识库 · 9 个入口）
 
@@ -428,7 +460,7 @@ kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，
 3. **写插件自己的数据目录**：`data_path("maa")`（引擎本体、MAA 日志）与 `cache_path("maa")`
    （截图 / 校验归档）。这两处都在宿主的插件存储目录内，属免声明范围
    （`system.fs:write` 的语义是"写插件数据目录**以外**的文件"，本插件不写那里）。
-4. **读用户配置**：走宿主 `config.dump()` 读 `[arknights]` 段的 16 个白名单键（不整包透传），
+4. **读用户配置**：走宿主 `config.dump()` 读 `[arknights]` 段的 17 个白名单键（不整包透传），
    不是文件读，同样不需要 `system.fs:read`。
 
 清单里声明了三项（`system.network:connect`、`system.env:read`、
@@ -469,20 +501,22 @@ kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，
 测试**零第三方依赖**，不需要 pytest，在**仓库根**直接跑：
 
 ```bash
-python tests/test_smoke.py           # 冒烟测试（清单自洽）
+python tests/test_smoke.py           # 冒烟测试（清单自洽 + 独立静态页 --check）
 python tests/test_contract.py        # 契约测试
 python tests/test_contract.py --list # 列出全部用例
-python tests/test_service.py         # 业务层文案 / 推送语义测试
+python tests/test_service.py         # 业务层文案 / 推送 / 面板 Schema 测试
 python tests/test_lifecycle.py       # 宿主生命周期（L 组）
+python tests/test_task.py            # 操控试金石、白名单刷关队列与确认卡（TK01–TK45）
+python tests/test_kb.py              # 国服双层知识库测试（K01–K15）
+python tests/test_win32.py           # Win32 PC 端附着预检与冒烟测试（U01–U06）
 ```
 
-契约测试共 **135** 条（全量清单用 `--list` 看），覆盖供应链模块的
-下载 / 校验 / 解压 / 并发锁 / 取消 / 脱敏等不变量，以及实例选项、连接配置透传、
-会话幂等、断线事件、销毁生命周期（Stop→Destroy→Detach）与 `debug_trace` 隐私红线；
-业务层 **28** 条（S01–S32），覆盖文案分档、推送判据、双通道去重与 `data` 出口消毒；
-宿主生命周期 **23** 条（L01–L23），覆盖 startup 不引导、常驻循环钩子引导、跨循环取消降级、
-配置热更新与关停预算。
-合计 **186** 条（135 + 28 + 23），外加 1 条冒烟测试。
+7 套测试合计 **255** 条（135 + 29 + 24 + 45 + 15 + 6 + 1）：
+- 契约测试 **135** 条（全量清单用 `--list` 看）：覆盖供应链下载 / 校验 / 解压 / 并发锁 / 取消 / 脱敏、实例选项、连接配置透传、会话幂等、断线事件、销毁生命周期与 `debug_trace` 隐私红线；
+- 业务层 **29** 条（S01–S33）：覆盖文案分档、推送判据、双通道去重、`data` 出口消毒与配置 Schema / Hosted UI 面板；
+- 宿主生命周期 **24** 条（L01–L24）：覆盖 startup 不引导、常驻循环钩子引导、跨循环取消降级、配置热更新、关停预算与 `dashboard` 上下文装饰器；
+- 操控与刷关 **45** 条（TK01–TK45）：覆盖 `StartUp` / `CloseDown` 探针、白名单刷关队列、运行期熔断、对话确认卡与 Hosted UI 面板闭环、防旁路扫描与过期/取消清理；
+- 国服知识库 **15** 条（K01–K15）与 Win32 附着 **6** 条（U01–U06），外加 **1** 条冒烟测试（含独立静态页一致性校验）。
 
 > **发布条件**：上面测试命令的退出码都必须为 0。未实现的用例会被记成"未实现"
 > 而不是"通过"——收集器刻意不让新增用例静默跳过，所以只要"未实现"非 0 就不算通过。

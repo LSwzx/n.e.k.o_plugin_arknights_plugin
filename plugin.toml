@@ -97,7 +97,7 @@ startup_failure = "warn"
 connect_mode = "adb"
 # 是否启用实验性操控总开关（默认 false；开启后才允许 arknights_task_probe 下发 StartUp / CloseDown）。
 control_enabled = false
-# 是否启用实验性白名单刷关队列（默认 false；需同时开启 control_enabled=true，仅 ADB 模式、固定 stone=0）。
+# 是否启用实验性白名单刷关（默认 false；需同时开启 control_enabled=true，控制对话确认卡 arknights_request_fight、Hosted UI 刷关面板与 arknights_fight_probe，仅 ADB 模式、固定 stone=0）。
 fight_enabled = false
 # 模拟器/设备的 ADB 地址，形如 "127.0.0.1:5555"。
 # **留空就是不连**（会明确提示"还没告诉我地址，所以我根本没去连"），绝不回落 5555——

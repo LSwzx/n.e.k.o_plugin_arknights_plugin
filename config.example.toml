@@ -16,8 +16,8 @@ connect_mode = "adb"
 # 或 ADB 模式下带 confirm=true 的 CloseDown，也是 fight_enabled 的前置总开关。
 control_enabled = false
 
-# 是否启用实验性白名单刷关队列（默认 false；需同时打开 control_enabled = true）。
-# 开启后才允许通过 arknights_fight_probe 提交白名单关卡刷关任务（仅 ADB、需 confirm=true、固定 stone=0）。
+# 是否启用实验性白名单刷关（默认 false；需同时打开 control_enabled = true）。
+# 开启后才允许通过对话确认卡（arknights_request_fight）、Hosted UI 刷关面板或 arknights_fight_probe 提交白名单关卡刷关任务（仅 ADB、需确认、固定 stone=0）。
 fight_enabled = false
 
 # 模拟器 / 设备的 ADB 地址，形如 "127.0.0.1:5555"。
