@@ -7337,10 +7337,12 @@ class _MemoryRuntime:
 
 @case("S28", "infra", "service", "hallucination-guard")
 def test_s28_unavailable_data_and_tool_descriptions_forbid_guessing():
-    """S28 · 无账号数据不得列干员/仓库；四个工具必须先查再答。
+    """S28 · 无账号数据不得列干员/仓库；11 个知识/状态类注册 llm_tool 必须先查再答。
 
     只断稳定语义：availability 必须为确定的 False，note 要同时说「未接入」与「不要列举/
     推测」；description 要有「回答前先调用」及「不得凭记忆」。具体措辞允许继续润色。
+    `arknights_request_fight` 是「发起确认申请」的动作工具，不是用来回答事实的查询工具，
+    不套这条措辞约定。
     """
     plugin_module = _plugin_module()
     cls = plugin_module.ArknightsNekoCompanion
@@ -7404,8 +7406,8 @@ def test_s28_unavailable_data_and_tool_descriptions_forbid_guessing():
             f"arknights_status 缺少非空 data_freshness：{status.value!r}"
         )
 
-    for method, _entry_id, _timeout, must_be_tool in _ENTRY_TABLE:
-        if not must_be_tool:
+    for method, _entry_id, _timeout, must_be_tool, _must_be_hidden in _ENTRY_TABLE:
+        if not must_be_tool or method == "arknights_request_fight":
             continue
         tool = _marks(getattr(cls, method)).get("llm_tool") or {}
         description = str(tool.get("description") or "")
@@ -7440,35 +7442,187 @@ class _TraceOutcome:
 
 
 class _TraceService:
-    """七个入口的共享 service 替身；只挡引导，不替代被测的接线与 trace 代码。"""
+    """十六个入口的共享 service 替身；只挡引导，不替代被测的接线与 trace 代码。
 
-    def _outcome(self, source: str) -> _TraceOutcome:
-        return _TraceOutcome({"source": source, "data_freshness": "test"})
+    每个 ``handle_*`` 按真实 ``CompanionService`` 的纯关键字签名接收参数，并把
+    `(handler 名, 收到的关键字参数)` 记进 :attr:`calls`：S30 只看返回的 ``_TraceOutcome``，
+    X07 用同一份记录断言入口 → service 的参数转发。多收到的关键字也照记，
+    免得入口多传参数时被替换类悄悄吞掉。
+    """
 
-    async def handle_capture(self, **_: Any) -> _TraceOutcome:
-        return self._outcome("capture")
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, dict[str, Any]]] = []
 
-    async def handle_status(self) -> _TraceOutcome:
-        return self._outcome("status")
+    def _outcome(self, handler: str, **kwargs: Any) -> _TraceOutcome:
+        self.calls.append((handler, dict(kwargs)))
+        return _TraceOutcome(
+            {"source": handler.removeprefix("handle_"), "data_freshness": "test"}
+        )
 
-    async def handle_analyze_stage(self, **_: Any) -> _TraceOutcome:
-        return self._outcome("analyze")
+    async def handle_capture(self, *, save: bool = False, **extra: Any) -> _TraceOutcome:
+        return self._outcome("handle_capture", save=save, **extra)
 
-    async def handle_roguelike_advice(self, **_: Any) -> _TraceOutcome:
-        return self._outcome("roguelike")
+    async def handle_status(self, **extra: Any) -> _TraceOutcome:
+        return self._outcome("handle_status", **extra)
 
-    async def handle_memory(self) -> _TraceOutcome:
-        return self._outcome("memory")
+    async def handle_analyze_stage(
+        self, *, stage: str = "", concern: str = "", **extra: Any
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_analyze_stage", stage=stage, concern=concern, **extra
+        )
 
-    async def handle_reconnect(self) -> _TraceOutcome:
-        return self._outcome("reconnect")
+    async def handle_roguelike_advice(
+        self,
+        *,
+        theme: str = "",
+        current_operators: Any = (),
+        hope: int | None = None,
+        layer: int | None = None,
+        **extra: Any,
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_roguelike_advice",
+            theme=theme,
+            current_operators=current_operators,
+            hope=hope,
+            layer=layer,
+            **extra,
+        )
 
-    async def handle_engine_repair(self, **_: Any) -> _TraceOutcome:
-        return self._outcome("repair")
+    async def handle_memory(self, **extra: Any) -> _TraceOutcome:
+        return self._outcome("handle_memory", **extra)
+
+    async def handle_reconnect(self, **extra: Any) -> _TraceOutcome:
+        return self._outcome("handle_reconnect", **extra)
+
+    async def handle_engine_repair(
+        self, *, clean: bool = False, **extra: Any
+    ) -> _TraceOutcome:
+        return self._outcome("handle_engine_repair", clean=clean, **extra)
+
+    async def handle_task_probe(
+        self, *, task: str = "StartUp", confirm: bool = False, **extra: Any
+    ) -> _TraceOutcome:
+        return self._outcome("handle_task_probe", task=task, confirm=confirm, **extra)
+
+    async def handle_fight(
+        self,
+        *,
+        action: str = "submit",
+        stage: str = "",
+        times: Any = 1,
+        medicine: Any = 0,
+        confirm: bool = False,
+        job_id: str = "",
+        origin: str = "manual",
+        expected_session_id: int | None = None,
+        **extra: Any,
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_fight",
+            action=action,
+            stage=stage,
+            times=times,
+            medicine=medicine,
+            confirm=confirm,
+            job_id=job_id,
+            origin=origin,
+            expected_session_id=expected_session_id,
+            **extra,
+        )
+
+    async def handle_fight_request(
+        self, *, stage: str = "", times: Any = 1, medicine: Any = 0, **extra: Any
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_fight_request", stage=stage, times=times, medicine=medicine, **extra
+        )
+
+    async def handle_fight_confirm(
+        self, *, intent_id: str = "", decision: str = "", **extra: Any
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_fight_confirm", intent_id=intent_id, decision=decision, **extra
+        )
+
+    async def handle_fight_stop(self, *, scope: str = "all", **extra: Any) -> _TraceOutcome:
+        return self._outcome("handle_fight_stop", scope=scope, **extra)
+
+    async def handle_kb_status(self, **extra: Any) -> _TraceOutcome:
+        return self._outcome("handle_kb_status", **extra)
+
+    async def handle_find_operator(self, *, name: str = "", **extra: Any) -> _TraceOutcome:
+        return self._outcome("handle_find_operator", name=name, **extra)
+
+    async def handle_get_operator(
+        self,
+        *,
+        operator: str = "",
+        elite: int | str | None = None,
+        level: int | str | None = None,
+        detail: str = "brief",
+        **extra: Any,
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_get_operator",
+            operator=operator,
+            elite=elite,
+            level=level,
+            detail=detail,
+            **extra,
+        )
+
+    async def handle_stage_enemies(
+        self, *, stage: str = "", **extra: Any
+    ) -> _TraceOutcome:
+        return self._outcome("handle_stage_enemies", stage=stage, **extra)
+
+    async def handle_material_stages(
+        self, *, material: str = "", **extra: Any
+    ) -> _TraceOutcome:
+        return self._outcome("handle_material_stages", material=material, **extra)
+
+    async def handle_kb_sync(self, *, force: bool = False, **extra: Any) -> _TraceOutcome:
+        return self._outcome("handle_kb_sync", force=force, **extra)
+
+    async def handle_search_lore(
+        self, *, query: str = "", limit: int = 5, **extra: Any
+    ) -> _TraceOutcome:
+        return self._outcome("handle_search_lore", query=query, limit=limit, **extra)
+
+    async def handle_stage_copilots(
+        self, *, stage: str = "", limit: int = 3, **extra: Any
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_stage_copilots", stage=stage, limit=limit, **extra
+        )
+
+    async def handle_prts_sync(
+        self,
+        *,
+        titles: Any = None,
+        category: str = "Category:干员",
+        limit: int = 10,
+        offset: int = 0,
+        mode: str | None = None,
+        force: bool = False,
+        **extra: Any,
+    ) -> _TraceOutcome:
+        return self._outcome(
+            "handle_prts_sync",
+            titles=titles,
+            category=category,
+            limit=limit,
+            offset=offset,
+            mode=mode,
+            force=force,
+            **extra,
+        )
 
 
 def _call_entry_without_args(plugin: Any, method: str) -> Any:
-    """七个入口的 kwargs 都有默认值；逐个真调用，而不是只检查函数存在。"""
+    """全部入口的 kwargs 都有默认值；逐个真调用，而不是只检查函数存在。"""
     result = asyncio.run(getattr(plugin, method)())
     assert isinstance(result, SDK.Ok), f"{method} 没返回 Ok：{result!r}"
     return result
@@ -7476,7 +7630,7 @@ def _call_entry_without_args(plugin: Any, method: str) -> Any:
 
 @case("S30", "infra", "trace", "hot-update")
 def test_s30_debug_trace_defaults_off_and_hot_updates_all_entries():
-    """S30 · 默认零 trace；热打开后七入口与 `_reply` 都可观测，热关闭立即恢复安静。"""
+    """S30 · 默认零 trace；热打开后全部入口与 `_reply` 都可观测，热关闭立即恢复安静。"""
     import tomllib
 
     manifest = tomllib.loads(
@@ -7495,7 +7649,7 @@ def test_s30_debug_trace_defaults_off_and_hot_updates_all_entries():
         for method in methods:
             _call_entry_without_args(plugin, method)
         assert records == [], (
-            f"debug_trace 缺省应为 false，但七个入口产生了 trace："
+            f"debug_trace 缺省应为 false，但全部入口产生了 trace："
             f"{[record.getMessage() for record in records]!r}"
         )
 
@@ -7890,28 +8044,76 @@ _PLUGIN_LOAD_ERROR: str | None = None
 
 _PLUGIN_PKG = "arknights_plugin"
 
-_ENTRY_TABLE: tuple[tuple[str, str, int | None, bool], ...] = (
-    # (方法名, 入口 id, 声明的入口超时（None = 不声明，走宿主默认）, 必须同时注册为 llm_tool)
-    ("arknights_capture", "arknights_capture", 30, True),
-    ("arknights_status", "arknights_status", None, True),
-    ("arknights_analyze_stage", "arknights_analyze_stage", 60, True),
-    ("arknights_roguelike_advice", "arknights_roguelike_advice", 30, True),
-    ("arknights_memory", "arknights_memory", None, False),
-    ("arknights_reconnect", "arknights_reconnect", 45, False),
-    ("arknights_engine_repair", "arknights_engine_repair", 280, False),
+_ENTRY_TABLE: tuple[tuple[str, str, int | None, bool, bool], ...] = (
+    # (方法名, 入口 id, 声明的入口超时（None = 不声明，走宿主默认）,
+    #  必须注册为 llm_tool, 必须设 plugin_entry.metadata.agent_hidden=True)
+    ("arknights_capture", "arknights_capture", 30, True, False),
+    ("arknights_status", "arknights_status", None, True, False),
+    ("arknights_analyze_stage", "arknights_analyze_stage", 60, True, False),
+    ("arknights_roguelike_advice", "arknights_roguelike_advice", 30, True, False),
+    ("arknights_memory", "arknights_memory", None, False, False),
+    ("arknights_reconnect", "arknights_reconnect", 45, False, True),
+    ("arknights_engine_repair", "arknights_engine_repair", 280, False, True),
+    ("arknights_task_probe", "arknights_task_probe", 120, False, True),
+    ("arknights_fight_probe", "arknights_fight_probe", 30, False, True),
+    ("arknights_request_fight", "arknights_request_fight", 30, True, True),
+    ("arknights_fight_confirm", "arknights_fight_confirm", 30, False, True),
+    ("arknights_fight_ui_submit", "arknights_fight_ui_submit", 30, False, True),
+    ("arknights_fight_ui_stop", "arknights_fight_ui_stop", 30, False, True),
+    ("arknights_kb_status", "arknights_kb_status", 10, True, False),
+    ("arknights_find_operator", "arknights_find_operator", 15, True, False),
+    ("arknights_get_operator", "arknights_get_operator", 15, True, False),
+    ("arknights_stage_enemies", "arknights_stage_enemies", 30, True, False),
+    ("arknights_material_stages", "arknights_material_stages", 15, True, False),
+    ("arknights_kb_sync", "arknights_kb_sync", 280, False, True),
+    ("arknights_search_lore", "arknights_search_lore", 15, True, False),
+    ("arknights_stage_copilots", "arknights_stage_copilots", 20, True, False),
+    ("arknights_prts_sync", "arknights_prts_sync", 280, False, True),
 )
-"""接线层的入口表。**这张表本身就是契约**：id 漂移 = 宿主按 id 找不到入口。
+"""接线层的全部 **22** 个入口表。**这张表本身就是契约**：id 漂移 = 宿主按 id 找不到入口。
 
-`llm_tool` 那一列只对"模型必须能主动调"的四个入口要求 True；另外三个**不锁**"必须
-没有"（将来给 `memory` / `reconnect` 加工具是合理演进，锁死反而挡住它）。
+* `llm_tool` 列 True 的 **12 条**必须注册 `@llm_tool` 且 `llm_tool.name == 方法名`；False
+  的 10 条必须**没有** `@llm_tool`。X05 校验类上的两个集合与表**精确相等**（新增/漏登记
+  入口或工具直接变红）。
+* `agent_hidden` 列 True 的 **10 条**（reconnect / engine_repair / task_probe / fight_probe /
+  request_fight / fight_confirm / fight_ui_submit / fight_ui_stop / kb_sync / prts_sync）是
+  有副作用的入口：按官方文档 `zh-CN/plugins/entries`「Agent 能看到哪些入口」设
+  `metadata={"agent_hidden": True}` 后不参与 Agent（喵能力）按需派发，但仍可从插件管理器
+  「入口点」手动触发或被其他插件调用；`arknights_request_fight` 的 `@llm_tool` 注册
+  不受影响（对话主模型照常可调用）。其余 12 条不得设为 True（否则核心入口对 Agent 不可见）。
 """
 
-_HOST_ENTRY_TIMEOUT_CAP = 300
-"""宿主 `[plugin_runtime].timeout` 的上限（`docs/01-architecture.md` §5.2）。"""
+_ENTRY_TIMEOUT_BUDGET_CAP = 300
+"""入口 timeout 的参照预算上限（秒）。
+
+`docs/01-architecture.md` §5.2：`[plugin_runtime].timeout` 有文档化硬约束
+`0 < timeout <= 300`；**entry 级 `@plugin_entry(timeout=...)` 的硬上限文档未单独说明**，
+280 是"贴着 300 留余量"的经验值。本仓把 300 s 作为统一参照预算守门，**不是**声称
+>300 的 entry timeout 会被宿主拒绝；`@llm_tool` 的 timeout 则按官方文档
+`zh-CN/plugins/tool-calling`「@llm_tool 装饰器」要求 ≤300（LLMTOOL-01）。
+官方文档里两处 timeout 的类型都是 float（入口默认 None、工具默认 30.0），所以这里
+只要求数值型（int/float，排除 bool）且落在 (0, 300] 内，不把 `30.0` 误判成漂移。
+"""
+
+_LLM_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_.\-]{1,64}$")
+"""`@llm_tool` 工具名硬规则（官方文档 `zh-CN/plugins/tool-calling`「@llm_tool 装饰器」/ LLMTOOL-01）。"""
 
 _ALLOWED_JSON_TYPES = frozenset(
     {"string", "boolean", "integer", "number", "array", "object"}
 )
+
+
+def _timeout_problems(where: str, value: Any, *, note: str) -> list[str]:
+    """timeout 必须是 (0, 300] 内的数值（int/float，排除 bool）。"""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return [
+            f"{where}={value!r} 必须是数值（int/float，秒），实际 {type(value).__name__}"
+        ]
+    if not (0 < value <= _ENTRY_TIMEOUT_BUDGET_CAP):
+        return [
+            f"{where}={value!r} 不在 (0, {_ENTRY_TIMEOUT_BUDGET_CAP}] 内（{note}）"
+        ]
+    return []
 
 
 def _plugin_module() -> Any:
@@ -7993,12 +8195,27 @@ def _schema_problems(where: str, params: Any) -> list[str]:
                 f"{where}：property {name!r} 的 type={kind!r} 不在 "
                 f"{sorted(_ALLOWED_JSON_TYPES)} 里（模型会照这个类型填参）"
             )
+    if "required" in params:
+        required = params.get("required")
+        if not isinstance(required, list) or not all(
+            isinstance(item, str) for item in required
+        ):
+            problems.append(
+                f"{where}：parameters['required'] 必须是字符串数组，实际 {required!r}"
+            )
+        else:
+            missing = [item for item in required if item not in properties]
+            if missing:
+                problems.append(
+                    f"{where}：parameters['required'] 引用了不存在的 property {missing!r}"
+                    "（required ⊆ properties）"
+                )
     return problems
 
 
 @case("X05", "infra", "entry-registration")
 def test_x05_entry_registration_table():
-    """X05 · 7 个入口的注册表：`plugin_entry.id` 不漂移、超时符合声明、该给工具的要给。
+    """X05 · 全部 22 个入口 / 12 个 `@llm_tool` 的注册表与 Agent 可见性边界。
 
     真实故障（A1865 深审 ②）：`arknights_status` 只有 `@plugin_entry`，**没有**
     `@llm_tool`。后果不是"报错"，而是"模型根本不知道有这个入口"——用户问"引擎卡在哪"
@@ -8008,6 +8225,18 @@ def test_x05_entry_registration_table():
     为什么这类漂移必须用表驱动：`__neko_decorators__` 在**全仓只被写入、从未被断言**
     （`tests/_fakesdk.py` 定义，没有任何用例读它）。少一个装饰器、改错 id、把 timeout
     写成字符串，全都不会让现有任何一条用例变红。
+
+    本用例同时守：
+      * 精确的入口集合（22）与精确的 llm_tool 集合（12）——多一个少一个都失败；
+      * 入口 id 唯一且等于方法名、声明 timeout 精确匹配且落在 (0, 300] 内
+        （数值 int/float，官方 decorator 类型为 float；未声明时若给出则须为 (0, 300] 内数值）、
+        `plugin_entry.description` 非空、handler 必须是 `async def`（ENTRY-02）；
+      * 10 个副作用入口 `metadata.agent_hidden is True`，其余 12 个不得为 True
+        （官方文档 zh-CN/plugins/entries「Agent 能看到哪些入口」：开关只影响 Agent，
+        入口仍可手动/其他插件调用）；
+      * 12 个 `@llm_tool` 的 name 匹配 `^[A-Za-z0-9_.\\-]{1,64}$` 且非全点（LLMTOOL-01）、
+        timeout 为 (0, 300] 内数值、description 非空、parameters 为合法对象 schema 且
+        `required ⊆ properties`。
     """
     cls = _plugin_class()
     problems: list[str] = []
@@ -8015,37 +8244,131 @@ def test_x05_entry_registration_table():
     if not getattr(cls, "__neko_plugin__", False):
         problems.append("插件类上没有 @neko_plugin（宿主按这个标记找插件）")
 
-    for method, entry_id, declared_timeout, must_be_tool in _ENTRY_TABLE:
+    # ① 类上实际挂着的 @plugin_entry / @llm_tool 必须与表**精确相等**：
+    #    新增入口忘了登记、或某个入口漏挂/多挂 @llm_tool，都在这里直接失败。
+    actual_entries: set[str] = set()
+    actual_tools: set[str] = set()
+    for name in dir(cls):
+        member = getattr(cls, name, None)
+        if not callable(member):
+            continue
+        marks = _marks(member)
+        if "plugin_entry" in marks:
+            actual_entries.add(name)
+        if "llm_tool" in marks:
+            actual_tools.add(name)
+
+    expected_entries = {row[0] for row in _ENTRY_TABLE}
+    expected_tools = {row[0] for row in _ENTRY_TABLE if row[3]}
+    for extra in sorted(actual_entries - expected_entries):
+        problems.append(
+            f"{extra}：类上有 @plugin_entry 但未登记进 _ENTRY_TABLE —— "
+            "新增入口必须同时补表，否则 id/timeout/Agent 可见性没有契约守门"
+        )
+    for missing in sorted(expected_entries - actual_entries):
+        problems.append(f"{missing}：_ENTRY_TABLE 声明了入口，但类上没有 @plugin_entry")
+    for extra in sorted(actual_tools - expected_tools):
+        problems.append(
+            f"{extra}：类上有 @llm_tool 但不在表的 12 个工具里 —— "
+            "工具集合精确锁定（LLMTOOL-02：新增前先复核是否必须暴露给模型）"
+        )
+    for missing in sorted(expected_tools - actual_tools):
+        problems.append(f"{missing}：_ENTRY_TABLE 声明了 @llm_tool，但类上没有")
+
+    # ② 逐入口核对：方法名 / id / timeout / async / description / agent_hidden / llm_tool。
+    seen_ids: dict[str, str] = {}
+    for method, entry_id, declared_timeout, must_be_tool, must_be_hidden in _ENTRY_TABLE:
         fn = getattr(cls, method, None)
         if fn is None:
             problems.append(f"{method}：类上没有这个方法（入口被删/改名了）")
             continue
+        if not inspect.iscoroutinefunction(fn):
+            problems.append(
+                f"{method}：入口 handler 必须是 async def（ENTRY-02：宿主会拒绝同步入口）"
+            )
         marks = _marks(fn)
 
         entry = marks.get("plugin_entry")
         if not isinstance(entry, dict):
             problems.append(f"{method}：没有 @plugin_entry（宿主看不见这个入口）")
         else:
-            if entry.get("id") != entry_id:
+            actual_id = entry.get("id")
+            if actual_id != entry_id:
                 problems.append(
-                    f"{method}：plugin_entry.id={entry.get('id')!r}，期望 {entry_id!r} —— "
+                    f"{method}：plugin_entry.id={actual_id!r}，期望 {entry_id!r} —— "
                     "宿主按 id 派发，id 漂移 = 这个入口永远调不到"
                 )
+            if actual_id != method:
+                problems.append(
+                    f"{method}：plugin_entry.id={actual_id!r} 必须等于方法名 {method!r}"
+                )
+            if isinstance(actual_id, str):
+                if actual_id in seen_ids:
+                    problems.append(
+                        f"{method}：plugin_entry.id={actual_id!r} 与 "
+                        f"{seen_ids[actual_id]} 重复（入口 id 必须唯一）"
+                    )
+                else:
+                    seen_ids[actual_id] = method
             timeout = entry.get("timeout")
             if declared_timeout is not None:
-                if timeout != declared_timeout:
+                problems.extend(
+                    _timeout_problems(
+                        f"{method}._ENTRY_TABLE.timeout",
+                        declared_timeout,
+                        note="表声明的入口预算必须符合同一 (0, 300] 口径",
+                    )
+                )
+                problems.extend(
+                    _timeout_problems(
+                        f"{method}.plugin_entry.timeout",
+                        timeout,
+                        note="docs/01-architecture.md §5.2 的 300 s 参照预算；"
+                        "entry 级硬上限文档未单独说明",
+                    )
+                )
+                if (
+                    isinstance(timeout, (int, float))
+                    and not isinstance(timeout, bool)
+                    and timeout != declared_timeout
+                ):
                     problems.append(
                         f"{method}：plugin_entry.timeout={timeout!r}，期望 "
-                        f"{declared_timeout}（预算见 docs/01-architecture.md §5.2）"
+                        f"{declared_timeout!r}（与 _ENTRY_TABLE 声明的预算不一致）"
                     )
             elif timeout is not None:
-                if not isinstance(timeout, int) or isinstance(timeout, bool):
-                    problems.append(f"{method}：plugin_entry.timeout 必须是整数，实际 {timeout!r}")
-                elif timeout > _HOST_ENTRY_TIMEOUT_CAP:
-                    problems.append(
-                        f"{method}：plugin_entry.timeout={timeout} 超过宿主上限 "
-                        f"{_HOST_ENTRY_TIMEOUT_CAP}（超了会被宿主直接拒）"
+                problems.extend(
+                    _timeout_problems(
+                        f"{method}.plugin_entry.timeout",
+                        timeout,
+                        note="docs/01-architecture.md §5.2 的 300 s 参照预算；"
+                        "entry 级硬上限文档未单独说明",
                     )
+                )
+            if not str(entry.get("description") or "").strip():
+                problems.append(
+                    f"{method}：plugin_entry.description 是空的 —— "
+                    "面板与 Agent 都靠它知道这个入口是干什么的"
+                )
+            metadata = entry.get("metadata")
+            if metadata is not None and not isinstance(metadata, dict):
+                problems.append(
+                    f"{method}：plugin_entry.metadata 必须是 dict，实际 "
+                    f"{type(metadata).__name__}"
+                )
+            hidden = isinstance(metadata, dict) and metadata.get("agent_hidden") is True
+            if must_be_hidden and not hidden:
+                problems.append(
+                    f"{method}：有副作用的入口必须设 "
+                    "plugin_entry.metadata.agent_hidden=True（官方文档 "
+                    "zh-CN/plugins/entries「Agent 能看到哪些入口」：该开关只影响 Agent，"
+                    "仍可从插件管理器/其他插件调用）"
+                )
+            elif not must_be_hidden and hidden:
+                problems.append(
+                    f"{method}：核心入口不得设 agent_hidden=True —— "
+                    "会让 Agent（喵能力）按需派发时看不到这条入口"
+                )
 
         if not must_be_tool:
             continue
@@ -8056,19 +8379,30 @@ def test_x05_entry_registration_table():
                 "用户问'引擎卡在哪 / 现在什么样'时，模型手上没有可调的工具"
             )
             continue
-        if tool.get("name") != method:
+        tool_name = tool.get("name")
+        if tool_name != method:
             problems.append(
-                f"{method}：llm_tool.name={tool.get('name')!r}，期望 {method!r}"
+                f"{method}：llm_tool.name={tool_name!r}，期望 {method!r}"
                 "（工具名与入口名不一致时，模型调用的名字和宿主派发的 id 会对不上）"
             )
-        tool_timeout = tool.get("timeout")
-        if not isinstance(tool_timeout, int) or isinstance(tool_timeout, bool):
-            problems.append(f"{method}：llm_tool.timeout 必须是整数，实际 {tool_timeout!r}")
-        elif tool_timeout > _HOST_ENTRY_TIMEOUT_CAP:
+        if not isinstance(tool_name, str) or not _LLM_TOOL_NAME_RE.fullmatch(tool_name):
             problems.append(
-                f"{method}：llm_tool.timeout={tool_timeout} 超过宿主上限 "
-                f"{_HOST_ENTRY_TIMEOUT_CAP}"
+                f"{method}：llm_tool.name={tool_name!r} 不匹配 "
+                r"^[A-Za-z0-9_.\-]{1,64}$（LLMTOOL-01）"
             )
+        elif set(tool_name) == {"."}:
+            problems.append(
+                f"{method}：llm_tool.name={tool_name!r} 不能全由点组成"
+                "（LLMTOOL-01：URL 路径会把 . / .. 规范化掉，工具永远调不到）"
+            )
+        tool_timeout = tool.get("timeout")
+        problems.extend(
+            _timeout_problems(
+                f"{method}.llm_tool.timeout",
+                tool_timeout,
+                note="LLMTOOL-01 / 官方文档 zh-CN/plugins/tool-calling：单次调用超时 ≤300",
+            )
+        )
         if not str(tool.get("description") or "").strip():
             problems.append(
                 f"{method}：llm_tool.description 是空的 —— 模型靠这句话决定'什么时候该调它'"
@@ -8186,6 +8520,214 @@ async def test_x06_roguelike_current_operators_accepts_csv_string():
         empty_roster, _ = await ask(current_operators=empty)
         assert tuple(empty_roster) == (), (
             f"空入参 {empty!r} 应得到空名单（走'名单还空着'那句），实际 {empty_roster!r}"
+        )
+
+
+_X07_CALLS: tuple[tuple[str, dict[str, Any], str, dict[str, Any]], ...] = (
+    # (入口方法名, 入口 kwargs, 期望调用的 handle_*, 期望 service 收到的 kwargs)
+    ("arknights_capture", {"save": "true"}, "handle_capture", {"save": True}),
+    ("arknights_status", {}, "handle_status", {}),
+    (
+        "arknights_analyze_stage",
+        {"stage": "1-7", "concern": "漏怪"},
+        "handle_analyze_stage",
+        {"stage": "1-7", "concern": "漏怪"},
+    ),
+    (
+        "arknights_roguelike_advice",
+        {
+            "theme": "萨米",
+            "current_operators": "银灰, 艾雅法拉",
+            "hope": 6,
+            "layer": 3,
+        },
+        "handle_roguelike_advice",
+        {
+            "theme": "萨米",
+            # 入口在进 service 前用 normalize_operator_names 做入参整形（见 X06）。
+            "current_operators": ("银灰", "艾雅法拉"),
+            "hope": 6,
+            "layer": 3,
+        },
+    ),
+    ("arknights_memory", {}, "handle_memory", {}),
+    ("arknights_reconnect", {}, "handle_reconnect", {}),
+    (
+        "arknights_engine_repair",
+        {"clean": "yes"},
+        "handle_engine_repair",
+        {"clean": True},
+    ),
+    (
+        "arknights_task_probe",
+        {"task": "CloseDown", "confirm": "true"},
+        "handle_task_probe",
+        {"task": "CloseDown", "confirm": True},
+    ),
+    (
+        "arknights_fight_probe",
+        {"action": "submit", "stage": "1-7", "times": 2, "medicine": 1, "confirm": "yes", "job_id": "job-1"},
+        "handle_fight",
+        {
+            "action": "submit",
+            "stage": "1-7",
+            "times": 2,
+            "medicine": 1,
+            "confirm": True,
+            "job_id": "job-1",
+            "origin": "manual",
+            "expected_session_id": None,
+        },
+    ),
+    (
+        "arknights_request_fight",
+        {"stage": "CE-5", "times": 2, "medicine": 1},
+        "handle_fight_request",
+        {"stage": "CE-5", "times": 2, "medicine": 1},
+    ),
+    (
+        "arknights_fight_confirm",
+        {"intent_id": "intent-1", "decision": "approve"},
+        "handle_fight_confirm",
+        {"intent_id": "intent-1", "decision": "approve"},
+    ),
+    (
+        "arknights_fight_ui_submit",
+        {"stage": "LS-5", "times": 3, "medicine": 2, "session_id": "7"},
+        "handle_fight",
+        {
+            "action": "submit",
+            "stage": "LS-5",
+            "times": 3,
+            "medicine": 2,
+            "confirm": True,
+            "job_id": "",
+            "origin": "panel",
+            "expected_session_id": 7,
+        },
+    ),
+    (
+        "arknights_fight_ui_stop",
+        {"scope": "current"},
+        "handle_fight_stop",
+        {"scope": "current"},
+    ),
+    ("arknights_kb_status", {}, "handle_kb_status", {}),
+    (
+        "arknights_find_operator",
+        {"name": "阿米娅"},
+        "handle_find_operator",
+        {"name": "阿米娅"},
+    ),
+    (
+        "arknights_get_operator",
+        {"operator": "char_002_amiya", "elite": 2, "level": 90, "detail": "full"},
+        "handle_get_operator",
+        {"operator": "char_002_amiya", "elite": 2, "level": 90, "detail": "full"},
+    ),
+    ("arknights_stage_enemies", {"stage": "1-7"}, "handle_stage_enemies", {"stage": "1-7"}),
+    (
+        "arknights_material_stages",
+        {"material": "固源岩"},
+        "handle_material_stages",
+        {"material": "固源岩"},
+    ),
+    ("arknights_kb_sync", {"force": "true"}, "handle_kb_sync", {"force": True}),
+    (
+        "arknights_search_lore",
+        {"query": "阿米娅", "limit": 7},
+        "handle_search_lore",
+        {"query": "阿米娅", "limit": 7},
+    ),
+    (
+        "arknights_stage_copilots",
+        {"stage": "1-7", "limit": 2},
+        "handle_stage_copilots",
+        {"stage": "1-7", "limit": 2},
+    ),
+    (
+        "arknights_prts_sync",
+        {
+            "titles": ["阿米娅"],
+            "category": "Category:设定",
+            "limit": 5,
+            "offset": 10,
+            "mode": "lore",
+            "force": "1",
+        },
+        "handle_prts_sync",
+        {
+            "titles": ["阿米娅"],
+            "category": "Category:设定",
+            "limit": 5,
+            "offset": 10,
+            "mode": "lore",
+            "force": True,
+        },
+    ),
+)
+
+
+@case("X07", "infra", "entry-args")
+async def test_x07_entry_args_forwarding_and_no_service_err():
+    """X07 · 全部 22 个入口 → service 的参数转发与 `Err(SdkError)` 失败面（ENTRY-03）。
+
+    为什么需要这条：此前 9 个知识库入口里只有 `arknights_kb_status` / `arknights_kb_sync`
+    在 `test_kb.py` K15 被入口层调用过，其余入口「参数有没有原样传到正确的 handle_*」
+    与「service 没起来时是否返回 Err 而非抛错/Ok」都没有守门。这里用记录型替身
+    `_TraceService`（挡住真实引导与下载）逐条真调用，断言：
+
+      ① 每个入口返回 `Ok(dict)`，且只调用一次对应的 `handle_*`，收到的关键字参数与
+         入口声明的参数一致（入口既有归一化规则如 `_as_bool`、`normalize_operator_names`
+         按其实际结果断言）；
+      ② `plugin._service = None` 且 `_booted = True`（挡住懒引导、不触发真实下载）时，
+          除恒成功的 `arknights_status` 外，其余 21 个入口都必须返回
+         `Err(SdkError)` 且带非空错误文案。
+    """
+    cls = _plugin_class()
+    assert [row[0] for row in _X07_CALLS] == [row[0] for row in _ENTRY_TABLE], (
+        "X07 的调用表必须与 _ENTRY_TABLE 的全部 22 个入口逐条对应（不漏、不重、不飘）"
+    )
+
+    plugin = cls(None)
+    service = _TraceService()
+    plugin._service = service
+    for method, kwargs, handler, expected in _X07_CALLS:
+        service.calls.clear()
+        result = await getattr(plugin, method)(**kwargs)
+        assert isinstance(result, SDK.Ok), (
+            f"{method}：正常路径没返回 Ok（ENTRY-03），实际 {result!r}"
+        )
+        assert isinstance(result.value, dict), (
+            f"{method}：Ok 的 data 必须是 dict，实际 {type(result.value).__name__}"
+        )
+        assert service.calls == [(handler, expected)], (
+            f"{method}：入口→service 转发不对；期望 {handler}({expected!r})，"
+            f"实际 {service.calls!r}"
+        )
+
+    offline = cls(None)
+    offline._service = None
+    offline._booted = True            # 挡住懒引导：不触发真实 bootstrap / 下载
+    for method, *_rest in _X07_CALLS:
+        result = await getattr(offline, method)()
+        if method == "arknights_status":
+            assert isinstance(result, SDK.Ok), (
+                f"arknights_status 在 service 缺失时必须恒成功（Ok），实际 {result!r}"
+            )
+            assert isinstance(result.value, dict), (
+                f"arknights_status 的 Ok 载荷必须是 dict，实际 "
+                f"{type(result.value).__name__}"
+            )
+            continue
+        assert isinstance(result, SDK.Err), (
+            f"{method}：service 缺失时必须返回 Err(SdkError)（ENTRY-03），实际 {result!r}"
+        )
+        assert isinstance(result.error, SDK.SdkError), (
+            f"{method}：Err 里包的必须是 SdkError，实际 {type(result.error).__name__}"
+        )
+        assert str(result.error).strip(), (
+            f"{method}：Err(SdkError) 的错误文案是空的 —— 面板与模型看不到失败原因"
         )
 
 

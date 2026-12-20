@@ -8,7 +8,7 @@
 > 不改客户端、不注入、不修改内存，**也不调用** `LinkStart` / `Infrast` /
 > `Recruit` / `Mall` / `Award` / `Copilot` 等未放行任务。
 > 只读白名单仍是四项：`Screencap` / `OperBox` / `Depot` / `Debug`（`Recruit` 仍被显式排除）；
-> 独立成档的操控入口默认关闭，且执行/确认类入口均**未注册为** `llm_tool`（对话主模型不可见；但宿主中 `@plugin_entry` 仍可能被 Agent 插件选择或插件间调用，确认卡仅约束对话主模型，实际执行边界由 `control_enabled` + `fight_enabled` 双开关与 `session_id` 防过期会话守卫）：
+> 独立成档的操控入口默认关闭，且执行/确认类入口均**未注册为** `llm_tool`（对话主模型不可见），并在 `@plugin_entry` 上设 `metadata={"agent_hidden": True}`（不参与宿主 Agent 的按需派发，官方文档 `zh-CN/plugins/entries`「Agent 能看到哪些入口」；仍可从插件管理器「入口点」手动触发、被其他插件调用，或由 Hosted UI 面板/确认卡片回调调用）。实际执行边界同时由 `control_enabled` + `fight_enabled` 双开关、白名单/药量/源石硬护栏与 `session_id` 防过期会话守卫：
 > 1. `arknights_task_probe`（受 `control_enabled = false` 门禁保护，非 `llm_tool`）：仅放行 `StartUp`（不启动游戏、不换账号，仅回到主界面）与 `CloseDown`（仅 ADB 模式且须 `confirm=true`）；
 > 2. `arknights_fight_probe` / `arknights_fight_ui_submit` / `arknights_fight_ui_stop` / `arknights_fight_confirm`（受 `control_enabled` 与 `fight_enabled` 双门禁保护，均非 `llm_tool`）：仅放行白名单关卡（`1-7` / `CE-5` / `LS-5` / `CA-5` / `SK-5` / `AP-5`）串行刷关，仅 ADB 模式、固定 `stone=0` / `expiring_medicine=0`、理智药上限 3、支持 `status` / `cancel` 与运行期熔断；
 > 3. `arknights_request_fight`（`@llm_tool`，受双门禁保护）：对话模型**只能发起确认申请并弹出确认卡片**，不直接入队也不消耗理智；只有玩家点击卡片或面板确认按钮调用 `arknights_fight_confirm` 后才会进入串行刷关队列。
@@ -328,22 +328,28 @@ kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，
 | `arknights_engine_repair` | 修复引擎 | 280 s | 重试 / 强制重下 / 卡住时恢复；`clean=true` 先 `purge()` 清盘再下 |
 
 宿主对单个入口的上限是 300 s，所以最贵的修复入口取 280 s 留余量。
-入口既可以在插件详情「入口点」手动触发，也可以由宿主 Agent 按需调用
+入口既可以在插件详情「入口点」手动触发，也可以由宿主 Agent（喵能力）按需派发。
+以下 12 个入口同时注册了 `llm_tool`，对话主模型可直接调用：核心 4 个
 （`arknights_capture` / `arknights_status` / `arknights_analyze_stage` /
-`arknights_roguelike_advice` 同时注册了 `llm_tool`，可由模型直接调用。
-`arknights_reconnect` / `arknights_engine_repair` **故意不注册**：那两条会赋予模型
-"强制断链"和"重下 295 MB"的权限，与只读陪玩的边界冲突）。
+`arknights_roguelike_advice`）+ 刷关申请 `arknights_request_fight` + 知识库查询 7 个
+（见下节）。`arknights_reconnect` / `arknights_engine_repair` 及实验性操控/刷关与
+知识库同步入口（共 10 个）**故意不注册** `llm_tool`，并在 `@plugin_entry` 上设
+`metadata={"agent_hidden": True}`：这些有副作用的入口不参与 Agent（喵能力）筛选，
+但仍可从插件详情「入口点」手动触发、被其他插件调用，或被 Hosted UI 面板 / 确认卡片
+回调调用（官方文档 `zh-CN/plugins/entries`「Agent 能看到哪些入口」；该开关只影响
+Agent）。`arknights_request_fight` 的入口同样设了 `agent_hidden`，它的 `@llm_tool`
+注册不受影响（只弹确认卡、不直接执行，供主对话模型调用）。
 
 实验性操控与刷关入口（6 个，默认受 `control_enabled` / `fight_enabled` 门禁关闭）：
 
 | 入口 ID | 注册形态 | 超时预算 | 说明 |
 |---|---|---|---|
-| `arknights_task_probe` | `@plugin_entry` | 60 s | 下发 `StartUp`（回到主界面）或需 `confirm=true` 的 `CloseDown`（仅 ADB）；刷关队列有运行或排队任务时直接拒绝，防止插队破坏队列 |
-| `arknights_fight_probe` | `@plugin_entry` | 45 s | 白名单刷关队列手动入口（`action=submit/status/cancel`）；`submit` 需 `confirm=true`、仅 ADB、固定 `stone=0`、理智药上限 3 |
-| `arknights_request_fight` | `@plugin_entry` + `@llm_tool` | 30 s | 对话主模型唯一可见的刷关入口：**只发确认卡片，不入队、不耗理智**；120 秒内由玩家确认后才执行 |
-| `arknights_fight_confirm` | `@plugin_entry` + `@ui.action` | 30 s | 供确认卡片 `action:call` 与 Hosted UI 面板按钮回调使用（`decision=approve/reject`），校验 `intent_id`、会话与双门禁后原子入队 |
-| `arknights_fight_ui_submit` | `@plugin_entry` + `@ui.action` | 30 s | 供 Hosted UI 刷关面板表单提交（面板确认弹窗即玩家确认），必须附带当前 `session_id` 以防过期会话误提交 |
-| `arknights_fight_ui_stop` | `@plugin_entry` + `@ui.action` | 30 s | 供 Hosted UI 刷关面板停止当前任务（`scope=current`）或停止并清空队列（`scope=all`）；**不受刷关开关限制**，随时可急停 |
+| `arknights_task_probe` | `@plugin_entry`（`agent_hidden`） | 120 s | 下发 `StartUp`（回到主界面）或需 `confirm=true` 的 `CloseDown`（仅 ADB）；刷关队列有运行或排队任务时直接拒绝，防止插队破坏队列 |
+| `arknights_fight_probe` | `@plugin_entry`（`agent_hidden`） | 30 s | 白名单刷关队列手动入口（`action=submit/status/cancel`）；`submit` 需 `confirm=true`、仅 ADB、固定 `stone=0`、理智药上限 3 |
+| `arknights_request_fight` | `@plugin_entry`（`agent_hidden`）+ `@llm_tool` | 30 s | 对话主模型唯一可见的刷关入口：**只发确认卡片，不入队、不耗理智**；120 秒内由玩家确认后才执行 |
+| `arknights_fight_confirm` | `@plugin_entry`（`agent_hidden`）+ `@ui.action` | 30 s | 供确认卡片 `action:call` 与 Hosted UI 面板按钮回调使用（`decision=approve/reject`），校验 `intent_id`、会话与双门禁后原子入队 |
+| `arknights_fight_ui_submit` | `@plugin_entry`（`agent_hidden`）+ `@ui.action` | 30 s | 供 Hosted UI 刷关面板表单提交（面板确认弹窗即玩家确认），必须附带当前 `session_id` 以防过期会话误提交 |
+| `arknights_fight_ui_stop` | `@plugin_entry`（`agent_hidden`）+ `@ui.action` | 30 s | 供 Hosted UI 刷关面板停止当前任务（`scope=current`）或停止并清空队列（`scope=all`）；**不受刷关开关限制**，随时可急停 |
 
 ### 刷关怎么用（实验性 · 确认卡 / Hosted UI 面板 / 护栏与限制）
 
@@ -356,7 +362,7 @@ kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，
    - **队列与确认意图仅驻留内存**：重启插件进程或重载插件后，排队中的任务和待确认卡片会直接清空，不会持久化自动续跑。
    - **「只停当前任务」不阻断后续排队**：在面板点击「只停当前任务」（`scope=current`）只会叫停当前运行中的任务，队列里剩余排队任务会继续依次执行；要全部停掉请点「停止并清空队列」（`scope=all`）。
    - **会话绑定边界**：`arknights_fight_ui_submit` 绑定的 `session_id` 是从 0 递增的小整数，仅用于防止重连/换设备后的过期面板误提交，不是密码学凭据。
-   - **`@plugin_entry` 与 `@llm_tool` 边界**：`arknights_fight_probe` / `arknights_fight_ui_submit` / `arknights_fight_confirm` 均未注册为 `llm_tool`（对话主模型不可见），但宿主中 `@plugin_entry` 仍可能被 Agent 的插件选择或其他插件直接调用；确认卡机制只约束对话主模型，实操边界由 `control_enabled` + `fight_enabled` 双开关与白名单/药量/源石硬护栏共同守住。
+   - **`@plugin_entry` 与 `@llm_tool` 边界**：`arknights_fight_probe` / `arknights_fight_ui_submit` / `arknights_fight_ui_stop` / `arknights_fight_confirm` 均未注册为 `llm_tool`（对话主模型不可见），并在 `@plugin_entry` 上设了 `metadata={"agent_hidden": True}`（宿主 Agent 的插件筛选也看不到）；它们仍可由 Hosted UI 面板按钮、确认卡片 `action:call` 回调、插件管理器「入口点」或其他插件调用。`arknights_request_fight` 是唯一注册为 `@llm_tool` 的刷关入口（只发确认卡、不直接入队），其入口同样设了 `agent_hidden`，`@llm_tool` 注册不受影响。实操边界由 `control_enabled` + `fight_enabled` 双开关与白名单/药量/源石硬护栏共同守住。
 
 ## 知识库（国服双层知识库 · 9 个入口）
 
@@ -365,7 +371,7 @@ kb_mirror_urls = ""           # 知识库可选镜像根地址（逗号分隔，
 - **首次同步**：调用 `arknights_kb_sync` 拉取 GameData（主源 `Kengxxiao/ArknightsGameData`，失败自动回退热备 `ArknightsAssets/ArknightsGamedata`），下载体积约 100 MB；如直连 GitHub 较慢，可在 `[arknights].kb_mirror_urls` 配置 HTTPS 镜像前缀。
 - **确定性数值查询（注册为 `llm_tool`）**：`arknights_kb_status`、`arknights_find_operator`、`arknights_get_operator`（默认 `detail="brief"` 省 token，需要全量技能等级/卡片时传 `detail="full"`）、`arknights_stage_enemies`、`arknights_material_stages`。
 - **设定与社区作业查询（注册为 `llm_tool`，返回内容标有 `untrusted_content: true`）**：`arknights_search_lore`（检索 PRTS 设定分块）、`arknights_stage_copilots`（实时查 MAA 作业站并带本地缓存）。
-- **人工同步入口（不注册为 `llm_tool`）**：`arknights_kb_sync`（同步 GameData 并重建 SQLite）、`arknights_prts_sync`（礼貌限速抓取 PRTS 干员档案/语音或世界观条目，支持 `offset` / `mode` / `force`）。
+- **人工同步入口（不注册为 `llm_tool`，并设 `metadata={"agent_hidden": True}`）**：`arknights_kb_sync`（同步 GameData 并重建 SQLite）、`arknights_prts_sync`（礼貌限速抓取 PRTS 干员档案/语音或世界观条目，支持 `offset` / `mode` / `force`）。Agent（喵能力）筛选看不到这两条，仍可从插件管理器「入口点」手动触发或由其他插件调用。
 - **数据来源与署名**：GameData 版权归上海鹰角网络科技有限公司；PRTS 设定遵循 CC BY-NC-SA 4.0；MAA 作业站内容为社区参考、不代表官方最优配队。
 
 ## 引擎七态
@@ -511,8 +517,8 @@ python tests/test_kb.py              # 国服双层知识库测试（K01–K15�
 python tests/test_win32.py           # Win32 PC 端附着预检与冒烟测试（U01–U06）
 ```
 
-7 套测试合计 **255** 条（135 + 29 + 24 + 45 + 15 + 6 + 1）：
-- 契约测试 **135** 条（全量清单用 `--list` 看）：覆盖供应链下载 / 校验 / 解压 / 并发锁 / 取消 / 脱敏、实例选项、连接配置透传、会话幂等、断线事件、销毁生命周期与 `debug_trace` 隐私红线；
+7 套测试合计 **256** 条（136 + 29 + 24 + 45 + 15 + 6 + 1）：
+- 契约测试 **136** 条（全量清单用 `--list` 看）：覆盖供应链下载 / 校验 / 解压 / 并发锁 / 取消 / 脱敏、实例选项、连接配置透传、会话幂等、断线事件、销毁生命周期与 `debug_trace` 隐私红线，以及全部 22 个入口 / 12 个 `@llm_tool` 的注册表、`agent_hidden` 边界与入口→service 参数转发（X05/X07）；
 - 业务层 **29** 条（S01–S33）：覆盖文案分档、推送判据、双通道去重、`data` 出口消毒与配置 Schema / Hosted UI 面板；
 - 宿主生命周期 **24** 条（L01–L24）：覆盖 startup 不引导、常驻循环钩子引导、跨循环取消降级、配置热更新、关停预算与 `dashboard` 上下文装饰器；
 - 操控与刷关 **45** 条（TK01–TK45）：覆盖 `StartUp` / `CloseDown` 探针、白名单刷关队列、运行期熔断、对话确认卡与 Hosted UI 面板闭环、防旁路扫描与过期/取消清理；
