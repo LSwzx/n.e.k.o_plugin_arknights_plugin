@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from typing import Any, Final
 
 from ..maa.errors import TaskConfirmExpired, TaskConfirmPending
-from ..maa.fight import FightRequest
 
 __all__ = [
     "FIGHT_INTENT_TTL_S",

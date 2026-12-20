@@ -45,6 +45,12 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Final
 
+from .award import (
+    AWARD_DEADLINE_S,
+    AWARD_STALL_S,
+    AwardRequest,
+    build_award_params,
+)
 from .errors import (
     AdbAddressMissing,
     AdbConnectTimeout,
@@ -70,12 +76,6 @@ from .errors import (
     Win32AttachFailed,
     Win32AttachTimeout,
     Win32WindowNotFound,
-)
-from .award import (
-    AWARD_DEADLINE_S,
-    AWARD_STALL_S,
-    AwardRequest,
-    build_award_params,
 )
 from .fight import (
     FIGHT_DEADLINE_CAP_S,

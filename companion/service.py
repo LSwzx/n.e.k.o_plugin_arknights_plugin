@@ -62,6 +62,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final, Literal, Protocol
 
+from ..maa.adapter import TaskEvent, TaskPhase
 from ..maa.award import (
     AWARD_DEFAULT_OPTIONS,
     AWARD_OPTION_ORDER,
