@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import http.server
 import importlib
 import json
@@ -1298,6 +1299,111 @@ async def test_k15_entry_to_service_chain_kb_status_and_sync_busy():
             assert busy.is_err() and "同步" in str(busy.error)
         finally:
             sync_mod._SYNC_LOCK.release()
+
+
+@case("K16", "kb", "prts")
+async def test_k16_prts_sync_lock_held_until_worker_thread_finishes():
+    """K16 · PRTS 同步锁在 worker 线程内持有：协程取消不释放，直到线程真正结束（M8）。
+
+    真实故障：锁在协程 ``finally`` 里 release；``await asyncio.to_thread`` 被取消时
+    协程立刻抛回 ``CancelledError`` 而线程仍在抓取，第二个同步趁机并发进来。
+    """
+    _ensure_stub_pkg()
+    svc_mod = importlib.import_module("arknights_plugin.companion.service")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+    prts_mod = importlib.import_module("arknights_plugin.companion.kb.prts")
+
+    entered = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    fetch_calls: list[str] = []
+
+    class _BlockingClient:
+        def read_cached_page(self, title: str) -> Any:
+            return None
+
+        def fetch_page(self, title: str, *, use_cache: bool = True, force: bool = False) -> Any:
+            fetch_calls.append(title)
+            entered.set()
+            release.wait(timeout=5.0)
+            finished.set()
+            return {
+                "title": title,
+                "wikitext": "== 概述 ==\n泰拉是明日方舟故事发生的星球。",
+                "oldid": "1",
+                "timestamp": "2026-12-01T00:00:00Z",
+            }
+
+    class _DummyRuntime:
+        state = types.SimpleNamespace(value="ready")
+        download_progress = None
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready"}
+
+    async def _wait_until(cond: Any, *, timeout: float = 2.0, what: str = "") -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
+        while not cond():
+            if loop.time() >= deadline:
+                raise AssertionError(f"等待条件超时（{timeout}s）：{what}")
+            await asyncio.sleep(0.005)
+
+    assert prts_mod.is_prts_syncing() is False, "前置：测试开始前 PRTS 同步锁应是空闲的"
+    with tempfile.TemporaryDirectory(prefix="neko-prts-lock-") as td:
+        root = Path(td)
+        client = _BlockingClient()
+
+        class _Svc(svc_mod.CompanionService):
+            def _make_prts_client(self) -> Any:
+                return client
+
+        svc = _Svc(
+            runtime=_DummyRuntime(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **_: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            engine_root=root / "data" / "maa",
+        )
+        task = asyncio.create_task(svc.handle_prts_sync(titles=["泰拉"]))
+        try:
+            await _wait_until(entered.is_set, what="PRTS 抓取线程已进入 fetch_page")
+            assert prts_mod.is_prts_syncing() is True, "同步线程运行期间 is_prts_syncing() 应为 True"
+
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            else:
+                raise AssertionError("取消 handle_prts_sync 应传播 CancelledError")
+
+            # 协程已取消而线程仍在跑：锁必须仍由线程持有，第二个同步被 sync_in_progress 拒绝。
+            assert prts_mod.is_prts_syncing() is True, (
+                "协程取消后锁被提前释放：后台线程还在抓取，第二个同步会并发进来"
+            )
+            second = await svc.handle_prts_sync(titles=["泰拉"])
+            assert second.ok is False, f"锁被占用时第二次同步应 ok=False：{second!r}"
+            assert second.data.get("error") == "sync_in_progress", (
+                f"第二次同步应返回 sync_in_progress：{second.data!r}"
+            )
+            assert fetch_calls == ["泰拉"], f"第二次同步不应进入 fetch_page：{fetch_calls!r}"
+
+            release.set()
+            await _wait_until(
+                lambda: finished.is_set() and not prts_mod.is_prts_syncing(),
+                what="worker 线程结束后锁才释放",
+            )
+            assert prts_mod.is_prts_syncing() is False
+        finally:
+            release.set()
+            if not task.done():
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
 
 
 if __name__ == "__main__":

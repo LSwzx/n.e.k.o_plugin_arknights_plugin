@@ -46,9 +46,11 @@ import fnmatch
 import hashlib
 import hmac
 import http.client
+import json
 import logging
 import os
 import random
+import secrets
 import shutil
 import ssl
 import stat
@@ -90,7 +92,10 @@ __all__ = [
     "MAX_TOTAL_UNCOMPRESSED",
     "DEFAULT_REL_SUBTREES",
     "atomic_download",
+    "lock_file_is_active",
     "platform_key",
+    "platform_label",
+    "process_is_alive",
     "safe_extract",
     "verify_sha256",
 ]
@@ -155,6 +160,13 @@ _TLS_CERT_MARKERS: Final[tuple[str, ...]] = (
 
 PROGRESS_INTERVAL: Final = 0.2  # 进度节流（秒）：295 MB 不节流会把 UI 打爆
 STALE_LOCK_SECONDS: Final = 300.0
+LOCK_HEARTBEAT_SECONDS: Final = 5.0
+"""持锁期间刷新 `.lock` mtime 的间隔（秒）。
+
+`STALE_LOCK_SECONDS=300` 本身短于慢网 295 MB 下载（README 自述 5Mbps≈8 分钟），
+所以**不能**靠"把阈值调大"来避免活锁被误判陈旧：持锁期间必须有心跳把 mtime
+持续推进，让"陈旧"只表示"属主不再刷新且进程不可证存活"。心跳间隔取 5s，
+远小于 300s 阈值；测试里会按 `stale_after / 3` 自适应缩小。"""
 PROVISION_PEAK_BYTES: Final = 1536 * 1024 * 1024
 """引导期的**峰值**磁盘预算（≈1.5 GiB）。
 
@@ -318,6 +330,15 @@ _PLATFORM_KEYS: Final[dict[tuple[str, str], str]] = {
 }
 
 
+def _platform_pair(
+    system: str | None, machine: str | None
+) -> tuple[str, str]:
+    """把调用方/当前解释器的平台二元组归一到小写；**两张平台视图共用的唯一入口**。"""
+    sysname = (system if system is not None else sys.platform).lower()
+    mach = (machine if machine is not None else _machine()).lower()
+    return sysname, mach
+
+
 def platform_key(system: str | None = None, machine: str | None = None) -> str:
     """把 ``(sys.platform, platform.machine())`` 折成清单键；未知平台返回空串。
 
@@ -325,9 +346,32 @@ def platform_key(system: str | None = None, machine: str | None = None) -> str:
     ``PlatformUnsupported(system=..., supported=KNOWN_RELEASES.keys())`` ——
     这样"支持哪些平台"永远只有一份真相（表），不会在异常与代码里各写一份。
     """
-    sysname = (system if system is not None else sys.platform).lower()
-    mach = (machine if machine is not None else _machine()).lower()
+    sysname, mach = _platform_pair(system, machine)
     return _PLATFORM_KEYS.get((sysname, mach), "")
+
+
+def platform_label(system: str | None = None, machine: str | None = None) -> str:
+    """``PlatformUnsupported.system`` 的诊断描述；**支持矩阵仍以 :func:`platform_key` 为准**。
+
+    * 表内（支持自动安装）→ 清单键（如 ``windows-x64``），与 :func:`platform_key` 同值；
+    * 表外（不支持）→ 真实 ``<sys.platform>-<machine>``（如 ``win32-arm64`` /
+      ``linux-x86_64`` / ``darwin-arm64``），**绝不**复用清单键。
+
+    为什么不能沿用"按指针位宽猜平台名"的老实现：在 ``win32/ARM64`` 上它会把
+    ``system`` 写成 ``windows-x64`` —— 与 ``supported=KNOWN_RELEASES`` 里的键撞车，
+    报文变成"windows-x64 不支持，支持列表：windows-x64"的自相矛盾。这里和
+    :data:`_PLATFORM_KEYS` 共用同一张表，所以"支不支持"与"怎么称呼"不可能漂移。
+    """
+    sysname, mach = _platform_pair(system, machine)
+    key = _PLATFORM_KEYS.get((sysname, mach), "")
+    if key:
+        return key
+    raw = f"{sysname or 'unknown'}-{mach or 'unknown'}"
+    # 防御：表外组合的原始描述理论上可能恰好长成某个未来清单键的形态；撞上就明确隔离，
+    # 保证"不支持平台的 system ≠ 任何已支持清单键"这条不变量在改表后仍成立。
+    if raw in KNOWN_RELEASES:
+        return f"unsupported:{raw}"
+    return raw
 
 
 def _machine() -> str:
@@ -529,6 +573,342 @@ def _build_opener(use_env_proxy: bool, target: Path) -> urllib.request.OpenerDir
     return urllib.request.build_opener(*handlers)
 
 
+def _read_lock_owner(lock_path: Path) -> tuple[int | None, str, int | None]:
+    """读 `.lock` 的 ``(pid, token, proc_start)``；缺失/不可读/格式不识别 → ``(None, "", None)``。不抛错。
+
+    新格式是 JSON ``{"pid": <int>, "token": "<hex>", "proc_start": <int>}``；``proc_start``
+    是属主进程的创建时间标记（见 :func:`_process_start_marker`），用来识破 PID 复用。
+    同时兼容旧版 JSON（没有 ``proc_start``）与只写了一行 pid 的旧格式（token 为空串、
+    proc_start 为 None）。空文件仍按"无属主"处理，靠 mtime 年龄判陈旧 —— P21 的历史
+    构造就是空文件。
+    """
+    try:
+        text = lock_path.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None, "", None
+    if not text:
+        return None, "", None
+    try:
+        payload = json.loads(text)
+    except (TypeError, ValueError):
+        payload = None
+    if isinstance(payload, dict):
+        raw_pid = payload.get("pid")
+        pid = (
+            raw_pid
+            if isinstance(raw_pid, int) and not isinstance(raw_pid, bool) and raw_pid > 0
+            else None
+        )
+        raw_token = payload.get("token")
+        token = raw_token if isinstance(raw_token, str) else ""
+        raw_start = payload.get("proc_start")
+        proc_start = (
+            raw_start
+            if isinstance(raw_start, int)
+            and not isinstance(raw_start, bool)
+            and raw_start >= 0
+            else None
+        )
+        return pid, token, proc_start
+    # 旧版格式：单独一行数字 pid（历史版本写过 f"{os.getpid()}\\n"）。
+    first = text.splitlines()[0].strip() if text.splitlines() else ""
+    if first.isdigit():
+        try:
+            return int(first), "", None
+        except ValueError:
+            return None, "", None
+    return None, "", None
+
+
+def _pid_alive(pid: int) -> bool:
+    """同机 ``pid`` 是否仍存活；**只做保守判断**（拿不准时返回 ``True``）。
+
+    为什么必须在回收陈旧锁前查：锁可能只是因为属主暂停/网络卡顿暂时没刷新
+    mtime，单凭年龄回收会把活着的下载踢掉，两个实例交替写同一个 `.part`。
+    但"pid 存活"本身并不等于"仍是原属主"：同进程残留（unlink 失败 / 人为占位）
+    与 PID 复用都只有 pid 存活这一个假象。归属判断统一走 :func:`_lock_owner_is_live`
+    （同进程看活跃 token 表，跨进程用创建时间标记识破复用），本函数只回答"pid 是否存活"。
+
+    为什么 Windows 不能用 ``os.kill(pid, 0)``：**Python 文档明确 Windows 上
+    ``os.kill`` 的任意信号值都会走 ``TerminateProcess()``** —— 传 0 可能直接
+    杀掉那个进程。这里改用 ``OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)``
+    + ``GetExitCodeProcess``；打不开且是 ``ERROR_ACCESS_DENIED`` 时保守当存活。
+    POSIX 上 ``os.kill(pid, 0)`` 才是探测存在性的标准做法。
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    # 用 `os.name` 与 `sys.platform` 双判：即便测试/宿主改写了其中一个，Windows 上
+    # 也绝不落到 `os.kill(pid, 0)`（那可能终止真实进程）。
+    if os.name == "nt" or sys.platform.startswith("win"):
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            process_query_limited_information = 0x1000
+            still_active = 259
+            error_access_denied = 5
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = (
+                wintypes.DWORD,
+                wintypes.BOOL,
+                wintypes.DWORD,
+            )
+            open_process.restype = wintypes.HANDLE
+            get_exit_code = kernel32.GetExitCodeProcess
+            get_exit_code.argtypes = (
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.DWORD),
+            )
+            get_exit_code.restype = wintypes.BOOL
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = (wintypes.HANDLE,)
+            close_handle.restype = wintypes.BOOL
+
+            handle = open_process(
+                process_query_limited_information, False, int(pid)
+            )
+            if not handle:
+                # 5 = ERROR_ACCESS_DENIED：进程存在但当前权限查不了 → 保守当存活。
+                return ctypes.get_last_error() == error_access_denied
+            try:
+                code = wintypes.DWORD()
+                if not get_exit_code(handle, ctypes.byref(code)):
+                    return True
+                return int(code.value) == still_active
+            finally:
+                close_handle(handle)
+        except Exception:  # noqa: BLE001 - 平台 API 不可用时保守不回收
+            logger.debug("Windows 进程存活探测失败 pid=%s", pid, exc_info=True)
+            return True
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError as exc:
+        if exc.errno == errno.ESRCH:
+            return False
+        if exc.errno == errno.EPERM:
+            return True
+        logger.debug("os.kill(%s, 0) 意外错误: %s", pid, exc, exc_info=True)
+        return True
+    except Exception:  # noqa: BLE001
+        logger.debug("进程存活探测失败 pid=%s", pid, exc_info=True)
+        return True
+    return True
+
+
+def _process_start_marker(pid: int) -> int | None:
+    """``pid`` 的进程创建时间标记；取不到返回 ``None``（绝不抛错）。
+
+    为什么需要它：``_pid_alive(pid) == True`` 只说明"这个 pid 现在被某个进程占着"。
+    进程被硬杀后它的 pid 可能很快被系统复用，旧锁里的 pid 会命中新进程，仅凭存活
+    判断就会把陈旧锁永久钉死。把创建时间写进锁 JSON，命中时比对一下就能识破。
+
+    * Windows：``OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)`` + ``GetProcessTimes``
+      的 ``lpCreationTime``（100ns 计数）拼成 64 位整数；
+    * POSIX：``/proc/<pid>/stat`` 第 22 字段 ``starttime``（boot 起的 clock ticks）。
+      没有 procfs 的平台返回 ``None``（上层保守当作未能识破复用）。
+    """
+    if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
+        return None
+    if os.name == "nt" or sys.platform.startswith("win"):
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            process_query_limited_information = 0x1000
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = (
+                wintypes.DWORD,
+                wintypes.BOOL,
+                wintypes.DWORD,
+            )
+            open_process.restype = wintypes.HANDLE
+            get_process_times = kernel32.GetProcessTimes
+            get_process_times.argtypes = (
+                wintypes.HANDLE,
+                ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME),
+                ctypes.POINTER(wintypes.FILETIME),
+            )
+            get_process_times.restype = wintypes.BOOL
+            close_handle = kernel32.CloseHandle
+            close_handle.argtypes = (wintypes.HANDLE,)
+            close_handle.restype = wintypes.BOOL
+
+            handle = open_process(process_query_limited_information, False, int(pid))
+            if not handle:
+                return None
+            try:
+                creation = wintypes.FILETIME()
+                exit_time = wintypes.FILETIME()
+                kernel_time = wintypes.FILETIME()
+                user_time = wintypes.FILETIME()
+                if not get_process_times(
+                    handle,
+                    ctypes.byref(creation),
+                    ctypes.byref(exit_time),
+                    ctypes.byref(kernel_time),
+                    ctypes.byref(user_time),
+                ):
+                    return None
+                return (int(creation.dwHighDateTime) << 32) | int(
+                    creation.dwLowDateTime
+                )
+            finally:
+                close_handle(handle)
+        except Exception:  # noqa: BLE001 - 创建标记取不到时上层保守按存活处理
+            logger.debug("Windows 进程创建时间探测失败 pid=%s", pid, exc_info=True)
+            return None
+    try:
+        stat_text = Path(f"/proc/{int(pid)}/stat").read_text(
+            encoding="utf-8", errors="replace"
+        )
+        after_comm = stat_text.rsplit(")", 1)[1]
+        fields = after_comm.split()
+        # `)` 之后 fields[0] 是第 3 字段（state），第 22 字段 starttime → 下标 19。
+        return int(fields[19])
+    except Exception:  # noqa: BLE001 - 没有 procfs / 进程刚消失都按"取不到"处理
+        logger.debug("POSIX 进程创建时间探测失败 pid=%s", pid, exc_info=True)
+        return None
+
+
+_HELD_LOCK_TOKENS: set[str] = set()
+"""本进程**正在持有**（位于 ``_exclusive_lock`` 体内）的锁 token 集合。
+
+同进程里 pid 永远"存活"，单看 pid 会把 unlink 失败残留的锁 / 伪造 pid=当前进程
+的锁当成永远活跃；这里登记真正的持有者，只有 token 在表内才享受"pid 存活优先"。
+"""
+_HELD_LOCK_TOKENS_GUARD = threading.Lock()
+
+
+def _register_held_token(token: str) -> None:
+    with _HELD_LOCK_TOKENS_GUARD:
+        _HELD_LOCK_TOKENS.add(token)
+
+
+def _unregister_held_token(token: str) -> None:
+    with _HELD_LOCK_TOKENS_GUARD:
+        _HELD_LOCK_TOKENS.discard(token)
+
+
+def _token_held_in_process(token: str) -> bool:
+    if not token:
+        return False
+    with _HELD_LOCK_TOKENS_GUARD:
+        return token in _HELD_LOCK_TOKENS
+
+
+def _lock_owner_is_live(pid: int, token: str, proc_start: int | None) -> bool:
+    """锁里记录的属主是否**仍是原属主**（而不是"有个进程占着同一个 pid"）。
+
+    三层判据（缺一不可）：
+
+    1. pid 不存活 → ``False``（死进程留下的锁可自愈，P21）；
+    2. ``pid == 当前进程`` → 只有 token 仍登记在本进程活跃表里才算持有者。进程内
+       unlink 失败留下的残留锁、或 pid 恰好写成当前进程的陈旧锁，都不再永久卡死；
+    3. 其它进程：锁里写了 ``proc_start`` 且当前该 pid 的创建标记不同 → pid 已被
+       复用（原属主早已死亡）→ ``False``；创建标记取不到时保守按存活处理。
+    """
+    if not _pid_alive(pid):
+        return False
+    if pid == os.getpid():
+        return _token_held_in_process(token)
+    if proc_start is not None:
+        current_start = _process_start_marker(pid)
+        if current_start is not None and current_start != proc_start:
+            return False
+    return True
+
+
+def process_is_alive(pid: int) -> bool:
+    """跨模块查询 ``pid`` 是否存活（runtime 用它判断孤儿暂存/备份目录是否仍有属主）。"""
+    return _pid_alive(pid)
+
+
+def _release_lock_if_owned(lock_path: Path, token: str) -> None:
+    """**只在锁仍写着本实例 token 时**删除它（M1 迟到退出不删别人的锁）。
+
+    情形：A 的锁被 B 当作陈旧锁回收，A 迟到的 ``finally`` 这时才跑。无脑
+    ``unlink`` 会把 B 正在持有的锁删掉，C 随即以为没人下载 —— 两个下载同时
+    写同一目标。所有权以 token 为唯一判据（不是 pid：pid 可能被复用）。
+    """
+    if not token:
+        logger.warning("锁没有属主 token，拒绝删除: %s", lock_path)
+        return
+    _pid, owner_token, _proc_start = _read_lock_owner(lock_path)
+    if owner_token != token:
+        logger.warning(
+            "下载锁已不再属于本实例（token 不符，可能已被回收/换主），跳过删除: %s",
+            lock_path,
+        )
+        return
+    try:
+        lock_path.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        logger.warning("释放下载锁失败（可能是被占用）: %s", lock_path, exc_info=True)
+
+
+def _stale_lock_reclaimable(
+    lock_path: Path, *, stale_after: float
+) -> tuple[bool, float]:
+    """返回 ``(是否可回收, 锁年龄秒)``。
+
+    回收的必要条件：年龄超过 ``stale_after``；**且**锁里的可解析 pid 不可证仍是
+    原属主（死进程 / 同进程已不在活跃表 / PID 被复用见 :func:`_lock_owner_is_live`）。
+    拿不准（pid 不可解析/平台探测失败）时才回落到年龄判据 —— 这样硬杀进程留下
+    的锁仍能自愈（P21），而活着的慢下载不会被误回收。
+    """
+    try:
+        age = time.time() - lock_path.stat().st_mtime
+    except OSError:
+        return False, 0.0
+    if age <= stale_after:
+        return False, age
+    pid, token, proc_start = _read_lock_owner(lock_path)
+    if pid is not None and _lock_owner_is_live(pid, token, proc_start):
+        logger.warning(
+            "下载锁已 %.0fs 未刷新，但属主 pid=%s 仍存活，拒绝按年龄回收: %s",
+            age,
+            pid,
+            lock_path,
+        )
+        return False, age
+    return True, age
+
+
+def lock_file_is_active(
+    lock_path: str | os.PathLike[str],
+    *,
+    stale_after: float = STALE_LOCK_SECONDS,
+) -> bool:
+    """清理方（``runtime._cleanup_partials``）判断一把锁是否仍活跃。
+
+    清理方没有属主 token，不能做归属校验，所以只做**保守的活动检查**：锁里的可解析
+    pid 仍对应原属主（同进程还登记在活跃 token 表里；跨进程 pid 存活且创建标记不冲突），
+    或 mtime 仍在 stale 窗口内 → 返回 ``True``（不得删除）；只有既无存活属主又已陈旧
+    的孤儿锁才返回 ``False``（允许清理）。
+    """
+    lock = Path(lock_path)
+    try:
+        age = time.time() - lock.stat().st_mtime
+    except OSError:
+        return False
+    pid, token, proc_start = _read_lock_owner(lock)
+    if pid is not None and _lock_owner_is_live(pid, token, proc_start):
+        return True
+    return age <= stale_after
+
+
 @contextmanager
 def _exclusive_lock(
     lock_path: Path,
@@ -537,7 +917,20 @@ def _exclusive_lock(
     target: Path,
     stale_after: float = STALE_LOCK_SECONDS,
 ) -> Iterator[None]:
-    """``O_CREAT|O_EXCL`` 独占锁 + 陈旧锁回收。
+    """``O_CREAT|O_EXCL`` 独占锁 + 所有权 token + mtime 心跳 + 谨慎陈旧锁回收。
+
+    锁内容固定为 JSON ``{"pid": ..., "token": <唯一>, "proc_start": <创建标记>}``：
+
+    * **释放前读回校验**：只有锁里仍是自己的 token 才 unlink。否则迟到退出会删掉
+      已经接管的新属主的锁（M1）。释放（或释放失败）后把 token 从本进程活跃表
+      移除，残留才可能按年龄自愈。
+    * **mtime 心跳**：持锁全程（下载 + 校验）由后台 daemon 线程每
+      ``LOCK_HEARTBEAT_SECONDS`` 刷新一次 mtime；否则 300s 阈值短于慢网 295 MB 下载，
+      活着的锁会被另一实例当陈旧锁回收。
+    * **回收陈旧锁前查属主存活**：``stale_after`` 只对"属主不可证原样存活"的锁生效；
+      pid 存活时还要过 :func:`_lock_owner_is_live`：同进程必须 token 仍在活跃表
+      （unlink 失败残留不会被自己的 pid 永久卡死），跨进程用 ``proc_start`` 识破
+      PID 复用。
 
     回收是**故意**的：进程被 kill 后必须能自愈，否则用户会永久卡在"另一个实例
     正在下载"上，而这个"另一个实例"早就不存在了。
@@ -550,20 +943,30 @@ def _exclusive_lock(
     "看起来更准"改落 ``NETWORK``（会把用户推去查网络）。
     """
     attempts = 0
+    token = ""
     while True:
         attempts += 1
         try:
             fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
-            age = -1.0
-            try:
-                age = time.time() - lock_path.stat().st_mtime
-            except OSError:
-                age = 0.0
-            if age > stale_after and attempts <= 2:
-                logger.warning("回收陈旧下载锁（%.0fs 未更新）: %s", age, lock_path)
-                lock_path.unlink(missing_ok=True)
-                continue
+            if attempts <= 2:
+                reclaimable, age = _stale_lock_reclaimable(
+                    lock_path, stale_after=stale_after
+                )
+                if reclaimable:
+                    logger.warning(
+                        "回收陈旧下载锁（%.0fs 未更新）: %s", age, lock_path
+                    )
+                    try:
+                        lock_path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        raise EngineDownloadFailed(
+                            url=url,
+                            target=target,
+                            kind=DownloadFailure.WRITE_ERROR,
+                            detail=f"回收陈旧下载锁失败: {exc}",
+                        ) from exc
+                    continue
             raise EngineDownloadFailed(
                 url=url,
                 target=target,
@@ -571,15 +974,70 @@ def _exclusive_lock(
                 detail="下载锁被占用（另一实例正在下载同一目标）",
             ) from None
         else:
+            token = secrets.token_hex(16)
+            # 先登记 token 再写盘：若反过来，清理方可能读到"pid=本进程、token 还不在
+            # 活跃表"的半成品锁并把它当孤儿删掉。
+            _register_held_token(token)
+            owner: dict[str, Any] = {"pid": os.getpid(), "token": token}
+            proc_start = _process_start_marker(os.getpid())
+            if proc_start is not None:
+                owner["proc_start"] = proc_start
+            payload = (
+                json.dumps(owner, separators=(",", ":")).encode("utf-8") + b"\n"
+            )
             try:
-                os.write(fd, f"{os.getpid()}\n".encode())
-            finally:
-                os.close(fd)
+                try:
+                    written = 0
+                    while written < len(payload):
+                        written += os.write(fd, payload[written:])
+                finally:
+                    os.close(fd)
+            except BaseException:
+                _unregister_held_token(token)
+                try:
+                    lock_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+                raise
             break
+
+    stop_heartbeat = threading.Event()
+    heartbeat_interval = max(
+        0.02,
+        min(
+            LOCK_HEARTBEAT_SECONDS,
+            max(0.01, float(stale_after) / 3.0),
+        ),
+    )
+
+    def _heartbeat() -> None:
+        while not stop_heartbeat.wait(heartbeat_interval):
+            try:
+                _pid, current_token, _proc_start = _read_lock_owner(lock_path)
+                if current_token != token:
+                    # 锁已被回收/换主：立刻停手，绝不碰新属主的 mtime。
+                    return
+                os.utime(lock_path, None)
+            except OSError:
+                return
+            except Exception:  # noqa: BLE001 - 心跳故障绝不能影响下载结果
+                logger.debug("刷新下载锁 mtime 失败", exc_info=True)
+
+    heartbeat = threading.Thread(
+        target=_heartbeat, name="maa-lock-heartbeat", daemon=True
+    )
+    heartbeat.start()
     try:
         yield
     finally:
-        lock_path.unlink(missing_ok=True)
+        stop_heartbeat.set()
+        heartbeat.join(timeout=1.0)
+        if heartbeat.is_alive():
+            logger.warning("下载锁心跳线程未在 1s 内退出: %s", lock_path)
+        try:
+            _release_lock_if_owned(lock_path, token)
+        finally:
+            _unregister_held_token(token)
 
 
 def _dl_context(
@@ -756,6 +1214,37 @@ def _hash_prefix(path: Path, size: int) -> Any:
     return digest
 
 
+def _safe_progress_callback(
+    on_progress: Callable[[int, int | None], None] | None,
+) -> Callable[[int, int | None], None] | None:
+    """把 UI/宿主注入的进度回调包成**永不抛异常**的调用器（M4）。
+
+    ``atomic_download`` 的契约是"``raise`` 恒为 ``Engine*``"且回调只影响展示，
+    不能影响下载结果：关停后回调里的 ``loop.call_soon_threadsafe`` 会抛
+    ``RuntimeError``；尤其 ``os.replace`` 成功后的最终回调一旦穿透，会把已经
+    落盘的成功变成失败。首次抛错后停用后续回调（只留一条 warning），避免每
+    200ms 刷一次同样的异常。
+    """
+    if on_progress is None:
+        return None
+    enabled = True
+
+    def _emit(done: int, total: int | None) -> None:
+        nonlocal enabled
+        if not enabled:
+            return
+        try:
+            on_progress(done, total)
+        except Exception:  # noqa: BLE001 - 回调故障不得改变下载结果
+            enabled = False
+            logger.warning(
+                "on_progress 回调抛异常，已停用后续进度回调（不影响下载结果）",
+                exc_info=True,
+            )
+
+    return _emit
+
+
 def _stream_to_part(
     *,
     url: str,
@@ -783,6 +1272,9 @@ def _stream_to_part(
     """
     expected_size = release.size
     existing = max(0, min(int(resumed_from), expected_size))
+    # 防御性再包一层：即使内部调用方绕过 atomic_download 直接传裸回调，
+    # 第 863 行的流式回调点也不会把 RuntimeError 穿透成下载失败。
+    report_progress = _safe_progress_callback(on_progress)
 
     def _open(range_from: int) -> Any:
         headers = {
@@ -856,11 +1348,11 @@ def _stream_to_part(
                     )
                 digest.update(buf)
                 out.write(buf)
-                if on_progress is not None:
+                if report_progress is not None:
                     now = time.monotonic()
                     if now - last_report >= PROGRESS_INTERVAL:
                         last_report = now
-                        on_progress(received, expected_size)
+                        report_progress(received, expected_size)
             out.flush()
             os.fsync(out.fileno())  # 先落盘再改名：断电不产生"名字对内容空"
     finally:
@@ -967,12 +1459,15 @@ def atomic_download(
     target.parent.mkdir(parents=True, exist_ok=True)
     part = target.with_name(f"{target.name}.part")
     lock_path = target.with_name(f"{target.name}.lock")
+    # 所有进度回调统一走安全 helper（4 个回调点：流式 / 复用 / 续传起点 / 落定后）；
+    # 回调自身异常（例如 loop 已关闭）绝不允许穿透下载结果或变成非 Engine* 异常。
+    progress = _safe_progress_callback(on_progress)
 
     # 已存在且哈希正确 → 直接复用，不发一个字节（C13：opener 被调用即失败）。
     if _is_intact(target, release):
         logger.info("复用已校验的归档: %s", target)
-        if on_progress is not None:
-            on_progress(release.size, release.size)
+        if progress is not None:
+            progress(release.size, release.size)
         return target
 
     with _exclusive_lock(lock_path, url=url, target=target):
@@ -993,9 +1488,9 @@ def atomic_download(
                 release.size,
                 part,
             )
-            if on_progress is not None:
+            if progress is not None:
                 # 不先报一次起点，UI 会以为从 0 开始、然后突然跳到 40%
-                on_progress(resumed_from, release.size)
+                progress(resumed_from, release.size)
 
         # opener 只建一次：`_StrictRedirectHandler` 是**逐请求**复验的，复用同一份
         # 不会放松任何一跳的校验，但省掉 3 份 handler 实例。
@@ -1031,7 +1526,7 @@ def atomic_download(
                         release=release,
                         timeout=timeout,
                         cancel=cancel,
-                        on_progress=on_progress,
+                        on_progress=progress,
                         resumed_from=resumed_from,
                         context=context,
                     )
@@ -1111,8 +1606,8 @@ def atomic_download(
                 )
 
             os.replace(part, target)  # ← 成功标志：此后 part 已不存在
-            if on_progress is not None:
-                on_progress(received, received)
+            if progress is not None:
+                progress(received, received)
             return target
 
         except urllib.error.HTTPError as exc:  # 注意：HTTPError 是 URLError 子类，先拦
@@ -1294,7 +1789,7 @@ def _long_path_hint(exc: BaseException, target: Path) -> str:
     知道自己撞的是哪堵墙"，把"要不要真支持"留给有真机数据之后的决定。
 
     判据刻意收窄成两条"能站得住"的：``winerror == 206``（``ERROR_FILENAME_EXCED_RANGE``，
-    语义唯一就是名字太长）或路径长度 ≥230（启发式：260 上限减去 ``.unpacking-<12 hex>``
+    语义唯一就是名字太长）或路径长度 ≥230（启发式：260 上限减去 ``.unpacking-<pid>-<12 hex>``
     这类追加段）。**不把 ``winerror == 3`` 算进来**：``ERROR_PATH_NOT_FOUND`` 在
     "父目录没了"和"路径太长"上都会出现，拿它去提示长路径等于给用户指错自救方向。
     """

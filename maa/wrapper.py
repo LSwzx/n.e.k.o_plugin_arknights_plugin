@@ -836,7 +836,10 @@ class MaaCoreWrapper:
                 )
 
             # ④ 成功（got == size 也是成功：塞满不是失败的信号）。
-            return bytes(buffer[:got])
+            # 用 memoryview 切片直接复制到 bytes：对 ctypes 数组做 ``buffer[:got]``
+            # 会先生成 Python ``list[int]``，20 MiB 光中转就要 2.3s，还会卡住调用方
+            # 的事件循环；memoryview 走缓冲区协议，C 级一次拷贝，返回类型仍是 bytes。
+            return bytes(memoryview(buffer)[:got])
 
     # --- 状态与哨兵 ---
     def is_connected(self, handle: AsstHandle) -> bool:

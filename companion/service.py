@@ -1879,12 +1879,14 @@ class CompanionService:
                     return
             except Exception:  # noqa: BLE001
                 pass
-            if self._fight_queue.running is not None:
-                self._fight_queue.finish(
-                    self._fight_queue.running,
-                    state=FightJobState.FAILED,
-                    error_code="task.interrupted",
-                )
+        # 旧 worker 已结束（正常退出 / 意外死亡 / 属于旧事件循环）：不能留下
+        # 仍挂在 RUNNING 上的任务，否则队列会永远显示“在跑”，新提交也被挡死。
+        if self._fight_queue.running is not None:
+            self._fight_queue.finish(
+                self._fight_queue.running,
+                state=FightJobState.FAILED,
+                error_code="task.interrupted",
+            )
         self._fight_worker = loop.create_task(
             self._fight_worker_main(),
             name="arknights-fight-worker",
@@ -1917,6 +1919,21 @@ class CompanionService:
                     error_code="task.interrupted",
                 )
             self._fight_queue.abort_pending("shutdown")
+            raise
+        except BaseException:
+            # `_run_fight_job` 只兜 ``Exception``；自定义 ``BaseException``（或其它
+            # 逃出 worker 的非取消异常）若直接死亡，会把 `queue.running` 永久留在
+            # RUNNING、pending 留在队列里，之后 submit/cancel 全部卡死。这里做最后
+            # 兜底：清掉当前 job 并取消排队，再原样重抛让异常可观测（不吞证据）。
+            running = self._fight_queue.running
+            if running is not None:
+                self._fight_queue.finish(
+                    running,
+                    state=FightJobState.FAILED,
+                    error_code="task.interrupted",
+                )
+                self._record_fight_event_final(running, "failed")
+            self._fight_queue.abort_pending("task.interrupted")
             raise
 
     async def _run_fight_job(self, job: FightJob) -> bool:
@@ -3833,13 +3850,6 @@ class CompanionService:
         force: bool = False,
     ) -> KBOutcome:
         """礼貌串行同步 PRTS 档案/语音/设定分块到独立 SQLite（带互斥锁、≥1.5s 限速、maxlag 退避、403 即停）。"""
-        if not _PRTS_SYNC_LOCK.acquire(blocking=False):
-            return KBOutcome(
-                ok=False,
-                data={"ok": False, "error": "sync_in_progress"},
-                user_text="PRTS 设定正在同步中喵，等一会儿再看。",
-            )
-
         client = self._make_prts_client()
         capped = max(1, min(int(limit) if isinstance(limit, int) and not isinstance(limit, bool) else 10, 100))
         safe_offset = max(0, int(offset)) if isinstance(offset, int) and not isinstance(offset, bool) else 0
@@ -3849,73 +3859,82 @@ class CompanionService:
         else:
             operator_page = (not explicit_titles) and category == "Category:干员"
 
-        def _run_sync() -> PrtsSyncResult:
-            pages_fetched = 0
-            pages_cached = 0
-            chunks_written = 0
-            target_titles = list(explicit_titles)
+        def _run_sync() -> PrtsSyncResult | None:
+            # 互斥锁必须由 worker 线程持有到同步真正结束：协程在
+            # ``await asyncio.to_thread`` 期间被取消只会立刻拿到 CancelledError，
+            # 线程仍在后台抓取；若在协程 finally 里 release，第二次同步会并发进来
+            # （与 GameData 的 sync() 形态一致：acquire / try / finally-release 全在线程内）。
+            if not _PRTS_SYNC_LOCK.acquire(blocking=False):
+                return None
             try:
-                if not target_titles:
-                    target_titles = client.list_category_members(
-                        category,
-                        limit=capped,
-                        offset=safe_offset,
-                        resume_cursor=(safe_offset == 0),
+                pages_fetched = 0
+                pages_cached = 0
+                chunks_written = 0
+                target_titles = list(explicit_titles)
+                try:
+                    if not target_titles:
+                        target_titles = client.list_category_members(
+                            category,
+                            limit=capped,
+                            offset=safe_offset,
+                            resume_cursor=(safe_offset == 0),
+                        )
+                    for title in target_titles[:capped]:
+                        had_cache = (not force) and client.read_cached_page(title) is not None
+                        page = client.fetch_page(title, use_cache=True, force=bool(force))
+                        if page is None:
+                            continue
+                        if had_cache:
+                            pages_cached += 1
+                        else:
+                            pages_fetched += 1
+                        chunks = extract_prts_chunks(
+                            title=page["title"],
+                            wikitext=page["wikitext"],
+                            oldid=page.get("oldid", ""),
+                            timestamp=page.get("timestamp", ""),
+                            operator_page=operator_page,
+                        )
+                        chunks_written += self._kb_store.upsert_rag_chunks(chunks)
+                except PRTSBlockedError as exc:
+                    logger.warning("PRTS sync stopped due to anti-bot / 403: %s", exc)
+                    return PrtsSyncResult(
+                        ok=chunks_written > 0 or pages_cached > 0,
+                        blocked=True,
+                        pages_fetched=pages_fetched,
+                        pages_cached=pages_cached,
+                        chunks_written=chunks_written,
+                        note="PRTS 返回 403 或反机器人验证，已立即停止抓取并保留本地缓存。",
                     )
-                for title in target_titles[:capped]:
-                    had_cache = (not force) and client.read_cached_page(title) is not None
-                    page = client.fetch_page(title, use_cache=True, force=bool(force))
-                    if page is None:
-                        continue
-                    if had_cache:
-                        pages_cached += 1
-                    else:
-                        pages_fetched += 1
-                    chunks = extract_prts_chunks(
-                        title=page["title"],
-                        wikitext=page["wikitext"],
-                        oldid=page.get("oldid", ""),
-                        timestamp=page.get("timestamp", ""),
-                        operator_page=operator_page,
+                except PRTSLagError as exc:
+                    logger.warning("PRTS sync stopped due to maxlag: %s", exc)
+                    return PrtsSyncResult(
+                        ok=chunks_written > 0,
+                        blocked=False,
+                        pages_fetched=pages_fetched,
+                        pages_cached=pages_cached,
+                        chunks_written=chunks_written,
+                        note="PRTS 服务端持续 maxlag 繁忙，本轮已干净结束，稍后再试。",
                     )
-                    chunks_written += self._kb_store.upsert_rag_chunks(chunks)
-            except PRTSBlockedError as exc:
-                logger.warning("PRTS sync stopped due to anti-bot / 403: %s", exc)
+                if chunks_written == 0:
+                    return PrtsSyncResult(
+                        ok=False,
+                        blocked=False,
+                        pages_fetched=pages_fetched,
+                        pages_cached=pages_cached,
+                        chunks_written=0,
+                        note="已处理页面但未抽取出任何有效设定片段（请检查页面标题或 mode 参数）。",
+                    )
                 return PrtsSyncResult(
-                    ok=chunks_written > 0 or pages_cached > 0,
-                    blocked=True,
-                    pages_fetched=pages_fetched,
-                    pages_cached=pages_cached,
-                    chunks_written=chunks_written,
-                    note="PRTS 返回 403 或反机器人验证，已立即停止抓取并保留本地缓存。",
-                )
-            except PRTSLagError as exc:
-                logger.warning("PRTS sync stopped due to maxlag: %s", exc)
-                return PrtsSyncResult(
-                    ok=chunks_written > 0,
+                    ok=True,
                     blocked=False,
                     pages_fetched=pages_fetched,
                     pages_cached=pages_cached,
                     chunks_written=chunks_written,
-                    note="PRTS 服务端持续 maxlag 繁忙，本轮已干净结束，稍后再试。",
+                    note="PRTS 设定文本同步完成（串行限速、保留署名与 oldid）。",
                 )
-            if chunks_written == 0:
-                return PrtsSyncResult(
-                    ok=False,
-                    blocked=False,
-                    pages_fetched=pages_fetched,
-                    pages_cached=pages_cached,
-                    chunks_written=0,
-                    note="已处理页面但未抽取出任何有效设定片段（请检查页面标题或 mode 参数）。",
-                )
-            return PrtsSyncResult(
-                ok=True,
-                blocked=False,
-                pages_fetched=pages_fetched,
-                pages_cached=pages_cached,
-                chunks_written=chunks_written,
-                note="PRTS 设定文本同步完成（串行限速、保留署名与 oldid）。",
-            )
+            finally:
+                _PRTS_SYNC_LOCK.release()
 
         try:
             res = await asyncio.to_thread(_run_sync)
@@ -3926,8 +3945,13 @@ class CompanionService:
                 data={"ok": False, "error": type(exc).__name__},
                 user_text="同步 PRTS 设定时出了点意外喵，已保留既有本地缓存，稍后再试。",
             )
-        finally:
-            _PRTS_SYNC_LOCK.release()
+        if res is None:
+            # 线程内发现锁被占用：保持原有 sync_in_progress 返回语义。
+            return KBOutcome(
+                ok=False,
+                data={"ok": False, "error": "sync_in_progress"},
+                user_text="PRTS 设定正在同步中喵，等一会儿再看。",
+            )
         text = (
             f"PRTS 同步结束喵：新拉 {res.pages_fetched} 页、命中缓存 {res.pages_cached} 页、"
             f"入库 {res.chunks_written} 条片段。"

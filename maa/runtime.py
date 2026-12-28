@@ -81,6 +81,9 @@ from .provision import (
     ExtractResult,
     ReleaseSpec,
     atomic_download,
+    lock_file_is_active,
+    platform_label,
+    process_is_alive,
     safe_extract,
     verify_sha256,
 )
@@ -98,11 +101,68 @@ from .wrapper import (
     AsstInstanceOptionKey,
     MaaCallError,
     MaaCoreWrapper,
-    MaaPlatform,
 )
 
 logger = logging.getLogger(__name__)
 trace_logger = logging.getLogger("arknights_plugin.trace")
+
+
+_ACTIVE_STAGING_PATHS: set[str] = set()
+"""本进程**正在使用**的暂存/换入备份目录（``*.unpacking-*`` / ``*.old-*``）键集合。
+
+清理方不能 rmtree 别的 runtime 正在解压或换入的目录（R2）。同进程的 pid 永远
+"存活"，所以本进程内的归属靠这张活跃表；跨进程则看目录名里嵌入的 pid 是否仍存活
+（见 :func:`_leftover_belongs_to_live_process`）。
+"""
+_ACTIVE_STAGING_GUARD = threading.Lock()
+
+
+def _staging_key(path: Path) -> str:
+    try:
+        return os.path.normcase(os.path.abspath(str(path)))
+    except (OSError, TypeError, ValueError):
+        return str(path)
+
+
+def _register_active_staging(path: Path) -> None:
+    with _ACTIVE_STAGING_GUARD:
+        _ACTIVE_STAGING_PATHS.add(_staging_key(path))
+
+
+def _unregister_active_staging(path: Path) -> None:
+    with _ACTIVE_STAGING_GUARD:
+        _ACTIVE_STAGING_PATHS.discard(_staging_key(path))
+
+
+def _staging_is_active(path: Path) -> bool:
+    with _ACTIVE_STAGING_GUARD:
+        return _staging_key(path) in _ACTIVE_STAGING_PATHS
+
+
+def _embedded_owner_pid(path: Path, prefix: str) -> int | None:
+    """从 ``<prefix><pid>-<suffix>`` 形式的名字里取 pid；旧版无 pid 的名字返回 None。"""
+    name = path.name
+    if not name.startswith(prefix):
+        return None
+    head, sep, _tail = name[len(prefix):].partition("-")
+    if sep and head.isdigit():
+        return int(head)
+    return None
+
+
+def _leftover_belongs_to_live_process(path: Path, engine_root_name: str) -> bool:
+    """``*.unpacking-*`` / ``*.old-*`` 是否仍属于某个正在进行的操作（不得 rmtree）。"""
+    if _staging_is_active(path):
+        return True
+    for marker in (".unpacking-", ".old-"):
+        pid = _embedded_owner_pid(path, f"{engine_root_name}{marker}")
+        if pid is None:
+            continue
+        if pid == os.getpid():
+            # 本进程创建但不在活跃表里：崩溃/中断留下的孤儿，可清理。
+            return False
+        return process_is_alive(pid)
+    return False
 
 
 def _png_dimensions(data: bytes) -> tuple[int | None, int | None]:
@@ -375,10 +435,11 @@ class ProvisionPorts:
             ``release.url`` 派生、期望哈希由 ``release.sha256`` 提供 —— "让用户/模型
             指定下载源"在这个接口上根本不存在（``atomic_download`` 已不再接受分开传的
             ``url`` / ``sha256``）。
-        extractor: ``(archive: Path, target_dir: Path, release) -> Path | ExtractResult``；
-            默认走 :func:`provision.safe_extract`（第三个参数只影响 0 命中时的诊断
-            字段）。返回 ``Path`` 时 runtime 会自己定位核心库（只为兼容注入的简单
-            解压器，生产路径永远返回 ``ExtractResult``）。
+        extractor: ``(archive: Path, target_dir: Path) -> Path | ExtractResult``；
+            默认走 :func:`provision.safe_extract`（**内部**那个分支才使用 ``release``
+            的 ``rel_subtrees`` / ``core_hint`` 做版本与布局诊断；注入的 extractor
+            只收前两个参数，不接收 ``release``）。返回 ``Path`` 时 runtime 会自己
+            定位核心库（只为兼容注入的简单解压器，生产路径永远返回 ``ExtractResult``）。
     """
 
     fetcher: Callable[..., Path] | None = None
@@ -949,6 +1010,20 @@ class MaaRuntime:
                 return self._state
             # 不落 ABSENT：这条路径紧接着会起新任务，中间那一瞬是**假终态**。
             await self.cancel_download(to_absent=False)
+            if self._state in (EngineState.DOWNLOADING, EngineState.VERIFIED):
+                # `cancel_download(to_absent=False)` 把终态留给调用方；可是后面的布局分支
+                # 要从这里迁到 `FAILED`（布局歧义）或 `UNPACKED`（下载期间出现完整布局），
+                # 若接下来照常起新下载则要迁到 `DOWNLOADING` —— 而
+                # `_TRANSITIONS[DOWNLOADING]` **刻意不含** FAILED/UNPACKED，
+                # `_TRANSITIONS[VERIFIED]` **不含** DOWNLOADING。不先归一成合法中间态
+                # `ABSENT`，`_set_state` 就会抛 `EngineNotReady`，违反本方法「除
+                # `PlatformUnsupported` 外不抛错」的契约（M3）。
+                #
+                # 为什么 VERIFIED 也要归一（R1）：取消可能落在校验/解压/换入期间
+                # （`_suppress_terminal_on_cancel=True` 让 `_run_provision` 不落终态），
+                # 此时任务已收尾而 state 仍停在 `VERIFIED`；`VERIFIED → ABSENT` 合法，
+                # 归一后三条分支（FAILED / UNPACKED / 新一轮 DOWNLOADING）全部合法。
+                self._set_state(EngineState.ABSENT)
 
         self._download_task = None
         if self._state in (EngineState.READY, EngineState.LOADED):
@@ -1010,13 +1085,18 @@ class MaaRuntime:
         比在关停路径上抛异常好得多 —— 后者会让宿主直接 terminate 整个进程。
         """
         task, self._download_task = self._download_task, None
+        # 只有**确实取消了一个进行中的任务**才写 CANCELLED 痕（M2）。任务已经 `done()`
+        # 时（成功到 LOADED / 已以 NETWORK 等失败收尾 / 已被取消），它的终态与
+        # `_last_error` 是既有事实：无条件覆盖会把真实失败改成假取消、把成功写成取消，
+        # 而 `__init__._shutdown_inner` 会在任意终态上无条件调用本方法。
+        task_was_active = task is not None and not task.done()
         # 告诉"被取消的那个任务"：这次取消是重启的前半段，别把状态推成终态。
         self._suppress_terminal_on_cancel = not to_absent
         cancel = self._cancel_event
         self._cancel_event = None
         if cancel is not None:
             cancel.set()
-        if task is not None and not task.done():
+        if task_was_active:
             # 宽限只在"等这个任务收尾"这段窗口内生效，结束就恢复原值：
             # 若把 0.3 留在字段上，后续 `bootstrap(force=True)` / `repair` 的取消
             # 会静默用上关停口径，语义被上一次关停污染。
@@ -1066,9 +1146,10 @@ class MaaRuntime:
                             )
             finally:
                 self._cancel_grace = previous_grace
-        if task is not None:
+        if task_was_active:
             # 即使任务还没来得及跑第一行，取消这个事实也必须留下来（否则用户点取消后
             # 状态机回到 ABSENT 却没有任何原因，看起来像"什么都没发生"）。
+            # 已 done 的任务不走这里：保留既有 `_last_error`（成功时 None / 失败原错误）。
             self._last_error = EngineDownloadFailed(
                 url=self._release.url if self._release is not None else "",
                 target=self._archive_path(),
@@ -1292,6 +1373,9 @@ class MaaRuntime:
 
         archive = self._archive_path()
         staging: Path | None = None
+        # 登记"本进程正在使用的暂存目录"，让其它 runtime 的 `_cleanup_partials`
+        # 在 glob `*.unpacking-*` 时跳过它（R2）；finally 里一定注销。
+        tracked_staging: Path | None = None
         try:
             archive.parent.mkdir(parents=True, exist_ok=True)
             await self._fetch(release, archive)
@@ -1303,6 +1387,8 @@ class MaaRuntime:
             self._apply_progress(60, phase="unpack")
             self._engine_root.parent.mkdir(parents=True, exist_ok=True)
             staging = self._staging_path()
+            tracked_staging = staging
+            _register_active_staging(staging)
             await self.unpack(archive, target_dir=staging, release=release)
             # safe_extract 只往 target_dir 里写（且要求它事先不存在），产物根即 staging。
             dest = staging
@@ -1318,6 +1404,8 @@ class MaaRuntime:
                 _spawn_daemon_call(self._commit, dest, thread_name="maa-commit")
             )
             staging = None  # 已被整体换入 engine_root
+            _unregister_active_staging(tracked_staging)
+            tracked_staging = None
             self._set_state(EngineState.UNPACKED)
             self._apply_progress(100, phase="finalize")
             # 后台把最后一段也走完（UNPACKED → LOADED）：否则用户要等下一次 bootstrap
@@ -1352,7 +1440,11 @@ class MaaRuntime:
                     archive.unlink(missing_ok=True)
             if self._state in (EngineState.DOWNLOADING, EngineState.VERIFIED):
                 self._set_state(EngineState.ABSENT)
-        except BaseException as exc:  # noqa: BLE001 - 后台任务不许把异常留给 "never retrieved"
+        except Exception as exc:  # noqa: BLE001 - 后台任务不许把 Exception 留给 "never retrieved"
+            # **不用 `except BaseException`**（M4）：那会把 SystemExit / KeyboardInterrupt /
+            # GeneratorExit 一并吞成 `EngineDownloadFailed(WRITE_ERROR)`，宿主关停时
+            # 明明该向上传播的信号却变成一条"本地写失败"的假故障。CancelledError 在
+            # 上面已有专属分支并原样重抛；其余 BaseException 也应当按解释器语义继续传播。
             self._last_error = EngineDownloadFailed(
                 url=release.url,
                 target=archive,
@@ -1361,7 +1453,19 @@ class MaaRuntime:
             )
             if self._state in (EngineState.DOWNLOADING, EngineState.VERIFIED):
                 self._set_state(EngineState.ABSENT)
+        except BaseException:
+            # M4：SystemExit / KeyboardInterrupt / GeneratorExit 等**不**改写成
+            # `EngineDownloadFailed(WRITE_ERROR)`，按解释器语义继续传播；但传播前要把
+            # `DOWNLOADING` / `VERIFIED` 归一成合法中间态 `ABSENT`（R1）：任务已经
+            # done 而状态停在 `VERIFIED` 时，下一次 `bootstrap(force=False)` 起新下载
+            # （`_start_download` → `_set_state(DOWNLOADING)`）会撞非法迁移 `EngineNotReady`。
+            if self._state in (EngineState.DOWNLOADING, EngineState.VERIFIED):
+                self._set_state(EngineState.ABSENT)
+            raise
         finally:
+            if tracked_staging is not None:
+                _unregister_active_staging(tracked_staging)
+                tracked_staging = None
             # ⑦：**只在三态之外**清进度。成功路径结束时状态已经是 `UNPACKED`（装载还在飞）
             # 或 `LOADED`（装载已落地）—— 前者若把 100 抹成 None，用户侧就是"100% 之后
             # 进度凭空消失"，与"下载完跳空"是同一类观感问题。真正的清空点是
@@ -1431,10 +1535,10 @@ class MaaRuntime:
             archive: 已通过哈希校验的 zip。
             target_dir: **必须不存在**的落盘目录（``safe_extract`` 用
                 ``mkdir(exist_ok=False)`` 原子占位，绝不与已有目录合并）。
-            release: 清单条目。传给 ``safe_extract`` 只影响 0 命中时的**诊断字段**
-                （用版本 pin 的 ``core_hint`` 而不是通用默认名）；安全行为不随之变化。
-                省略时**落到 ``self._release``**（生产路径 ``_run_provision`` 也显式传，
-                两条路都指向同一个 ``ReleaseSpec``）。
+            release: 清单条目。**只传给默认 ``safe_extract`` 分支**（用于版本 /
+                ``core_hint`` 比对与 0 命中诊断）；注入式 extractor 只收
+                ``(archive, target_dir)`` 两参。省略时**落到 ``self._release``**
+                （生产路径 ``_run_provision`` 也显式传，两条路都指向同一个 ``ReleaseSpec``）。
 
         Returns:
             ``ExtractResult``；``core_lib`` 已 resolve。注入式 extractor 只返回
@@ -2795,11 +2899,22 @@ class MaaRuntime:
                 return
             if generation is not None and generation.is_set():
                 return
+            # 宿主关停后循环可能已经关闭：call_soon_threadsafe 会抛 RuntimeError。
+            # 进度回调是展示面，绝不能穿透进下载/取消链路（M4）；`is_closed()` 是
+            # 第一道闸，try/except 兜住"检查与调用之间刚好关掉"的竞态。
+            if loop.is_closed():
+                return
             # 下载只推进**前半段**（0–50），见 `_DOWNLOAD_PROGRESS_SHARE`。
             # `_percent` 本身把下载阶段截在 99，所以这里最大落在 49。
-            loop.call_soon_threadsafe(
-                self._apply_progress, percent * _DOWNLOAD_PROGRESS_SHARE // 100
-            )
+            try:
+                loop.call_soon_threadsafe(
+                    self._apply_progress, percent * _DOWNLOAD_PROGRESS_SHARE // 100
+                )
+            except RuntimeError:
+                logger.debug(
+                    "download progress callback after event loop closed",
+                    exc_info=True,
+                )
 
         if port is not None:
             future = loop.run_in_executor(executor, port, release, archive, on_progress)
@@ -2949,11 +3064,18 @@ class MaaRuntime:
             raise EngineLayoutInvalid(root=root, missing=(), found=(str(root),))
 
         backup: Path | None = None
+        backup_tracked = False
         if root.exists():
             backup = root.with_name(f"{root.name}.old-{os.getpid()}-{id(staging):x}")
+            # 占位先登记再改目录名：否则同进程另一个 runtime 的清理可能在这个微窗口里
+            # 看到未登记的 `.old-*` 并把它当孤儿 rmtree。
+            _register_active_staging(backup)
+            backup_tracked = True
             try:
                 os.replace(root, backup)
             except OSError as exc:
+                _unregister_active_staging(backup)
+                backup_tracked = False
                 raise EngineUnpackFailed(
                     archive=self._archive_path(),
                     target_dir=root,
@@ -2961,19 +3083,23 @@ class MaaRuntime:
                     detail=f"无法把旧引擎目录改名为 {backup.name}（被占用/无权限？）: {exc}",
                 ) from exc
         try:
-            os.replace(staging, root)
-        except OSError as exc:
-            if backup is not None and not root.exists():
-                with contextlib.suppress(OSError):
-                    os.replace(backup, root)
-            raise EngineUnpackFailed(
-                archive=self._archive_path(),
-                target_dir=root,
-                kind=UnpackFailure.WRITE_ERROR,
-                detail=str(exc),
-            ) from exc
-        if backup is not None:
-            shutil.rmtree(backup, ignore_errors=True)
+            try:
+                os.replace(staging, root)
+            except OSError as exc:
+                if backup is not None and not root.exists():
+                    with contextlib.suppress(OSError):
+                        os.replace(backup, root)
+                raise EngineUnpackFailed(
+                    archive=self._archive_path(),
+                    target_dir=root,
+                    kind=UnpackFailure.WRITE_ERROR,
+                    detail=str(exc),
+                ) from exc
+            if backup is not None:
+                shutil.rmtree(backup, ignore_errors=True)
+        finally:
+            if backup_tracked and backup is not None:
+                _unregister_active_staging(backup)
 
     def _staging_path(self) -> Path:
         """与 ``engine_root`` **同级**、名字随机、**事先不存在**的暂存目录路径。
@@ -2990,32 +3116,70 @@ class MaaRuntime:
         """
         for _ in range(4):
             candidate = self._engine_root.with_name(
-                f"{self._engine_root.name}.unpacking-{secrets.token_hex(6)}"
+                # 带 pid：其它 runtime 的清理方据此判断这个暂存目录是否仍有活属主（R2）。
+                f"{self._engine_root.name}.unpacking-{os.getpid()}-{secrets.token_hex(6)}"
             )
             if not candidate.exists() and not candidate.is_symlink():
                 return candidate
         raise FileExistsError(f"无法分配暂存目录: {self._engine_root}.unpacking-*")
 
     def _cleanup_partials(self, archive: Path | None, staging: Path | None) -> None:
-        """单一清理出口：``.part`` / ``.lock`` / ``.unpacking-*``。成功路径也要跑。"""
+        """单一清理出口：``.part`` / ``.lock`` / ``.unpacking-*``。成功路径也要跑。
+
+        ``.lock`` **和它属主的 ``.part``** 都不无条件删（M1/R2）：另一实例可能正持有
+        锁下载同一目标、往它的 ``.part`` 里续写。先对 ``archive`` 的全部 ``.lock*``
+        问一遍 :func:`provision.lock_file_is_active`；只要有一把活跃就整组跳过
+        （活跃锁、半包与同级 ``*.unpacking-*`` / ``*.old-*`` 都留给属主），只有无
+        活跃锁或只剩陈旧死锁时才清理 ``.part`` 与孤儿锁。暂存/换入备份目录另按
+        "本进程活跃表 / 目录名里的 pid 是否仍存活"保护，避免把另一实例正在解压的
+        ``*.unpacking-*`` 或正在换入的 ``*.old-*`` rmtree 掉。
+        """
+        lock_active = False
         if archive is not None:
-            for candidate in (archive.with_name(archive.name + ".part"),
-                              archive.with_name(archive.name + ".lock")):
-                with contextlib.suppress(OSError):
-                    candidate.unlink(missing_ok=True)
+            direct_lock = archive.with_name(archive.name + ".lock")
+            lock_candidates = [direct_lock]
             if archive.parent.is_dir():
-                for candidate in archive.parent.glob(archive.name + ".*"):
-                    if candidate.is_file() and (".part" in candidate.name or ".lock" in candidate.name):
-                        with contextlib.suppress(OSError):
-                            candidate.unlink(missing_ok=True)
+                lock_candidates.extend(
+                    candidate
+                    for candidate in archive.parent.glob(archive.name + ".*")
+                    if candidate.is_file() and ".lock" in candidate.name
+                )
+            lock_active = any(
+                lock_file_is_active(candidate) for candidate in lock_candidates
+            )
+            if lock_active:
+                logger.debug("跳过仍活跃的下载锁及其半包/暂存清理: %s", archive)
+            else:
+                for candidate in (
+                    archive.with_name(archive.name + ".part"),
+                    direct_lock,
+                ):
+                    with contextlib.suppress(OSError):
+                        candidate.unlink(missing_ok=True)
+                if archive.parent.is_dir():
+                    for candidate in archive.parent.glob(archive.name + ".*"):
+                        if candidate.is_file() and (
+                            ".part" in candidate.name or ".lock" in candidate.name
+                        ):
+                            with contextlib.suppress(OSError):
+                                candidate.unlink(missing_ok=True)
         if staging is not None:
             shutil.rmtree(staging, ignore_errors=True)
+        if lock_active:
+            # 活跃锁属主可能正准备/正在解压；同级 unpacking/old 目录一律不碰。
+            return
         for parent in (self._engine_root.parent, self._engine_root):
             if not parent.is_dir():
                 continue
             for leftover in parent.glob(f"{self._engine_root.name}.unpacking-*"):
+                if _leftover_belongs_to_live_process(leftover, self._engine_root.name):
+                    logger.debug("跳过仍被占用的暂存目录: %s", leftover)
+                    continue
                 shutil.rmtree(leftover, ignore_errors=True)
             for leftover in parent.glob(f"{self._engine_root.name}.old-*"):
+                if _leftover_belongs_to_live_process(leftover, self._engine_root.name):
+                    logger.debug("跳过仍被占用的换入备份目录: %s", leftover)
+                    continue
                 shutil.rmtree(leftover, ignore_errors=True)
 
     def _locate_core_library(self, root: Path) -> Path | None:
@@ -3258,12 +3422,14 @@ def _symbol_from(exc: BaseException) -> str | None:
     return None
 
 
-def _platform_key() -> str:
-    """``windows-x64`` / ``linux-x86_64`` / ``macos-universal`` —— 与 ``KNOWN_RELEASES`` 同词表。"""
-    bits = "x64" if struct.calcsize("P") == 8 else "x86"
-    platform = MaaCoreWrapper.platform()
-    if platform is MaaPlatform.WINDOWS:
-        return f"windows-{bits}"
-    if platform is MaaPlatform.DARWIN:
-        return "macos-universal"
-    return f"linux-{bits}"
+def _platform_key(system: str | None = None, machine: str | None = None) -> str:
+    """``PlatformUnsupported.system`` 的统一描述，词表与支持矩阵归 ``provision`` 管。
+
+    支持表内（``windows-x64`` 等）返回与 :func:`provision.platform_key` 相同的清单键；
+    表外返回真实 ``<sys.platform>-<machine>``（如 ``win32-arm64`` / ``linux-x86_64`` /
+    ``darwin-arm64``），**绝不**在 ``win32/ARM64`` 上错报成已知键 ``windows-x64``
+    （那会与 ``supported=KNOWN_RELEASES`` 自相矛盾）。docstring 旧词表里的
+    ``linux-x86_64`` / ``macos-universal`` 与实现并不一致：现在由
+    :func:`provision.platform_label` 一处产出，本函数只做委托。
+    """
+    return platform_label(system, machine)

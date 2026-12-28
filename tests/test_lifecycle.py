@@ -366,7 +366,8 @@ def _hanging_fetcher() -> _GatedFetcher:
 class _GatedExtractor:
     """假解压器：**卡在解压阶段**，把 runtime 留在 `VERIFIED` 上（L13 专用）。
 
-    签名照 `ProvisionPorts.extractor`：``(archive, target_dir, release) -> Path``。
+    签名照 `ProvisionPorts.extractor`：``(archive, target_dir) -> Path``
+    （与 runtime.unpack 的实际调用一致；`release` 只在内部 `safe_extract` 分支使用）。
     放行之后真的产出一套最小布局（`resource/` + 核心库），这样万一取消没赶上，
     被测链路也能继续往下走 —— 用例不该因为"假端口不完整"而假红。
 
@@ -389,7 +390,7 @@ class _GatedExtractor:
     def wait_started(self, timeout: float = 10.0) -> bool:
         return self._started.wait(timeout)
 
-    def __call__(self, archive: Any, target_dir: Any, release: Any = None) -> Path:
+    def __call__(self, archive: Any, target_dir: Any) -> Path:
         target = Path(target_dir)
         with self._lock:
             self.calls += 1

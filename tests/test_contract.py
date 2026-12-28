@@ -673,6 +673,9 @@ def test_w24_dll_directory_handle_lifetime():
     对应的真实故障：把 `add_dll_directory` 写成 `with` 块 → 句柄提前释放，
     后续延迟加载失败（安全 D5）。
     """
+    if sys.platform != "win32":
+        raise Blocked("W24 是 Windows 专属机制回归（os.add_dll_directory 句柄生命周期）")
+
     with _tmpdir() as tmp:
         w, _fake, libdir = _make_wrapper(tmp)
         w.load(dll_directory=libdir)
@@ -730,7 +733,11 @@ def test_w25_load_failure_reports_oserror_vs_symbol():
         assert kind == "error", f"加载不存在的库居然成功了：{value!r}"
 
         if isinstance(value, OSError):
-            assert value.winerror or value.errno or "MaaCore.dll" in str(value), (
+            assert (
+                getattr(value, "winerror", None)
+                or getattr(value, "errno", None)
+                or "MaaCore.dll" in str(value)
+            ), (
                 f"OSError 里没有可诊断的信息：{value!r}"
             )
         else:
@@ -4017,7 +4024,10 @@ async def test_r10_extraction_is_atomic():
             (staging / "resource" / "config.json").write_bytes(b'{"half":true}')
             (staging / "MaaCore.dll").write_bytes(b"MZ-HALF")
             probe["staging"] = staging
-            raise KeyboardInterrupt("模拟用户中断")
+            raise RuntimeError(
+                "模拟解压中断（普通异常；KeyboardInterrupt/SystemExit 必须原样传播，"
+                "不再被吞成 WRITE_ERROR，见 R41/M4）"
+            )
 
         rt = _runtime(
             env,
@@ -9163,18 +9173,31 @@ def test_p07_missing_or_duplicated_core_library_rejected():
 
 @case("P08", "provision", "content")
 def test_p08_extracted_content_matches_archive():
-    """P08 · 逐条目字节相等；POSIX 上可执行位保留（Windows 跳过该断言）。"""
+    """P08 · 逐条目字节相等；POSIX 上可执行位保留（Windows 无 POSIX 权限位，不做该断言）。
+
+    注意：`provision.py::safe_extract` 的「`mode & 0o111` → `os.chmod(target, 0o755)`」分支
+    只在 `os.name != "nt"` 时执行，所以**只有 POSIX runner 真正覆盖它**；Windows 上本用例
+    通过不代表该分支被验证过（Windows 不做可执行位伪断言）。
+    """
     import hashlib
+    import stat
 
     P = _provision_mod()
+    exe_rel = "resource/tools/helper.sh"
     entries = {
         "MaaCore.dll": b"core" * 1000,
         "opencv_world4.dll": b"cv" * 500,
         "resource/tasks.json": b'{"a":1}',
         "resource/template/x.png": b"\x89PNG\r\n\x1a\n" + b"0" * 64,
+        exe_rel: b"#!/bin/sh\nexit 0\n",
         "README.md": b"readme",
     }
-    blob = _p_zip(list(entries.items()))
+    # 只有可执行条目带 0o100755 的 unix mode（其余保持普通条目形态）。
+    zip_entries = [
+        (_p_info(name, mode=0o100755), data) if name == exe_rel else (name, data)
+        for name, data in entries.items()
+    ]
+    blob = _p_zip(zip_entries)
     with _tmpdir() as tmp:
         archive = tmp / "ok.zip"
         archive.write_bytes(blob)
@@ -9191,9 +9214,29 @@ def test_p08_extracted_content_matches_archive():
         assert result.core_lib == (dest / "MaaCore.dll").resolve(), (
             f"core_lib 指错：{result.core_lib}"
         )
-        if __import__("os").name != "nt":
-            exe = next(iter((dest / "resource").rglob("*")), None)
-            assert exe is None or exe.is_file()
+        # 遍历 `resource/` 全部解压结果逐项判断，不依赖 `rglob` 的产出顺序
+        # （它同时产出目录项；只取 first item 断 `is_file()` 会先撞上
+        # `resource/template` 目录而假红）。
+        got_resource = set()
+        for item in (dest / "resource").rglob("*"):
+            rel = item.relative_to(dest).as_posix()
+            assert not item.is_symlink(), f"解压结果里出现了符号链接：{rel}"
+            if item.is_dir():
+                continue
+            assert item.is_file(), f"解压结果 {rel} 既不是普通文件也不是目录"
+            got_resource.add(rel)
+        want_resource = {name for name in entries if name.startswith("resource/")}
+        assert got_resource == want_resource, (
+            f"resource/ 下解压结果与归档不一致：多出 {sorted(got_resource - want_resource)}，"
+            f"缺少 {sorted(want_resource - got_resource)}"
+        )
+        # POSIX 上可执行位必须保留（守护 provision.py::safe_extract 的
+        # `if os.name != "nt": mode & 0o111 → os.chmod(target, 0o755)` 分支）。
+        if os.name != "nt":
+            exe_mode = stat.S_IMODE((dest / exe_rel).stat().st_mode)
+            assert exe_mode & 0o111, (
+                f"POSIX 上可执行位没保留：{exe_rel} mode={oct(exe_mode)}"
+            )
 
 
 @case("P09", "provision", "robustness")
@@ -9834,29 +9877,46 @@ def test_p20_concurrent_download_is_serialized():
 
 @case("P21", "provision", "recovery")
 def test_p21_stale_lock_self_heals():
-    """P21 · 预置一个 1 小时前的 `.lock`：能自愈（判定陈旧 → 接管），最终成功。
+    """P21 · 预置一个 1 小时前、属主进程已死的 `.lock`：能自愈（判定陈旧→接管），最终成功。
 
     真实故障：一次崩溃留下永久锁 → 插件永远下载不了，用户只能删目录。
+    表驱动覆盖三种历史/现行锁格式：
+      ① 现行 JSON（pid + token，pid 取不可能存在的 2^31-1）；
+      ② 历史空文件锁（无属主，只能靠 mtime 判陈旧）；
+      ③ 历史单行 pid 锁（`f"{os.getpid()}\\n"` 写法的残留，同样 pid 不可能存在）。
     """
     import os as _os
     import time as _time
 
     data = b"heal-me" * 500
-    with _tmpdir() as tmp:
-        dest = tmp / "arch.zip"
-        lock = dest.with_name(dest.name + ".lock")
-        lock.write_text("", encoding="utf-8")
-        old = _time.time() - 3600
-        _os.utime(lock, (old, old))
+    formats = [
+        ("现行 JSON 死 pid", json.dumps({"pid": 2_147_483_647, "token": "dead-owner"})),
+        ("空文件锁", ""),
+        ("旧版单行 pid 锁", "2147483647\n"),
+    ]
+    failures: list[str] = []
+    for label, content in formats:
+        with _tmpdir() as tmp:
+            dest = tmp / "arch.zip"
+            lock = dest.with_name(dest.name + ".lock")
+            lock.write_text(content, encoding="utf-8")
+            old = _time.time() - 3600
+            _os.utime(lock, (old, old))
 
-        kind, value, dest2, part, lock_left = _p_dl(
-            tmp, data, opener=_POpener(_PResp(data))
-        )
-        content = dest.read_bytes() if dest.is_file() else b""
-
-    assert kind == "value", f"陈旧锁没能自愈：{type(value).__name__}: {value}"
-    assert content == data, "内容不对"
-    assert not lock_left, "陈旧锁没被清掉"
+            kind, value, dest2, part, lock_left = _p_dl(
+                tmp, data, opener=_POpener(_PResp(data))
+            )
+            downloaded = dest.read_bytes() if dest.is_file() else b""
+        if kind != "value":
+            failures.append(f"[{label}] 陈旧锁没能自愈：{type(value).__name__}: {value}")
+            continue
+        if downloaded != data:
+            failures.append(f"[{label}] 内容不对")
+        if lock_left:
+            failures.append(f"[{label}] 陈旧锁没被清掉")
+        if part:
+            failures.append(f"[{label}] 残留 .part")
+    assert not failures, "\n  ".join(["陈旧锁自愈失败："] + failures)
 
 
 @case("P22", "provision", "reuse")
@@ -10009,9 +10069,11 @@ def test_p25_cancel_leaves_no_residue():
 
 @case("P26", "provision", "progress")
 def test_p26_progress_callback_cannot_break_cleanup():
-    """P26 · `on_progress` 自己抛异常时 `.part` 仍被删除；正常时应至少回调 1 次且末次 `downloaded == total`。
+    """P26 · `on_progress` 自己抛异常时：**故障被吞掉**、下载仍成功且 `.part`/`.lock` 无残留；
+    正常时应至少回调 1 次且末次 `downloaded == total`。
 
-    进度回调是 UI 注入的，它出错不能污染清理路径。
+    进度回调是 UI 注入的，它出错不能污染清理路径，也不能穿透成非 `Engine*` 异常
+    或把成功变失败（M4）。
     """
     data = b"progress" * (300 << 10)  # ~3 MB
     seen: list[tuple[int, int | None]] = []
@@ -10036,10 +10098,15 @@ def test_p26_progress_callback_cannot_break_cleanup():
         kind2, value2, dest2, part2, lock2 = _p_dl(
             tmp, data, opener=_POpener(_PResp(data)), on_progress=boom
         )
+        content2 = dest2.read_bytes() if dest2.is_file() else b""
 
-    assert kind2 == "error", "回调抛异常时下载竟然成功了（说明回调异常被吞了，进度会静默丢失）"
+    assert kind2 == "value", (
+        f"回调抛异常把下载变成了失败：{type(value2).__name__}: {value2} —— "
+        "回调只影响展示，不得改变下载结果（M4）"
+    )
+    assert content2 == data, "回调抛异常后落盘内容不对"
     assert not part2, "回调抛异常后 `.part` 残留（清理被回调污染）"
-    assert not dest2.exists(), "回调抛异常后 `dest` 残留"
+    assert not lock2, "回调抛异常后 `.lock` 残留"
 
 
 @case("P27", "provision", "constants")
@@ -10407,6 +10474,1203 @@ def test_p33_proxy_policy_is_explicit_on_both_layers():
                 )
     finally:
         M.atomic_download = original
+
+
+# --------------------------------------------------------------------------- #
+# M1/M2/M3/M4/M9 回归（审查修复）
+# --------------------------------------------------------------------------- #
+def _try_exclusive_lock(P, lock, *, url: str, target: Path, stale_after: float | None = None) -> bool:
+    """在给定 stale 窗口下尝试拿一次锁；拿不到由 `_exclusive_lock` 抛 EngineDownloadFailed。"""
+    kwargs = {} if stale_after is None else {"stale_after": stale_after}
+    with P._exclusive_lock(lock, url=url, target=target, **kwargs):
+        return True
+
+
+@case("P34", "provision", "lock")
+def test_p34_live_lock_owner_is_not_reclaimed():
+    """P34 · 属主存活且确实持锁时：心跳保持 mtime 新鲜，第二方不得回收（实现语义：拒绝）。
+
+    两段：
+      ① 持锁方在 `_exclusive_lock(stale_after=...)` 里存活超过窗口 → 后台心跳把 mtime
+         推进，第二方拿锁抛 `EngineDownloadFailed(WRITE_ERROR)`（不等待、不回收）；
+      ② 本进程确实持有锁（token 在活跃表）但 mtime 被拨旧 2 小时（模拟心跳失效/暂停）→
+         仅凭年龄也不得回收，锁内容原样保留（不是"先删再抢"）。
+         [R3 注] pid=当前进程但 token **不在**活跃表的残留锁不在此列：它已无属主，
+         过了 stale 窗口必须能按年龄回收（由 R42 覆盖）；否则 unlink 失败残留 /
+         PID 复用会把锁永久卡死。
+    """
+    import os as _os
+    import time as _time
+
+    P = _provision_mod()
+    EV = _errors_mod()
+    url = "http://127.0.0.1:9/maa.zip"
+
+    with _tmpdir() as tmp:
+        lock = tmp / "arch.zip.lock"
+        target = tmp / "arch.zip"
+        stale_after = 0.2
+        with P._exclusive_lock(lock, url=url, target=target, stale_after=stale_after):
+            owner = json.loads(lock.read_text(encoding="utf-8"))
+            assert owner.get("pid") == _os.getpid(), (
+                f"锁内容缺少当前 pid：{owner!r}"
+            )
+            token = owner.get("token")
+            assert isinstance(token, str) and len(token) >= 8, (
+                f"锁内容缺少唯一属主 token：{owner!r}"
+            )
+            # 存活超过 stale 窗口：心跳应保持 mtime 新鲜（否则慢网下载会被误回收）
+            _time.sleep(stale_after * 2.2)
+            age = _time.time() - lock.stat().st_mtime
+            assert age <= stale_after, (
+                f"持锁期间 mtime 已陈旧（age={age:.3f}s > stale_after={stale_after}s）："
+                "心跳线程没有刷新锁 mtime"
+            )
+            # 第二方此时不得回收：当前实现语义是拒绝（不是排队等待）
+            kind, value = _outcome(
+                lambda: _try_exclusive_lock(
+                    P, lock, url=url, target=target, stale_after=stale_after
+                )
+            )
+            assert kind == "error", (
+                "持锁方仍存活且刚刷新过 mtime，第二方竟然拿到了锁"
+            )
+            assert isinstance(value, EV.EngineDownloadFailed), (
+                f"应抛 EngineDownloadFailed，实际 {type(value).__name__}: {value}"
+            )
+            assert value.kind is EV.DownloadFailure.WRITE_ERROR, (
+                f"锁占用应落 WRITE_ERROR，实际 {value.kind}"
+            )
+            assert lock.exists(), "被拒绝的第二方不该删掉属主的锁"
+        assert not lock.exists(), "属主正常退出后锁应被释放"
+
+    with _tmpdir() as tmp:
+        lock = tmp / "arch.zip.lock"
+        target = tmp / "arch.zip"
+        # stale_after 取大值让心跳线程整段睡眠，避免它把拨旧的 mtime 又刷回去。
+        with P._exclusive_lock(lock, url=url, target=target, stale_after=7200.0):
+            owner = json.loads(lock.read_text(encoding="utf-8"))
+            old = _time.time() - 7200
+            _os.utime(lock, (old, old))
+            kind, value = _outcome(
+                lambda: _try_exclusive_lock(
+                    P, lock, url=url, target=target, stale_after=0.2
+                )
+            )
+            assert kind == "error" and isinstance(value, EV.EngineDownloadFailed), (
+                f"属主仍存活且确实持锁时竟按年龄回收了锁：{type(value).__name__}: {value}"
+            )
+            assert value.kind is EV.DownloadFailure.WRITE_ERROR
+            assert lock.exists(), "拒绝回收时不该删锁"
+            assert json.loads(lock.read_text(encoding="utf-8")).get("token") == owner.get("token"), (
+                "拒绝回收时锁内容被改写了"
+            )
+        assert not lock.exists(), "属主正常退出后锁应被释放"
+
+
+@case("P35", "provision", "lock")
+def test_p35_reclaimed_lock_owner_late_exit_keeps_new_lock():
+    """P35 · B 回收 A 的陈旧锁后：A 的迟到退出不得删 B 的锁；C 在 B 持锁时拿不到。
+
+    真实故障（M1）：`_exclusive_lock` 的 `finally` 无条件 `unlink`。A 的陈旧锁被 B
+    回收后，A 迟到的退出会把 B 的锁删掉，C 随即也能进来 → 两个下载同时写同一目标。
+    """
+    import os as _os
+    import time as _time
+
+    P = _provision_mod()
+    EV = _errors_mod()
+    url = "http://127.0.0.1:9/maa.zip"
+
+    with _tmpdir() as tmp:
+        lock = tmp / "arch.zip.lock"
+        target = tmp / "arch.zip"
+        # 模拟 A 被硬杀留下的陈旧锁：pid 已死、token 是 A 的、mtime 1 小时前
+        lock.write_text(
+            json.dumps({"pid": 2_147_483_647, "token": "owner-A-token"}),
+            encoding="utf-8",
+        )
+        old = _time.time() - 3600
+        _os.utime(lock, (old, old))
+
+        with P._exclusive_lock(lock, url=url, target=target):
+            b_owner = json.loads(lock.read_text(encoding="utf-8"))
+            assert b_owner.get("pid") == _os.getpid(), f"B 接手后锁内容不对：{b_owner!r}"
+            assert b_owner.get("token") != "owner-A-token", (
+                "B 回收陈旧锁后没有写自己的 token（A 迟到退出会误删）"
+            )
+
+            # A 的迟到退出：与 `_exclusive_lock` finally 调用的是同一个释放函数
+            release = getattr(P, "_release_lock_if_owned", None)
+            assert callable(release), "缺少带归属校验的锁释放函数"
+            release(lock, "owner-A-token")
+            assert lock.exists(), (
+                "A 的迟到退出把 B 的锁删掉了 —— C 会在 B 持锁期间拿到锁，两个下载并发"
+            )
+            current = json.loads(lock.read_text(encoding="utf-8"))
+            assert current.get("token") == b_owner.get("token"), (
+                f"A 的迟到退出改写了 B 的锁：{current!r}"
+            )
+
+            # C 在 B 仍持锁时（真实 atomic_download 路径）不得获取
+            kind, value, dest, part, lock_left = _p_dl(
+                tmp, b"not-this-instance", opener=_POpener(_PResp(b"x"))
+            )
+            assert kind == "error", "B 持锁期间 C 竟然下载成功了"
+            assert isinstance(value, EV.EngineDownloadFailed), (
+                f"C 应抛 EngineDownloadFailed，实际 {type(value).__name__}: {value}"
+            )
+            assert value.kind is EV.DownloadFailure.WRITE_ERROR, (
+                f"C 的失败 kind 应为 WRITE_ERROR，实际 {value.kind}"
+            )
+            assert lock_left, "C 被拒时把 B 的锁删了"
+            assert json.loads(lock.read_text(encoding="utf-8")).get("token") == b_owner.get("token")
+        assert not lock.exists(), "B 正常退出后应释放自己的锁"
+
+
+@case("P36", "provision", "progress", "robustness")
+def test_p36_all_progress_callbacks_are_isolated_from_result():
+    """P36 · 4 个进度回调点各自抛 `RuntimeError` → `atomic_download` 仍成功、不抛非 Engine*。
+
+    四个点：① 流式传输（`_stream_to_part`）② 已校验归档复用 ③ 续传起点
+    ④ `os.replace` 成功后的最终回调（最容易把成功变成失败的那一个）。
+    """
+    data = b"progress-regression-payload" * 64
+
+    # ① 流式传输回调抛错
+    with _tmpdir() as tmp:
+        calls: list[tuple[int, int | None]] = []
+
+        def boom_stream(done, total=None):
+            calls.append((done, total))
+            raise RuntimeError("stream progress callback exploded")
+
+        kind, value, dest, part, lock = _p_dl(
+            tmp, data, opener=_POpener(_PResp(data)), on_progress=boom_stream
+        )
+        assert kind == "value", (
+            f"流式进度回调抛错把下载变成了失败：{type(value).__name__}: {value}"
+        )
+        assert dest.read_bytes() == data
+        assert calls, "流式进度回调一次都没被调用"
+        assert not part and not lock
+
+    # ② 复用已校验归档时的回调抛错（opener 不应被调用）
+    with _tmpdir() as tmp:
+        dest = tmp / "arch.zip"
+        dest.write_bytes(data)
+        calls2: list[tuple[int, int | None]] = []
+
+        def boom_reuse(done, total=None):
+            calls2.append((done, total))
+            raise RuntimeError("reuse progress callback exploded")
+
+        opener = _POpener(_PResp(b"should-not-fetch"))
+        kind, value, dest2, part2, lock2 = _p_dl(
+            tmp, data, opener=opener, on_progress=boom_reuse
+        )
+        assert kind == "value", (
+            f"复用路径回调抛错把下载变成了失败：{type(value).__name__}: {value}"
+        )
+        assert dest2.read_bytes() == data
+        assert calls2 == [(len(data), len(data))], f"复用回调参数不对：{calls2!r}"
+        assert len(opener.calls) == 0, "复用路径仍发起了网络请求"
+        assert not part2 and not lock2
+
+    # ③ 续传起点回调抛错（.part 有合法前缀，服务端回 206）
+    with _tmpdir() as tmp:
+        dest = tmp / "arch.zip"
+        part = tmp / "arch.zip.part"
+        half = len(data) // 2
+        part.write_bytes(data[:half])
+        calls3: list[tuple[int, int | None]] = []
+
+        def boom_resume(done, total=None):
+            calls3.append((done, total))
+            raise RuntimeError("resume progress callback exploded")
+
+        opener3 = _POpener(_PRangeResp(data[half:], start=half, total=len(data)))
+        kind, value, dest3, part3, lock3 = _p_dl(
+            tmp, data, opener=opener3, on_progress=boom_resume
+        )
+        assert kind == "value", (
+            f"续传起点回调抛错把下载变成了失败：{type(value).__name__}: {value}"
+        )
+        assert dest3.read_bytes() == data
+        assert calls3 and calls3[0] == (half, len(data)), (
+            f"续传起点回调参数不对：{calls3!r}"
+        )
+        assert not part3 and not lock3
+
+    # ④ os.replace 成功之后的最终回调抛错：不得把成功变失败
+    with _tmpdir() as tmp:
+        dest = tmp / "arch.zip"
+        calls4: list[tuple[int, int | None]] = []
+        raised_after_replace: list[int] = []
+
+        def boom_final(done, total=None):
+            calls4.append((done, total))
+            if dest.exists():
+                raised_after_replace.append(done)
+                raise RuntimeError("post-replace progress callback exploded")
+
+        kind, value, dest4, part4, lock4 = _p_dl(
+            tmp, data, opener=_POpener(_PResp(data)), on_progress=boom_final
+        )
+        assert kind == "value", (
+            f"os.replace 之后的最终回调抛错把成功变成了失败：{type(value).__name__}: {value}"
+        )
+        assert dest4.read_bytes() == data
+        assert raised_after_replace == [len(data)], (
+            f"最终回调没有在 os.replace 之后触发/抛错：{raised_after_replace!r}（calls={calls4!r}）"
+        )
+        assert not part4 and not lock4
+
+
+@case("R36", "runtime", "cleanup", "lock")
+def test_r36_cleanup_partials_keeps_active_lock():
+    """R36 · `_cleanup_partials` 删 `.lock`/`.part`/暂存目录前检查活动（M1/R2）。
+
+    断言：
+      ① 活跃锁在场时：`.lock`（含 glob 里的 `.lock.tmp`）、`.part`、已登记的活跃
+         `*.unpacking-*` / `*.old-*` 全部保留（另一实例可能正在下载/解压同一目标）；
+      ② 换成死亡 pid + 旧 mtime 的孤儿锁后：锁、`.part` 与未登记的孤儿暂存目录都清掉；
+      ③ 真实持锁（token 在活跃表）即使 mtime 被拨旧：`.part` 仍受保护；锁释放后才清。
+    """
+    import os as _os
+    import time as _time
+
+    M = _runtime_mod()
+    P = _provision_mod()
+    url = "http://127.0.0.1:9/maa.zip"
+
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        spec = _release(_engine_zip())
+        rt = _runtime(env, spec)
+        archive = env.cache_dir / spec.archive_name
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        part = archive.with_name(archive.name + ".part")
+
+        # ① 手工构造的"新鲜锁"（mtime 在 stale 窗口内）也算活跃
+        active_lock = archive.with_name(archive.name + ".lock")
+        active_lock.write_text(
+            json.dumps({"pid": _os.getpid(), "token": "active-owner"}),
+            encoding="utf-8",
+        )
+        # glob 分支里的另一种 .lock* 文件也必须走同一活动检查
+        active_lock_glob = archive.with_name(archive.name + ".lock.tmp")
+        active_lock_glob.write_text(
+            json.dumps({"pid": _os.getpid(), "token": "active-owner-2"}),
+            encoding="utf-8",
+        )
+        part.write_bytes(b"owner-part-in-progress")
+        active_staging = env.engine_root.with_name(
+            f"{env.engine_root.name}.unpacking-{_os.getpid()}-active"
+        )
+        active_staging.mkdir(parents=True, exist_ok=True)
+        (active_staging / "half.bin").write_bytes(b"x")
+        orphan_staging = env.engine_root.with_name(
+            f"{env.engine_root.name}.unpacking-{_os.getpid()}-finished"
+        )
+        orphan_staging.mkdir(parents=True, exist_ok=True)
+        M._register_active_staging(active_staging)
+        try:
+            rt._cleanup_partials(archive, None)
+        finally:
+            M._unregister_active_staging(active_staging)
+        assert active_lock.is_file(), (
+            "_cleanup_partials 删掉了仍活跃的下载锁（另一实例正在下载同一目标）"
+        )
+        assert active_lock_glob.is_file(), (
+            "_cleanup_partials 的 glob 分支删掉了仍活跃的下载锁"
+        )
+        assert part.is_file() and part.read_bytes() == b"owner-part-in-progress", (
+            "_cleanup_partials 删掉了活跃锁属主正在写的 .part（R2：会破坏另一实例的续传）"
+        )
+        assert active_staging.is_dir(), (
+            "_cleanup_partials 的 glob 把仍在活跃使用的 *.unpacking-* 目录 rmtree 了"
+        )
+
+        # ② 陈旧且属主 pid 已死的孤儿锁 / 半包 / 未登记暂存目录都应当被清理
+        active_lock.unlink()
+        active_lock_glob.unlink()
+        active_staging.rename(
+            env.engine_root.with_name(
+                f"{env.engine_root.name}.unpacking-{_os.getpid()}-gone"
+            )
+        )
+        # 上一步保留的目录现在不在活跃表里（即便 pid 是当前进程也是孤儿），应被清掉
+        stale_lock = archive.with_name(archive.name + ".lock")
+        stale_lock.write_text(
+            json.dumps({"pid": 2_147_483_647, "token": "dead-owner"}),
+            encoding="utf-8",
+        )
+        old = _time.time() - 3600
+        _os.utime(stale_lock, (old, old))
+        dead_staging = env.engine_root.with_name(
+            f"{env.engine_root.name}.unpacking-2147483647-dead"
+        )
+        dead_staging.mkdir(parents=True, exist_ok=True)
+        rt._cleanup_partials(archive, None)
+        assert not stale_lock.exists(), "陈旧孤儿锁没有被清理"
+        assert not part.exists(), "陈旧孤儿锁对应的 .part 没有被清理"
+        assert not active_staging.exists(), "未登记的孤儿暂存目录没有被清理"
+        assert not dead_staging.exists(), "死亡 pid 的孤儿暂存目录没有被清理"
+
+        # ③ 真实持锁：token 在活跃表，即使 mtime 被拨旧也保护 `.part`
+        with P._exclusive_lock(stale_lock, url=url, target=archive):
+            part.write_bytes(b"real-owner-part")
+            _os.utime(stale_lock, (old - 3600, old - 3600))
+            rt._cleanup_partials(archive, None)
+            assert stale_lock.exists(), "活跃的真实锁被清理了"
+            assert part.is_file(), "活跃真实锁属主的 .part 被清理了"
+        rt._cleanup_partials(archive, None)
+        assert not part.exists(), "锁释放后的残留 .part 没有被清理"
+
+
+@case("R37", "runtime", "cancel", "error-retention")
+async def test_r37_cancel_download_after_terminal_preserves_state_and_error():
+    """R37 · 对已 done 的下载任务调用 `cancel_download()` 不得伪造 CANCELLED 错误（M2）。
+
+    两段：
+      ① 下载成功进入 `LOADED` 后再 `cancel_download()` → 状态仍 `LOADED`、
+         `last_error is None`、`status_snapshot()['error'] is None`；
+      ② 下载先以 `NETWORK` 失败，再 `cancel_download()` → `last_error` 仍是 `NETWORK`，
+         不得被假取消覆盖。
+    """
+    M, E = _runtime_mod(), _errors_mod()
+    payload = _engine_zip()
+    spec = _release(payload)
+
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        rt = _runtime(env, spec, fetcher=_fetcher_ok(payload))
+        try:
+            assert await rt.bootstrap() is M.EngineState.DOWNLOADING
+            await _await_download(rt)
+            assert rt.state is M.EngineState.LOADED, (
+                f"前置失败：下载成功链没有到 LOADED，state={rt.state} err={rt.last_error!r}"
+            )
+            assert rt.last_error is None
+            await rt.cancel_download()
+            assert rt.state is M.EngineState.LOADED, (
+                f"成功任务上调用 cancel_download 把状态改成了 {rt.state}"
+            )
+            assert rt.last_error is None, (
+                f"对已成功任务调用 cancel_download 伪造了错误：{rt.last_error!r}"
+            )
+            assert rt.status_snapshot()["error"] is None, (
+                f"公开面被写入了假取消错误：{rt.status_snapshot()['error']!r}"
+            )
+        finally:
+            await rt.destroy()
+
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+
+        def _network_fail(release, target, on_progress):
+            raise E.EngineDownloadFailed(
+                url=release.url,
+                target=Path(target),
+                kind=E.DownloadFailure.NETWORK,
+                detail="injected network failure",
+            )
+
+        rt = _runtime(env, spec, fetcher=_network_fail)
+        try:
+            assert await rt.bootstrap() is M.EngineState.DOWNLOADING
+            await _await_download(rt)
+            first = rt.last_error
+            assert isinstance(first, E.EngineDownloadFailed), (
+                f"前置失败：失败后 last_error={rt.last_error!r}"
+            )
+            assert first.kind is E.DownloadFailure.NETWORK
+            await rt.cancel_download()
+            after = rt.last_error
+            assert isinstance(after, E.EngineDownloadFailed), (
+                f"cancel_download 后 last_error 类型不对：{after!r}"
+            )
+            assert after.kind is E.DownloadFailure.NETWORK, (
+                f"真实失败 NETWORK 被假取消覆盖成了 {after.kind}"
+            )
+            snapshot = rt.status_snapshot()
+            error = snapshot["error"]
+            assert isinstance(error, dict), f"快照里的 error 丢了：{error!r}"
+            assert error["context"].get("kind") == E.DownloadFailure.NETWORK.value, (
+                f"快照里的 kind 被写成 {error['context'].get('kind')!r}"
+            )
+        finally:
+            await rt.destroy()
+
+
+@case("R38", "runtime", "bootstrap", "state")
+async def test_r38_bootstrap_force_from_downloading_normalizes_state():
+    """R38 · `bootstrap(force=True)` 不得抛非法状态迁移（M3/R1）。
+
+    四段：
+      ① 阻塞 fetcher 停在 `DOWNLOADING` 且布局歧义 → `force=True` 不抛，最终
+         `FAILED`/`ABSENT` 且 `last_error` 是 `EngineLayoutInvalid`；
+      ② 阻塞 fetcher 停在 `DOWNLOADING` 且放入完整布局 → 不抛并收敛到 `UNPACKED`/`LOADED`；
+      ③ 解压器卡在 daemon 线程里（state=`VERIFIED`）→ `force=True` 不抛非法迁移
+         并起新任务，最终 `UNPACKED`/`LOADED`（R1：VERIFIED 也必须归一成 ABSENT）；
+      ④ `BaseException` 逃出 `_run_provision`（state=VERIFIED）后状态归一为 ABSENT，
+         随后 `force=False` 的 `bootstrap()` 能自救重跑而不是撞 `EngineNotReady`。
+    """
+    M, E = _runtime_mod(), _errors_mod()
+    payload = _engine_zip()
+    spec = _release(payload)
+    dll = bytes(range(256)) * 8
+
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        gate = threading.Event()
+        fetched: list[Any] = []
+        rt = _runtime(env, spec, fetcher=_fetcher_blocking(gate, record=fetched))
+        try:
+            assert await rt.bootstrap() is M.EngineState.DOWNLOADING
+            await _until(lambda: len(fetched) == 1, timeout=10.0, what="fetcher 已阻塞")
+            root = env.engine_root
+            (root / "bin").mkdir(parents=True, exist_ok=True)
+            (root / "MaaCore.dll").write_bytes(dll)
+            (root / "bin" / "MaaCore.dll").write_bytes(dll)
+
+            kind, value = await _aoutcome(rt.bootstrap(force=True))
+            assert kind == "value", (
+                f"bootstrap(force=True) 在布局歧义路径抛了 {type(value).__name__}: {value}"
+            )
+            assert value in (M.EngineState.FAILED, M.EngineState.ABSENT), (
+                f"布局歧义最终状态应为 FAILED/ABSENT，实际 {value}"
+            )
+            err = rt.last_error
+            assert isinstance(err, E.EngineLayoutInvalid), (
+                f"布局歧义的 last_error 应是 EngineLayoutInvalid，实际 {err!r}"
+            )
+        finally:
+            gate.set()
+            await rt.destroy()
+
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        gate = threading.Event()
+        fetched = []
+        rt = _runtime(env, spec, fetcher=_fetcher_blocking(gate, record=fetched))
+        try:
+            assert await rt.bootstrap() is M.EngineState.DOWNLOADING
+            await _until(lambda: len(fetched) == 1, timeout=10.0, what="fetcher 已阻塞")
+            _install_layout(env.engine_root)
+
+            kind, value = await _aoutcome(rt.bootstrap(force=True))
+            assert kind == "value", (
+                f"bootstrap(force=True) 在完整布局路径抛了 {type(value).__name__}: {value}"
+            )
+            assert value in (M.EngineState.UNPACKED, M.EngineState.LOADED), (
+                f"完整布局应收敛到 UNPACKED/LOADED，实际 {value}（err={rt.last_error!r}）"
+            )
+            assert rt.state in (M.EngineState.UNPACKED, M.EngineState.LOADED)
+            assert rt.last_error is None, f"完整布局路径留下了错误：{rt.last_error!r}"
+        finally:
+            gate.set()
+            await rt.destroy()
+
+    # ③ state=VERIFIED（解压阶段）时 force=True：不得从 VERIFIED 迁到 DOWNLOADING 抛错
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        gate = threading.Event()
+        calls: list[Path] = []
+
+        def _blocking_extractor(archive, target_dir):
+            calls.append(Path(target_dir))
+            if len(calls) == 1:
+                gate.wait(10.0)
+                return Path(target_dir)  # 已被取消丢弃；不制造新文件
+            root = Path(target_dir)
+            (root / "resource").mkdir(parents=True, exist_ok=True)
+            (root / "resource" / "config.json").write_bytes(
+                b'{"name":"fake-neko-engine"}'
+            )
+            (root / "MaaCore.dll").write_bytes(bytes(range(256)) * 8)
+            return root
+
+        rt = _runtime(env, spec, fetcher=_fetcher_ok(payload), extractor=_blocking_extractor)
+        try:
+            assert await rt.bootstrap() is M.EngineState.DOWNLOADING
+            await _until(lambda: len(calls) == 1, timeout=10.0, what="extractor 已阻塞")
+            await _until(
+                lambda: rt.state is M.EngineState.VERIFIED,
+                timeout=10.0,
+                what="等待进入 VERIFIED",
+            )
+            kind, value = await _aoutcome(rt.bootstrap(force=True))
+            assert kind == "value", (
+                f"bootstrap(force=True) 在 VERIFIED 期间抛了 {type(value).__name__}: {value}"
+            )
+            assert value in (
+                M.EngineState.DOWNLOADING,
+                M.EngineState.FAILED,
+                M.EngineState.UNPACKED,
+            ), f"VERIFIED 期间 force=True 应起新任务/收敛，实际返回 {value}"
+            await _await_download(rt)
+            assert rt.state in (M.EngineState.UNPACKED, M.EngineState.LOADED), (
+                f"VERIFIED 期间 force=True 后新任务没有跑完，state={rt.state} "
+                f"err={rt.last_error!r}"
+            )
+            assert rt.last_error is None, f"VERIFIED 期间 force=True 留下了错误：{rt.last_error!r}"
+        finally:
+            gate.set()
+            await rt.destroy()
+
+    # ④ BaseException 从 _run_provision 逃出（state=VERIFIED）→ 归一 ABSENT，force=False 可恢复
+    class _Boom(BaseException):
+        pass
+
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        rt = _runtime(env, spec, fetcher=_fetcher_ok(payload))
+        real_unpack = rt.unpack
+        unpack_calls: list[Path] = []
+
+        async def _boom_once(archive, *, target_dir, release=None):
+            unpack_calls.append(Path(target_dir))
+            if len(unpack_calls) == 1:
+                raise _Boom("simulated abort while VERIFIED")
+            return await real_unpack(archive, target_dir=target_dir, release=release)
+
+        rt.unpack = _boom_once
+        try:
+            assert await rt.bootstrap() is M.EngineState.DOWNLOADING
+            await _until(lambda: len(unpack_calls) == 1, timeout=10.0, what="unpack 已进入")
+            kind, value = await _aoutcome(_await_download(rt))
+            assert kind == "error" and isinstance(value, _Boom), (
+                f"BaseException 应原样传播，实际 {kind} {value!r}"
+            )
+            assert rt.state is M.EngineState.ABSENT, (
+                f"BaseException 逃出后状态仍停在 {rt.state}（应归一成 ABSENT）"
+            )
+            kind2, value2 = await _aoutcome(rt.bootstrap())
+            assert kind2 == "value", (
+                f"BaseException 之后 force=False bootstrap 抛了 {type(value2).__name__}: {value2}"
+            )
+            assert value2 is M.EngineState.DOWNLOADING, f"恢复重跑应返回 DOWNLOADING，实际 {value2}"
+            await _await_download(rt)
+            assert rt.state in (M.EngineState.UNPACKED, M.EngineState.LOADED), (
+                f"BaseException 后重跑没有完成，state={rt.state} err={rt.last_error!r}"
+            )
+        finally:
+            await rt.destroy()
+
+
+@case("R39", "runtime", "unpack", "contract")
+async def test_r39_provision_ports_extractor_takes_two_args():
+    """R39 · 注入式 extractor 契约是 ``(archive, target_dir) -> Path | ExtractResult``。
+
+    文档/类型注释必须与 `runtime.unpack` 的实际两参调用一致（M9-extractor）；
+    用一个**严格两参、无默认值**的 extractor 跑通 `unpack()`，若 runtime 多传
+    `release` 会立刻 TypeError。
+    """
+    M = _runtime_mod()
+    doc = M.ProvisionPorts.__doc__ or ""
+    assert "(archive: Path, target_dir: Path)" in doc, (
+        f"ProvisionPorts.extractor 文档未声明两参契约：{doc!r}"
+    )
+    assert "(archive: Path, target_dir: Path, release)" not in doc, (
+        "ProvisionPorts.extractor 文档仍写着三参（与 runtime.unpack 实际调用不一致）"
+    )
+    assert "safe_extract" in doc and "release" in doc, (
+        "文档需要说明 release 只在内部 safe_extract 分支使用"
+    )
+
+    payload = _engine_zip()
+    spec = _release(payload)
+    calls: list[tuple[Path, Path]] = []
+
+    def _strict_two_arg_extractor(archive, target_dir):
+        calls.append((Path(archive), Path(target_dir)))
+        root = Path(target_dir)
+        (root / "resource").mkdir(parents=True, exist_ok=True)
+        (root / "resource" / "config.json").write_bytes(b'{"name":"fake-neko-engine"}')
+        (root / "MaaCore.dll").write_bytes(bytes(range(256)) * 8)
+        return root
+
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        rt = _runtime(env, spec, extractor=_strict_two_arg_extractor)
+        try:
+            archive = tmp / "arch.zip"
+            archive.write_bytes(payload)
+            dest = tmp / "unpacked"
+            result = await rt.unpack(archive, target_dir=dest, release=spec)
+            assert calls == [(archive, dest)], (
+                f"extractor 实际收到的参数不对：{calls!r}"
+            )
+            assert result.core_lib is not None and Path(result.core_lib).is_file()
+            assert Path(result.resource_dir).is_dir()
+        finally:
+            await rt.destroy()
+
+
+@case("R40", "provision", "platform", "table")
+def test_r40_platform_key_table_and_unsupported_label():
+    """R40 · 平台词表单一真相（表驱动）：支持映射以 `platform_key` 为准，
+    不支持平台的 `PlatformUnsupported.system` 描述绝不等于任何已知清单键。"""
+    P = _provision_mod()
+    M = _runtime_mod()
+
+    supported_pairs = [
+        ("win32", "AMD64"),
+        ("win32", "amd64"),
+        ("win32", "x86_64"),
+        ("WIN32", "Amd64"),
+    ]
+    for system, machine in supported_pairs:
+        key = P.platform_key(system, machine)
+        assert key == "windows-x64", (
+            f"({system}, {machine}) 应映射 windows-x64，实际 {key!r}"
+        )
+        assert key in P.KNOWN_RELEASES
+        assert P.platform_label(system, machine) == key, (
+            "支持平台的描述应与 platform_key 同值"
+        )
+        assert M._platform_key(system, machine) == key
+
+    unsupported_pairs = [
+        ("win32", "ARM64", "win32-arm64"),
+        ("win32", "x86", "win32-x86"),
+        ("linux", "x86_64", "linux-x86_64"),
+        ("linux", "aarch64", "linux-aarch64"),
+        ("darwin", "arm64", "darwin-arm64"),
+        ("darwin", "x86_64", "darwin-x86_64"),
+        ("freebsd", "amd64", "freebsd-amd64"),
+    ]
+    for system, machine, expected_label in unsupported_pairs:
+        assert P.platform_key(system, machine) == "", (
+            f"({system}, {machine}) 不在支持矩阵内，platform_key 应返回空串"
+        )
+        label = P.platform_label(system, machine)
+        assert label == expected_label, (
+            f"({system}, {machine}) 的描述应为 {expected_label!r}，实际 {label!r}"
+        )
+        assert label not in P.KNOWN_RELEASES, (
+            f"不支持平台的 system={label!r} 撞上了 KNOWN_RELEASES 的已有键"
+        )
+        assert M._platform_key(system, machine) == label
+        assert M._platform_key(system, machine) not in P.KNOWN_RELEASES, (
+            "runtime 的 PlatformUnsupported.system 在不支持平台上不能等于支持键"
+        )
+
+    # 当前真实平台的两种视图也必须同源（支持则相等，不支持则 key 为空且 label 非清单键）
+    current_key = P.platform_key()
+    current_label = M._platform_key()
+    assert current_label == (current_key or current_label)
+    assert current_key or current_label not in P.KNOWN_RELEASES
+
+
+@case("R41", "runtime", "base-exception")
+def test_r41_run_provision_does_not_swallow_base_exceptions():
+    """R41 · `_run_provision` 不得把 SystemExit/KeyboardInterrupt 吞成 WRITE_ERROR（M4）。
+
+    直接逐次驱动 `_run_provision()` 协程（不经过事件循环的 Task 包装），让 fetcher
+    在首个 await 点抛 BaseException：它必须原样传播，`last_error` 不得被改写成
+    `EngineDownloadFailed(WRITE_ERROR)`。
+    """
+    E = _errors_mod()
+    payload = _engine_zip()
+    spec = _release(payload)
+
+    for label, exc in (("SystemExit", SystemExit(7)), ("KeyboardInterrupt", KeyboardInterrupt())):
+        with _tmpdir() as tmp:
+            env = _env(tmp)
+            rt = _runtime(env, spec)
+
+            async def _bad_fetch(release, archive, _exc=exc):
+                raise _exc
+
+            rt._fetch = _bad_fetch
+            raised: BaseException | None = None
+            coro = rt._run_provision()
+            try:
+                try:
+                    coro.send(None)
+                except BaseException as caught:  # noqa: BLE001 - 用例要观察传播出来的异常
+                    raised = caught
+            finally:
+                coro.close()
+
+            assert isinstance(raised, type(exc)), (
+                f"[{label}] 没有被原样传播，实际 {type(raised).__name__ if raised else '正常返回'}: {raised!r}"
+            )
+            last = rt.last_error
+            assert not (
+                isinstance(last, E.EngineDownloadFailed)
+                and last.kind is E.DownloadFailure.WRITE_ERROR
+            ), (
+                f"[{label}] 被吞成了 EngineDownloadFailed(WRITE_ERROR)：{last!r}"
+            )
+            assert last is None, f"[{label}] 不该写入 last_error，实际 {last!r}"
+
+
+@case("R42", "provision", "lock", "recovery")
+def test_r42_stale_lock_self_heals_same_pid_and_pid_reuse():
+    """R42 · "pid 存活"不得永久优先于年龄，让同进程残留 / PID 复用后的锁永远卡死（R3）。
+
+    四段：
+      ① 同进程残留（pid=当前进程、token 不在本进程活跃表）且已过 stale 窗口 → 可回收；
+      ② 真实释放路径 unlink 失败留下当前 pid 的锁 → 过 stale 窗口后第二次
+         `_exclusive_lock` 能回收成功（旧实现永久抛 WRITE_ERROR）；
+      ③ PID 复用：锁里 pid 仍存活但 `proc_start` 与当前进程创建标记不符 → 可回收；
+      ④ 正面守卫：`proc_start` 一致（原属主真的还活着）时仍拒绝按年龄回收。
+    """
+    import os as _os
+    import time as _time
+
+    P = _provision_mod()
+    EV = _errors_mod()
+    url = "http://127.0.0.1:9/maa.zip"
+
+    # ① 同进程残留（伪造/残留 token 不在活跃表）
+    with _tmpdir() as tmp:
+        lock = tmp / "arch.zip.lock"
+        target = tmp / "arch.zip"
+        lock.write_text(
+            json.dumps({"pid": _os.getpid(), "token": "stale-self-token"}),
+            encoding="utf-8",
+        )
+        old = _time.time() - 7200
+        _os.utime(lock, (old, old))
+        kind, value = _outcome(
+            lambda: _try_exclusive_lock(P, lock, url=url, target=target, stale_after=0.2)
+        )
+        assert kind == "value", (
+            f"同进程残留锁过了 stale 窗口仍无法回收（永久锁死）：{type(value).__name__}: {value}"
+        )
+        assert not lock.exists(), "成功回收并正常释放后不该残留锁"
+
+    # ② 真实释放 unlink 失败留下当前 pid 的锁
+    with _tmpdir() as tmp:
+        lock = tmp / "arch.zip.lock"
+        target = tmp / "arch.zip"
+        real_unlink = Path.unlink
+        failed = {"done": False}
+
+        def _busy_unlink(self, *a, **kw):
+            if self == lock and not failed["done"]:
+                failed["done"] = True
+                raise OSError("simulated busy lock on release")
+            return real_unlink(self, *a, **kw)
+
+        Path.unlink = _busy_unlink
+        try:
+            with P._exclusive_lock(lock, url=url, target=target, stale_after=0.2):
+                owner = json.loads(lock.read_text(encoding="utf-8"))
+                if P._process_start_marker(_os.getpid()) is not None:
+                    assert isinstance(owner.get("proc_start"), int), (
+                        f"锁内容缺少进程创建标记（PID 复用防护）：{owner!r}"
+                    )
+        finally:
+            Path.unlink = real_unlink
+        assert failed["done"] and lock.exists(), "前置失败：模拟的释放失败没有留下当前 pid 的锁"
+        old = _time.time() - 7200
+        _os.utime(lock, (old, old))
+        kind, value = _outcome(
+            lambda: _try_exclusive_lock(P, lock, url=url, target=target, stale_after=0.2)
+        )
+        assert kind == "value", (
+            f"释放失败残留的当前 pid 锁过了 stale 窗口仍无法回收：{type(value).__name__}: {value}"
+        )
+
+    # ③/④ PID 复用：pid 存活但 proc_start 不符 → 可回收；相符 → 拒绝
+    with _tmpdir() as tmp:
+        lock_reused = tmp / "reused.lock"
+        lock_live = tmp / "live.lock"
+        target = tmp / "arch.zip"
+        old = _time.time() - 7200
+        fake_pid = 424242
+        real_alive = P._pid_alive
+        real_marker = P._process_start_marker
+        try:
+            P._pid_alive = lambda pid: True if pid == fake_pid else real_alive(pid)
+            P._process_start_marker = lambda pid: 111 if pid == fake_pid else real_marker(pid)
+
+            lock_reused.write_text(
+                json.dumps({"pid": fake_pid, "token": "old-owner", "proc_start": 222}),
+                encoding="utf-8",
+            )
+            _os.utime(lock_reused, (old, old))
+            assert P._stale_lock_reclaimable(lock_reused, stale_after=0.2)[0] is True, (
+                "pid 存活但创建时间不符（PID 复用）的锁被当成活属主，拒绝回收"
+            )
+            assert P.lock_file_is_active(lock_reused) is False
+            kind, value = _outcome(
+                lambda: _try_exclusive_lock(
+                    P, lock_reused, url=url, target=target, stale_after=0.2
+                )
+            )
+            assert kind == "value", (
+                f"PID 复用后的陈旧锁无法回收：{type(value).__name__}: {value}"
+            )
+
+            lock_live.write_text(
+                json.dumps({"pid": fake_pid, "token": "live-owner", "proc_start": 111}),
+                encoding="utf-8",
+            )
+            _os.utime(lock_live, (old, old))
+            assert P._stale_lock_reclaimable(lock_live, stale_after=0.2)[0] is False, (
+                "创建时间一致（原属主仍存活）的锁被误判为可回收"
+            )
+            kind, value = _outcome(
+                lambda: _try_exclusive_lock(
+                    P, lock_live, url=url, target=target, stale_after=0.2
+                )
+            )
+            assert kind == "error" and isinstance(value, EV.EngineDownloadFailed), (
+                f"原属主仍存活时竟按年龄回收了锁：{type(value).__name__}: {value}"
+            )
+            assert value.kind is EV.DownloadFailure.WRITE_ERROR
+            assert lock_live.exists(), "拒绝回收时不该删锁"
+        finally:
+            P._pid_alive = real_alive
+            P._process_start_marker = real_marker
+
+
+@case("R43", "runtime", "cleanup", "lock", "concurrency")
+async def test_r43_second_runtime_lock_conflict_does_not_delete_owner_part():
+    """R43 · 双 runtime 共享 cache_dir：B 锁冲突失败后的清理不得删 A 的 `.part`（R2）。
+
+    端到端走真实 `atomic_download` 的 `_exclusive_lock` 路径：A 持锁并写 `.part`，
+    B 的 `bootstrap()` → 锁冲突 `EngineDownloadFailed(WRITE_ERROR)` → `_run_provision`
+    的 finally 调 `_cleanup_partials`；断言 A 的锁与 `.part` 都原样保留。
+    """
+    M, E = _runtime_mod(), _errors_mod()
+    P = _provision_mod()
+    payload = _engine_zip()
+    spec = _release(payload)
+    url = "http://127.0.0.1:9/maa.zip"
+
+    with _tmpdir() as tmp:
+        env = _env(tmp)
+        archive = env.cache_dir / spec.archive_name
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        lock = archive.with_name(archive.name + ".lock")
+        part = archive.with_name(archive.name + ".part")
+        rt_b = _runtime(env, spec)  # 默认真实 fetcher，会走 atomic_download 的锁
+        try:
+            with P._exclusive_lock(lock, url=url, target=archive):
+                part.write_bytes(b"partial-from-A")
+                assert await rt_b.bootstrap() is M.EngineState.DOWNLOADING
+                await _await_download(rt_b)
+                assert isinstance(rt_b.last_error, E.EngineDownloadFailed), (
+                    f"B 应因锁冲突失败，实际 last_error={rt_b.last_error!r}"
+                )
+                assert rt_b.last_error.kind is E.DownloadFailure.WRITE_ERROR
+                assert rt_b.state is M.EngineState.ABSENT
+                assert lock.exists(), "B 的锁冲突失败把 A 的锁删了"
+                assert part.exists() and part.read_bytes() == b"partial-from-A", (
+                    "B 锁冲突失败后的清理删掉了 A 正在写的 .part（会破坏 A 的下载/续传）"
+                )
+        finally:
+            await rt_b.destroy()
+
+
+@case("A21", "adapter", "robustness", "wrapper-error")
+def test_a21_wrapper_closed_or_failing_calls_raise_engine_errors_only():
+    """A21 · wrapper 关闭/调用抛 `MaaCallError` 时，adapter 只抛 `EngineError` 子类。
+
+    adapter 的类 docstring 声明"不允许 MaaCallError 越过本类"；这里覆盖三处
+    `append_task`/`start` 的防御性翻译（M7），以及 `wrapper.close()` 后公开调用的形态。
+    """
+    W = _wrapper_mod()
+    E = _errors_mod()
+
+    def _assert_engine_only(exc: BaseException | None, what: str) -> None:
+        assert exc is not None, f"{what}：应当失败却成功了"
+        assert isinstance(exc, E.EngineError), (
+            f"{what}：抛的是 {type(exc).__name__}: {exc}（应属 EngineError 家族）"
+        )
+        assert not isinstance(exc, W.MaaCallError), (
+            f"{what}：裸 MaaCallError 越过了 adapter"
+        )
+
+    # ① wrapper.close() 后调用：仍只抛 EngineError 子类
+    with _tmpdir() as tmp:
+        adapter, _fake, wrapper = _adapter_full(tmp)
+        wrapper.close()
+
+        async def _closed_calls():
+            outcomes: dict[str, BaseException | None] = {}
+            for label, coro_factory in (
+                ("append_readonly_task", lambda: adapter.append_readonly_task("Screencap")),
+                ("run_task", lambda: adapter.run_task("StartUp")),
+            ):
+                try:
+                    await coro_factory()
+                except BaseException as exc:  # noqa: BLE001 - 用例要观察抛出来的类型
+                    outcomes[label] = exc
+                else:
+                    outcomes[label] = None
+            return outcomes
+
+        outcomes = asyncio.run(_closed_calls())
+        _assert_engine_only(outcomes["append_readonly_task"], "wrapper.close 后 append_readonly_task")
+        _assert_engine_only(outcomes["run_task"], "wrapper.close 后 run_task")
+
+    # ② append_task 抛 MaaCallError（防御性分支，正常路径不可达）
+    with _tmpdir() as tmp:
+        adapter, _fake, wrapper = _adapter_full(tmp)
+
+        def _raise_append(*_args, **_kwargs):
+            raise W.MaaCallError(
+                "AsstAppendTask", W.MaaCallStatus.REJECTED, detail={"reason": "closed"}
+            )
+
+        wrapper.append_task = _raise_append
+
+        async def _call_run():
+            try:
+                await adapter.run_task("StartUp")
+            except BaseException as exc:  # noqa: BLE001
+                return exc
+            return None
+
+        _assert_engine_only(asyncio.run(_call_run()), "append_task 抛 MaaCallError")
+        assert not adapter.task_active, "异常后运行门没有被释放"
+
+    # ③ start 抛 MaaCallError（防御性分支）
+    with _tmpdir() as tmp:
+        adapter, _fake, wrapper = _adapter_full(tmp)
+        wrapper.append_task = lambda *_a, **_k: 1
+
+        def _raise_start(*_args, **_kwargs):
+            raise W.MaaCallError(
+                "AsstStart", W.MaaCallStatus.REJECTED, detail={"reason": "closed"}
+            )
+
+        wrapper.start = _raise_start
+
+        async def _call_run_start():
+            try:
+                await adapter.run_task("StartUp")
+            except BaseException as exc:  # noqa: BLE001
+                return exc
+            return None
+
+        _assert_engine_only(asyncio.run(_call_run_start()), "start 抛 MaaCallError")
+        assert not adapter.task_active, "异常后运行门没有被释放"
+
+
+@case("A22", "adapter", "session", "inbox")
+def test_a22_reset_session_clears_stale_inbox_events():
+    """A22 · 新会话必须清掉旧会话留在 ``_inbox`` 的事件（M5b）。
+
+    真实故障：旧会话迟到的 ``Connected`` / ``ResolutionGot`` / ``Disconnect`` 留在
+    队列里，``connect()`` 先 ``bind_loop()`` 再 ``_reset_session()``，这些事件会在
+    第一次 ``await`` 时被补派发成新会话事件 —— 污染 resolution/uuid/link，甚至用旧
+    ``Disconnect`` 把刚发起的新 ``connect`` 提前打掉。
+    """
+    A = _adapter_mod()
+    stale = [
+        {"what": "Connected", "details": {}, "uuid": "old-uuid"},
+        {"what": "ResolutionGot", "details": {"width": 1920, "height": 1080}, "uuid": "old-uuid"},
+        {"what": "Disconnect", "details": {"why": "old session gone"}},
+    ]
+
+    # ① `_reset_session()` 自身在锁内清空 `_inbox`：随后 bind_loop 不得派发旧事件。
+    with _tmpdir() as tmp:
+        adapter, _fake, _w = _adapter_full(tmp, connect_timeout=1.0, resolution_grace=0.05)
+        for ev in stale:
+            _emit(adapter, ev)  # loop 未绑定 → 只入 inbox
+        assert adapter.stats().events_received == 3, "前置：旧事件应已进入 inbox"
+        adapter._reset_session()
+
+        async def check_bind():
+            adapter.bind_loop()
+            await _pump(4)
+            assert adapter.resolution().status is A.ResolutionStatus.UNKNOWN, (
+                f"旧 ResolutionGot 污染了新会话分辨率：{adapter.resolution()!r}"
+            )
+            assert adapter.link_state is A.LinkState.UNKNOWN, (
+                f"旧 Connected/Disconnect 污染了新会话链路状态：{adapter.link_state}"
+            )
+            assert adapter.link_reason == "", (
+                f"旧 Disconnect 的 why 被带进了新会话：{adapter.link_reason!r}"
+            )
+            assert adapter.stats().resolution_events == 0, "旧分辨率事件仍被派发并计入统计"
+
+        asyncio.run(check_bind())
+
+    # ② connect() 走 _reset_session：旧 Disconnect 不得提前结束/打掉新 connect。
+    with _tmpdir() as tmp:
+        adapter, fake, _w = _adapter_full(tmp, connect_timeout=1.0, resolution_grace=0.05)
+        for ev in stale:
+            _emit(adapter, ev)
+
+        async def check_connect():
+            task = asyncio.ensure_future(
+                adapter.connect(address="127.0.0.1:5555", adb_path="adb")
+            )
+            await _until(lambda: adapter.stats().pending_calls == 1, what="connect slot 注册")
+            await _pump(4)
+            assert not task.done(), (
+                "旧会话的 Disconnect 把新会话的 connect 提前打掉了（或旧事件提前完成了连接）"
+            )
+            assert adapter.resolution().status is A.ResolutionStatus.UNKNOWN
+            assert adapter.link_state is A.LinkState.UNKNOWN
+            assert adapter.link_reason == ""
+            _emit(
+                adapter,
+                {
+                    "what": "AsyncCallInfo",
+                    "async_call_id": fake.connect_returns,
+                    "details": {"ret": True, "cost": 4},
+                },
+            )
+            return await asyncio.wait_for(task, 2.0)
+
+        profile = asyncio.run(check_connect())
+
+    assert profile.connected is True, f"新 connect 应成功：{profile!r}"
+    assert profile.resolution.status is A.ResolutionStatus.UNKNOWN, (
+        f"新会话分辨率应仍为 UNKNOWN，实际 {profile.resolution!r}"
+    )
+    assert profile.uuid == "", f"旧会话 uuid 泄漏进了新会话：{profile.uuid!r}"
+    assert adapter.link_state is A.LinkState.UNKNOWN, (
+        f"新会话链路应仍为 UNKNOWN，实际 {adapter.link_state}"
+    )
+    assert adapter.link_reason == "", f"旧会话原因泄漏：{adapter.link_reason!r}"
+
+
+@case("A23", "adapter", "capture", "last_error")
+def test_a23_capture_format_error_last_error_drops_full_payload_and_clears():
+    """A23 · 非 PNG 大 payload：``last_error`` 只留元数据；成功截图与 ``_reset_session`` 清空（M6b）。"""
+    A = _adapter_mod()
+    E = _errors_mod()
+    big = b"GIF89a\x01\x00" + bytes(range(251)) * ((2 << 20) // 251)
+    assert len(big) > (1 << 20), "前置：payload 要足够大，才能区分'长期持有整图'与'只留元数据'"
+    head_hex = big[:16].hex()
+    png_sig = _wrapper_mod().PNG_SIGNATURE
+
+    with _tmpdir() as tmp:
+        adapter, fake, _w = _adapter_full(tmp, capture_timeout=2.0)
+        fake.payload = big
+
+        async def scenario():
+            adapter.bind_loop()
+
+            async def run_capture():
+                task = asyncio.ensure_future(adapter.capture())
+                await _until(
+                    lambda: adapter.stats().pending_calls == 1, what="capture slot 注册"
+                )
+                _emit(
+                    adapter,
+                    {
+                        "what": "AsyncCallInfo",
+                        "async_call_id": fake.screencap_returns,
+                        "details": {"ret": True, "cost": 3},
+                    },
+                )
+                return await _aoutcome(asyncio.wait_for(task, 2.0))
+
+            # ① 失败：抛给 service 的异常仍保留完整 payload（落盘要用）；
+            #    adapter.last_error 快照不再长期持有整图 bytes，只留诊断元数据。
+            kind, value = await run_capture()
+            assert kind == "error", f"非 PNG 却被当成图像返回：{type(value).__name__}"
+            assert type(value).__name__ == "CaptureFormatUnexpected", (
+                f"错误类型不对：{type(value).__name__}: {value}"
+            )
+            assert value.payload == big, (
+                "抛给 service 的异常必须保留原始字节（否则落盘线索丢失，A15 契约被破坏）"
+            )
+            raised_ctx = value.to_dict()["context"]
+            assert "payload" not in raised_ctx, f"异常 to_dict 不得全量输出 payload：{raised_ctx.keys()}"
+            assert raised_ctx["payload_size"] == len(big) and raised_ctx["payload_head_hex"] == head_hex
+
+            last = adapter.last_error
+            assert isinstance(last, E.CaptureFormatUnexpected), (
+                f"last_error 应是 CaptureFormatUnexpected，实际 {type(last).__name__}: {last!r}"
+            )
+            assert len(getattr(last, "payload", b"") or b"") == 0, (
+                f"adapter.last_error 仍长期持有整图 bytes（{len(last.payload)} 字节）"
+            )
+            assert last.payload_size == len(big), (
+                f"last_error 丢了 payload_size：{getattr(last, 'payload_size', None)!r}"
+            )
+            assert last.payload_head_hex == head_hex, (
+                f"last_error 丢了 payload_head_hex：{getattr(last, 'payload_head_hex', None)!r}"
+            )
+            last_ctx = last.to_dict()["context"]
+            assert "payload" not in last_ctx, "last_error.to_dict 不得包含 payload"
+            assert last_ctx["payload_size"] == len(big) and last_ctx["payload_head_hex"] == head_hex
+
+            # ② 成功 capture 清掉上一次失败记录。
+            fake.payload = F.make_png()
+            kind2, png = await run_capture()
+            assert kind2 == "value", f"第二次截图应成功：{type(png).__name__}: {png}"
+            assert png.startswith(png_sig), "成功截图应返回 PNG 原样字节"
+            assert adapter.last_error is None, (
+                f"成功截图后 last_error 仍留着上一次失败：{adapter.last_error!r}"
+            )
+
+            # ③ 再次失败后 _reset_session() 清掉 last_error。
+            fake.payload = big
+            kind3, value3 = await run_capture()
+            assert kind3 == "error" and type(value3).__name__ == "CaptureFormatUnexpected"
+            assert adapter.last_error is not None, "前置：失败后 last_error 应有记录"
+            adapter._reset_session()
+            assert adapter.last_error is None, "_reset_session() 后 last_error 应为 None"
+            assert adapter.resolution().status is A.ResolutionStatus.UNKNOWN
+
+        asyncio.run(scenario())
+
+
+@case("W37", "wrapper", "image-buffer", "performance")
+def test_w37_large_image_payload_copied_without_list_intermediate():
+    """W37 · 大图取回必须走缓冲区协议直接复制，不能经 ``buffer[:got]`` 的 list 中转（M6a）。
+
+    真实故障：``(ctypes.c_ubyte * size)()`` 的切片产生 ``list[int]``，20 MiB 实测
+    2.3s 阻塞事件循环。这里用 8 MiB payload + 模块级 ``bytes`` 探针锁定：返回值仍是
+    逐字节一致的 ``bytes``，且复制入参不是 ``list``（若改用 ``ctypes.string_at``，
+    探针不会被调用，同样通过）。
+    """
+    W = _wrapper_mod()
+    payload = W.PNG_SIGNATURE + bytes(range(256)) * ((8 << 20) // 256 - 1)
+    with _tmpdir() as tmp:
+        w, fake = _loaded(
+            tmp,
+            payload=payload,
+            get_image_plan=["auto"],
+            max_image_buffer_bytes=16 << 20,
+            max_buffer_grow=8,
+        )
+        handle = w.create_instance()
+
+        real_bytes = bytes
+        seen_types: list[type] = []
+
+        def _spy_bytes(source=b"", *args, **kwargs):
+            seen_types.append(type(source))
+            return real_bytes(source, *args, **kwargs)
+
+        had_attr = "bytes" in vars(W)
+        orig_attr = vars(W).get("bytes")
+        setattr(W, "bytes", _spy_bytes)
+        try:
+            started = time.perf_counter()
+            data = w.get_image(handle)
+            elapsed = time.perf_counter() - started
+        finally:
+            if had_attr:
+                setattr(W, "bytes", orig_attr)
+            else:
+                delattr(W, "bytes")
+
+    assert type(data) is bytes, f"get_image 应返回 bytes，实际 {type(data)!r}"
+    assert len(data) == len(payload), f"长度不对：{len(data)} != {len(payload)}"
+    assert data == payload, "大图内容与 fake 写入的字节不一致"
+    assert fake.calls_of("AsstGetImage") >= 1, "fake 至少应被调用一次"
+    assert all(t is not list for t in seen_types), (
+        f"bytes() 收到 list 中转（旧的 `bytes(buffer[:got])` 写法）：{seen_types!r}"
+    )
+    assert elapsed < 2.0, f"8 MiB 复制耗时 {elapsed:.3f}s（疑似仍在走 list 中转）"
 
 
 if __name__ == "__main__":

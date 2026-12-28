@@ -3584,6 +3584,231 @@ async def test_tk58_award_cancel_create_card_running_job_and_shutdown():
         assert svc2._award_tracker.running is None
 
 
+@case("TK59", "fight", "worker_resilience")
+async def test_tk59_fight_worker_unexpected_baseexception_releases_queue():
+    """TK59 · 刷关 worker 意外死亡（非取消 BaseException）：清 running + abort pending，之后仍可继续提交（M7a）。
+
+    真实故障：``_run_fight_job`` 只兜 ``Exception``；自定义 ``BaseException`` 逃出
+    ``_fight_worker_main`` 后 ``queue.running`` 永久卡在 RUNNING、pending 留在队列，
+    之后所有 submit/cancel 全部失效。同时锁死普通 ``Exception`` 路径行为不变。
+    """
+    _, _, adp_mod, _, svc_mod, _ = _mods()
+    FM = _fight_mod()
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    class _Boom(BaseException):
+        pass
+
+    started = asyncio.Event()
+    crash_gate = asyncio.Event()
+    calls: list[str] = []
+
+    class _RT:
+        state = type("_S", (), {"value": "ready"})()
+        download_progress = None
+        session_id = 1
+        _connect_inflight = False
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "download_progress": None}
+
+        async def run_task(self, task_type: str, **kw: Any) -> Any:
+            req = kw["fight"]
+            calls.append(req.stage)
+            if req.stage == "1-7":
+                started.set()
+                await crash_gate.wait()
+                raise _Boom("runtime crashed with BaseException")
+            if req.stage == "CE-5":
+                raise RuntimeError("ordinary runtime failure")
+            return adp_mod.TaskResult(
+                run_id="rtk59",
+                task_type="Fight",
+                task_id=1,
+                status="succeeded",
+                stage="Fight",
+                elapsed_s=0.1,
+                events=1,
+                all_completed_seen=True,
+                stop_confirmed=None,
+                fight=FM.FightSummary(
+                    stage=req.stage,
+                    times_requested=req.times,
+                    medicine_requested=req.medicine,
+                    battles_done=req.times,
+                    medicine_used=0,
+                    expiring_used=0,
+                    sanity_before=100,
+                    sanity_cost=6,
+                    drops=(),
+                    drop_errors=0,
+                    saw_sanity_prompt=False,
+                    stop_reason="times_reached",
+                    observed_stage="",
+                ),
+            )
+
+    cfg = {"control_enabled": True, "fight_enabled": True}
+    with tempfile.TemporaryDirectory(prefix="neko-tk59-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=_RT(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            config_get=lambda: dict(cfg),
+        )
+
+        # ① 意外 BaseException：running 标 FAILED(task.interrupted)，pending abort，worker 重抛。
+        await svc.handle_fight(action="submit", stage="1-7", times=1, confirm=True)
+        await asyncio.wait_for(started.wait(), 2.0)
+        await svc.handle_fight(action="submit", stage="CE-5", times=1, confirm=True)
+        assert svc._fight_queue.pending_count == 1, "前置：应有 1 个排队任务"
+        crash_gate.set()
+        worker = svc._fight_worker
+        assert worker is not None
+        try:
+            await asyncio.wait_for(worker, 2.0)
+        except _Boom:
+            pass
+        else:
+            raise AssertionError("worker 应把非取消 BaseException 原样重抛，不能静默吞掉")
+        assert worker.done(), "意外死亡后 worker 应已结束"
+
+        q = svc._fight_queue.snapshot()
+        assert q["running"] is None, f"意外死亡后 queue.running 仍卡着：{q['running']!r}"
+        assert q["pending"] == [], f"意外死亡后 pending 未被 abort：{q['pending']!r}"
+        recent = [(j["stage"], j["state"], j["error_code"], j["cancel_reason"]) for j in q["recent"]]
+        assert ("1-7", "failed", "task.interrupted", "") in recent, (
+            f"运行中的任务应标 FAILED/task.interrupted：{recent!r}"
+        )
+        assert ("CE-5", "cancelled", "", "task.interrupted") in recent, (
+            f"排队任务应被 abort：{recent!r}"
+        )
+
+        # ② 之后 submit 仍能正常执行（旧 worker done → 新 worker 可接管）。
+        ok_out = await svc.handle_fight(action="submit", stage="LS-5", times=1, confirm=True)
+        assert ok_out.ok is True, f"崩溃后 submit 应成功：{ok_out!r}"
+        worker2 = svc._fight_worker
+        assert worker2 is not None and worker2 is not worker
+        await asyncio.wait_for(worker2, 2.0)
+        assert calls == ["1-7", "LS-5"], f"队列恢复后执行序列不对：{calls!r}"
+        q2 = svc._fight_queue.snapshot()
+        assert q2["running"] is None and q2["pending"] == []
+        assert any(
+            j["stage"] == "LS-5" and j["state"] == "succeeded" for j in q2["recent"]
+        ), f"恢复后的任务应成功：{q2['recent']!r}"
+
+        # ③ 普通 Exception 路径不变：_run_fight_job 兜住 → FAILED/task.engine_error，worker 正常退出。
+        err_out = await svc.handle_fight(action="submit", stage="CE-5", times=1, confirm=True)
+        assert err_out.ok is True
+        worker3 = svc._fight_worker
+        assert worker3 is not None
+        await asyncio.wait_for(worker3, 2.0)  # 不抛异常
+        q3 = svc._fight_queue.snapshot()
+        assert q3["running"] is None and q3["pending"] == []
+        assert any(
+            j["stage"] == "CE-5" and j["state"] == "failed" and j["error_code"] == "task.engine_error"
+            for j in q3["recent"]
+        ), f"普通 Exception 应仍走 task.engine_error：{q3['recent']!r}"
+
+        # ④ `_ensure_fight_worker` 发现旧 worker done() 时也要 finish 残留 running。
+        stale_job, _pos = svc._fight_queue.submit(
+            FM.FightRequest.parse("1-7", 1, 0), session_id=1
+        )
+        running_job = svc._fight_queue.start_next()
+        assert running_job is stale_job and svc._fight_queue.running is stale_job
+        done_worker = asyncio.create_task(asyncio.sleep(0))
+        await done_worker
+        assert done_worker.done()
+        svc._fight_worker = done_worker
+        svc._ensure_fight_worker()
+        assert stale_job.state is FM.FightJobState.FAILED
+        assert stale_job.error_code == "task.interrupted"
+        assert svc._fight_queue.running is None, "旧 worker done 后残留 running 未被清理"
+        replacement = svc._fight_worker
+        assert replacement is not None and replacement is not done_worker
+        await asyncio.wait_for(replacement, 2.0)
+
+
+@case("TK60", "fight", "intent")
+async def test_tk60_non_ascii_intent_id_expires_without_typeerror():
+    """TK60 · 非 ASCII intent_id 不得让 compare_digest 抛 TypeError：一律走 TaskConfirmExpired（M7b）。"""
+    E, _, _, _, svc_mod, _ = _mods()
+    FM = _fight_mod()
+    IM = _intent_mod()
+    AM = importlib.import_module("arknights_plugin.maa.award")
+    logic_mod = importlib.import_module("arknights_plugin.companion.logic")
+
+    now = [10.0]
+    store = IM.FightIntentStore(ttl_s=120.0, clock=lambda: now[0])
+    req = FM.FightRequest.parse("1-7", 1, 0)
+    bad_ids = ("确认卡", "確認卡😀", "a\ud800b")
+
+    # ① 有 pending 时：非 ASCII id 只抛 TaskConfirmExpired，且不消耗槽位。
+    slot = store.create(req, session_id=1)
+    for bad in bad_ids:
+        try:
+            store.take(bad)
+            raise AssertionError(f"take({bad!r}) 应抛 TaskConfirmExpired")
+        except E.TaskConfirmExpired as exc:
+            assert exc.reason == "unknown", f"take({bad!r}) reason 应为 unknown，实际 {exc.reason!r}"
+        except TypeError as exc:
+            raise AssertionError(f"take({bad!r}) 抛了 TypeError：{exc}") from None
+    pv = store.pending_view()
+    assert pv is not None and pv["intent_id"] == slot.intent_id, "错误 id 不应消耗 pending 槽位"
+
+    # ② 空 slot + 非空 recent：同样只抛 TaskConfirmExpired。
+    taken = store.take(slot.intent_id)
+    store.archive(taken, IM.IntentState.APPROVED)
+    for bad in bad_ids:
+        try:
+            store.take(bad)
+            raise AssertionError(f"recent 路径 take({bad!r}) 应抛 TaskConfirmExpired")
+        except E.TaskConfirmExpired as exc:
+            assert exc.reason in ("unknown", "resolved", "expired")
+        except TypeError as exc:
+            raise AssertionError(f"recent 路径 take({bad!r}) 抛了 TypeError：{exc}") from None
+
+    # ③ service 层 Fight/Award 同构路径：返回 ok=False 而不是 TypeError。
+    class _RT:
+        state = type("_S", (), {"value": "ready"})()
+        download_progress = None
+        session_id = 1
+        _connect_inflight = False
+
+        def status_snapshot(self) -> dict[str, Any]:
+            return {"state": "ready", "download_progress": None}
+
+        async def run_task(self, *a: Any, **kw: Any) -> Any:
+            raise AssertionError("非匹配 intent_id 不应启动任何任务")
+
+    cfg = {"control_enabled": True, "fight_enabled": True, "award_enabled": True}
+    with tempfile.TemporaryDirectory(prefix="neko-tk60-") as td:
+        root = Path(td)
+        svc = svc_mod.CompanionService(
+            runtime=_RT(),
+            logic=logic_mod.CompanionLogic(),
+            push=lambda **kw: {"submitted": True},
+            cache_dir=root / "cache",
+            data_dir=root / "data",
+            config_get=lambda: dict(cfg),
+        )
+        await svc.handle_fight_request(stage="1-7", times=1, medicine=0)
+        assert svc._fight_intents.pending_view() is not None
+        out_f = await svc.handle_fight_confirm(intent_id="确认卡", decision="approve")
+        assert out_f.ok is False, f"非 ASCII intent_id 应返回 ok=False：{out_f!r}"
+        assert out_f.diagnostics.get("error_code") == "task.confirm_expired"
+        assert svc._fight_intents.pending_view() is not None, "错误 id 不应消耗 Fight 待确认槽位"
+
+        svc._award_intents.create(AM.AwardRequest.parse(None), session_id=1)
+        out_a = await svc.handle_award_confirm(intent_id="确认卡", decision="approve")
+        assert out_a.ok is False, f"Award 非 ASCII intent_id 应返回 ok=False：{out_a!r}"
+        assert out_a.diagnostics.get("error_code") == "task.confirm_expired"
+        assert svc._award_intents.pending_view() is not None, "错误 id 不应消耗 Award 待确认槽位"
+
+
 if __name__ == "__main__":
     if "--selftest" in sys.argv[1:]:
         raise SystemExit(R.selftest())

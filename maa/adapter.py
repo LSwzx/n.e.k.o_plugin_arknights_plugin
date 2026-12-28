@@ -792,7 +792,16 @@ class MaaAdapter:
         )
 
     def _reset_session(self) -> None:
-        """每次 Connect 都是新会话：分辨率/uuid/失败原因/链路状态都必须从头来。"""
+        """每次 Connect 都是新会话：分辨率/uuid/失败原因/链路状态都必须从头来。
+
+        ``_inbox`` 也必须在锁内清空：上一会话迟到的 ``Connected`` /
+        ``ResolutionGot`` / ``Disconnect`` 若留在队列里，会被下一次 ``bind_loop()``
+        补派发成新会话事件 —— 污染 resolution/uuid/link，甚至用旧 ``Disconnect``
+        提前打掉刚刚发起的新 ``connect``。``_last_error`` 同样属于旧会话，一并清零。
+        """
+        with self._lock:
+            self._inbox.clear()
+            self._last_error = None
         self._resolution = Resolution(ResolutionStatus.UNKNOWN)
         self._uuid = ""
         self._connect_failed_why = ""
@@ -911,6 +920,8 @@ class MaaAdapter:
             raise self._fault(
                 CaptureFormatUnexpected(magic=data[:8], length=len(data), payload=data)
             )
+        # 成功取到合法图像说明当前会话已恢复可用；上一次失败只代表过去。
+        self._last_error = None
         return data
 
     # --- 任务发号（只读白名单第一层，**先校验后触碰 wrapper**） ---
@@ -936,7 +947,12 @@ class MaaAdapter:
             raise self._fault(EngineNotReady(state=STATE_ABSENT, required=("handle",)))
 
         params = json.dumps({"mode": mode}) if task_type == "Debug" else "{}"
-        return self._wrapper.append_task(self._handle, task_type, params)
+        try:
+            return self._wrapper.append_task(self._handle, task_type, params)
+        except MaaCallError as exc:
+            # 纵深防御：wrapper 关闭/失效时这里会抛裸 MaaCallError；类 docstring 的
+            # 不变量是"不允许 MaaCallError 越过本类"，统一翻译成 EngineError 子类。
+            raise self._fault(self._translate(exc, call_id=0)) from exc
 
     # --- 第二档：操控试金石任务（先预检、先登记、再发号） ---
     @property
@@ -1192,14 +1208,24 @@ class MaaAdapter:
             else (fight.deadline_s() if fight is not None else None)
         )
         try:
-            task_id = self._wrapper.append_task(self._handle, task_type, params)
+            try:
+                task_id = self._wrapper.append_task(self._handle, task_type, params)
+            except MaaCallError as exc:
+                # 同 append_readonly_task：wrapper 已 close/失效时不许把裸 MaaCallError
+                # 越过 adapter（类 docstring 的结构性不变量）。
+                raise self._fault(self._translate(exc, call_id=0)) from exc
             if task_id <= 0:
                 raise self._fault(
                     TaskRejected(task_type=task_type, reason="append_returned_0")
                 )
             run.task_id = task_id
             self._emit_task(run, TaskPhase.QUEUED, -1)
-            if not self._wrapper.start(self._handle):
+            try:
+                started = self._wrapper.start(self._handle)
+            except MaaCallError as exc:
+                self._stop_quiet()
+                raise self._fault(self._translate(exc, call_id=0)) from exc
+            if not started:
                 self._stop_quiet()
                 raise self._fault(
                     TaskBusy(task_type=task_type, reason="start_rejected", active_run_id="")
@@ -1939,9 +1965,18 @@ class MaaAdapter:
         )
 
     def _fault(self, exc: EngineError) -> EngineError:
-        """记录（单调序号 + 只读快照）并返回异常，便于 ``raise self._fault(...)``。"""
+        """记录（单调序号 + 只读快照）并返回异常，便于 ``raise self._fault(...)``。
+
+        ``CaptureFormatUnexpected`` 记录进 ``last_error`` 前先剥离整图 payload：
+        抛给 service 的仍是带原始字节的异常（落盘要用），但长期留存的诊断快照
+        只保留 ``payload_size`` / ``payload_head_hex``，不能把 20 MiB 坏图常驻内存。
+        """
         self._error_seq += 1
-        self._last_error = exc
+        self._last_error = (
+            exc.without_payload()
+            if isinstance(exc, CaptureFormatUnexpected)
+            else exc
+        )
         return exc
 
 

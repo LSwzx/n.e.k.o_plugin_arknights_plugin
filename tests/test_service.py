@@ -1374,7 +1374,7 @@ def test_s08_copy_hides_raw_native_values():
         problems.append(f"文案里出现了指针/模块地址：{load_text!r}")
     if "C:/MAA" in load_text:
         problems.append(f"文案里出现了库的绝对路径：{load_text!r}")
-    assert "C:\\MAA\\MaaCore.dll" == str(load.to_dict()["context"]["library_path"]), (
+    assert str(load.library_path) == load.to_dict()["context"]["library_path"], (
         "to_dict() 丢了 library_path 原文（诊断要全量在日志里）"
     )
 
@@ -1986,7 +1986,8 @@ def _wrapper_mod() -> Any:
 
     为什么不手写那串文本：``runtime._dispatch_connection_extras`` 写进快照的是
     ``f"{type(exc).__name__}: {exc}"[:160]``，而 ``MaaCallError.detail`` 里可能有
-    ``library_path``，于是 ``str(exc)`` 会带上 ``WindowsPath('C:/…')`` 的 repr。
+    ``library_path``，于是 ``str(exc)`` 会带上 ``WindowsPath('C:/…')`` 的 repr
+    （POSIX 上是 ``PosixPath('C:/…')``）。
     用例必须从**真异常类**出发，否则断的是一个我们想象出来的形状。
     """
     _install_stub_package()
@@ -1998,10 +1999,14 @@ def _wrapper_mod() -> Any:
         ) from exc
 
 
+_PATH_CLASS_NAME = type(Path("C:/Users/me/MaaCore.dll")).__name__
+"""平台相关的 ``Path`` repr 类名：Windows 是 ``WindowsPath``，POSIX 是 ``PosixPath``。"""
+
+
 def _extras_error_samples() -> list[tuple[str, str, tuple[str, ...], str]]:
     """``(label, error 文本, 原始里必须出现的泄漏片段, 必须活下来的诊断词)``。
 
-    两段缺一不可：``MaaCallError`` 带 ``WindowsPath`` repr（真实故障形态），
+    两段缺一不可：``MaaCallError`` 带 ``WindowsPath`` / ``PosixPath`` repr（真实故障形态），
     普通异常带 ``D:/Program Files/...``（路径出现在**消息正文**里，不能只靠
     "detail 的 repr" 那条规则救）。
     """
@@ -2016,7 +2021,7 @@ def _extras_error_samples() -> list[tuple[str, str, tuple[str, ...], str]]:
         (
             "MaaCallError(detail.library_path)",
             f"{type(exc).__name__}: {exc}"[:160],
-            ("C:/Users", "MaaCore.dll", "WindowsPath"),
+            ("C:/Users", "MaaCore.dll", _PATH_CLASS_NAME),
             "rejected",
         ),
         (
@@ -2066,7 +2071,7 @@ def test_s16_connection_extras_are_sanitized_before_entry_data():
       ③ 路径消毒（核心）：`error` 里带 ``C:/Users/me/MaaCore.dll`` 与
          ``D:/Program Files/X/MuMuPlayer``、`keys` 里塞一个路径型键名 →
          `data` 的 `keys`/`error` 扫不出**绝对路径形态**、`.dll` / `MaaCore` /
-         ``WindowsPath`` 等片段也不出现（**不从 JSON 串里扫形态**：``json.dumps``
+         ``WindowsPath`` / ``PosixPath`` 等片段也不出现（**不从 JSON 串里扫形态**：``json.dumps``
          会把 ``\`` 转成 ``\\``，那样断是假绿，实测过），
          但 `dispatched` 仍在、键数量不缩水、诊断词活下来；
       ④ ``None`` 保留：``connection_extras=None`` → `data` 里就是 ``None``
@@ -2136,7 +2141,7 @@ def test_s16_connection_extras_are_sanitized_before_entry_data():
                 "keys 与 error 都是外部输入，进 data 前必须过 sanitize_maa_text"
             )
         # (b) 与转义无关的路径片段（值本身、库名、repr 类名）
-        for leak in (".dll", "MaaCore", "MuMuPlayer", "WindowsPath", "Program Files"):
+        for leak in (".dll", "MaaCore", "MuMuPlayer", _PATH_CLASS_NAME, "Program Files"):
             assert leak not in blob, (
                 f"[{label}] data 里泄漏了路径片段 {leak!r}：{blob} —— "
                 "keys 与 error 都是外部输入，进 data 前必须过 sanitize_maa_text"
@@ -3425,6 +3430,22 @@ async def test_s33_config_schema_and_readonly_hosted_ui_panel():
             assert isinstance(mapping, dict) and mapping.get("zh-CN") and mapping.get("en"), (
                 f"字段 {key} 缺少 {i18n_field} 中英文文案"
             )
+
+    # 1b) README 的 kb_mirror_urls 行必须与实现顺序一致：直连 GitHub 优先，
+    #     失败后才按顺序回退镜像前缀（见 companion/kb/sync.py::_candidate_urls）。
+    readme_text = (PLUGIN_ROOT / "README.md").read_text(encoding="utf-8")
+    mirror_line = next(
+        (line for line in readme_text.splitlines() if line.lstrip().startswith("kb_mirror_urls =")),
+        "",
+    )
+    assert mirror_line, "README 配置示例缺少 kb_mirror_urls 行"
+    assert "优先于 GitHub 直连" not in readme_text and "镜像优先" not in readme_text, (
+        "README 把 kb_mirror_urls 写成镜像优先，与 companion/kb/sync.py::_candidate_urls"
+        f"（先直连 direct，失败后按顺序尝试镜像前缀）相反：{mirror_line!r}"
+    )
+    assert "直连 GitHub 优先" in mirror_line and "回退" in mirror_line, (
+        f"README 的 kb_mirror_urls 行没写明直连优先/失败回退口径：{mirror_line!r}"
+    )
 
     # 2) plugin.toml Hosted UI 声明：只读展示 + 刷关操控动作（需 action:call）
     ui_cfg = manifest.get("plugin", {}).get("ui", {})
